@@ -1,6 +1,9 @@
 package app.ultima.ui
 
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.*
 import androidx.compose.material3.*
@@ -8,7 +11,11 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.input.key.*
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.*
@@ -182,21 +189,72 @@ private fun BoardSidebar() {
 @Composable
 private fun BoardFilters(state: TaskBoardState, onIntent: (BoardIntent) -> Unit) {
     var areasOpen by remember { mutableStateOf(false) }
-    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-        OutlinedTextField(
-            state.query,
-            { onIntent(BoardIntent.Search(it)) },
-            label = { Text("Search tasks") },
-            singleLine = true,
-            modifier =
-                Modifier.weight(1f, fill = false).widthIn(max = 300.dp).testTag("task-search"),
-        )
+    Row(
+        Modifier.fillMaxWidth().padding(top = 6.dp),
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+        verticalAlignment = androidx.compose.ui.Alignment.CenterVertically,
+    ) {
+        // The compact search field of the design: a tinted box with a magnifier, no floating label.
+        Surface(
+            Modifier.weight(1f, fill = false).widthIn(max = 240.dp).heightIn(min = 38.dp),
+            color = Color(0x80EDEDF2),
+            shape = RoundedCornerShape(9.dp),
+            border = BorderStroke(1.dp, Color(0xFFDEDFE7)),
+        ) {
+            Row(
+                Modifier.padding(horizontal = 12.dp),
+                verticalAlignment = androidx.compose.ui.Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                androidx.compose.foundation.Canvas(Modifier.size(15.dp).clearAndSetSemantics {}) {
+                    val stroke = 1.6.dp.toPx()
+                    drawCircle(
+                        WorkspaceStyle.muted,
+                        size.minDimension * .34f,
+                        Offset(size.width * .42f, size.height * .42f),
+                        style = Stroke(stroke),
+                    )
+                    drawLine(
+                        WorkspaceStyle.muted,
+                        Offset(size.width * .68f, size.height * .68f),
+                        Offset(size.width * .95f, size.height * .95f),
+                        stroke,
+                        StrokeCap.Round,
+                    )
+                }
+                Box(Modifier.weight(1f), contentAlignment = androidx.compose.ui.Alignment.CenterStart) {
+                    if (state.query.isEmpty())
+                        Text(
+                            "Search your tasks",
+                            Modifier.clearAndSetSemantics {},
+                            style = MaterialTheme.typography.labelLarge,
+                            color = WorkspaceStyle.muted,
+                        )
+                    BasicTextField(
+                        state.query,
+                        { onIntent(BoardIntent.Search(it)) },
+                        Modifier.fillMaxWidth().testTag("task-search").semantics {
+                            contentDescription = "Search tasks"
+                        },
+                        singleLine = true,
+                        textStyle = MaterialTheme.typography.labelLarge.copy(color = Ink),
+                        cursorBrush = SolidColor(WorkspaceStyle.accent),
+                    )
+                }
+            }
+        }
         Box {
             AppOutlinedButton(
                 onClick = { areasOpen = true },
-                modifier = Modifier.padding(top = 8.dp).widthIn(max = 140.dp),
+                modifier = Modifier.widthIn(max = 150.dp),
+                contentPadding = PaddingValues(horizontal = 13.dp, vertical = 8.dp),
             ) {
-                Text(state.area ?: "All areas", maxLines = 1, overflow = TextOverflow.Ellipsis)
+                Text(
+                    (state.area ?: "All areas") + "  ⌄",
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    style = MaterialTheme.typography.labelLarge,
+                )
             }
             DropdownMenu(areasOpen, { areasOpen = false }) {
                 DropdownMenuItem(
@@ -217,6 +275,22 @@ private fun BoardFilters(state: TaskBoardState, onIntent: (BoardIntent) -> Unit)
                 }
             }
         }
+        Spacer(Modifier.weight(1f))
+        Surface(color = Color(0xFFEEEFF4), shape = RoundedCornerShape(6.dp)) {
+            Text(
+                "${state.visibleTasks.size} tasks",
+                Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
+                style = MaterialTheme.typography.labelSmall,
+                color = Color(0xFF5E6475),
+                maxLines = 1,
+            )
+        }
+        Text(
+            "Grouped by status",
+            style = MaterialTheme.typography.labelMedium,
+            color = WorkspaceStyle.muted,
+            maxLines = 1,
+        )
     }
 }
 

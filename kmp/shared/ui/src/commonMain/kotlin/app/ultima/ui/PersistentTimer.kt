@@ -8,6 +8,7 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.unit.dp
 import app.ultima.domain.*
@@ -22,11 +23,12 @@ internal fun PersistentTimer(
     workspaceActions: @Composable () -> Unit = {},
 ) {
     Surface(
-        Modifier.fillMaxWidth().testTag("persistent-timer"),
+        Modifier.fillMaxWidth()
+            .testTag("persistent-timer")
+            .softShadow(RoundedCornerShape(17.dp), 18),
         color = MaterialTheme.colorScheme.surface,
         shape = RoundedCornerShape(17.dp),
-        shadowElevation = 5.dp,
-        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = .6f)),
+        border = BorderStroke(1.dp, Color.White),
     ) {
         Column(
             Modifier.padding(horizontal = 18.dp, vertical = 12.dp),

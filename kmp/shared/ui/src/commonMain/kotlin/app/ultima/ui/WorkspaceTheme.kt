@@ -7,6 +7,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.*
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.text.TextStyle
@@ -69,6 +70,13 @@ internal object WorkspaceStyle {
                 TextStyle(fontSize = 10.sp, lineHeight = 15.sp, fontWeight = FontWeight.Medium),
         )
 }
+
+/**
+ * The faint, wide shadow of the design (`--shadow`): surfaces lift off the canvas without the dark
+ * edge of a standard elevation.
+ */
+internal fun Modifier.softShadow(shape: Shape, lift: Int = 8): Modifier =
+    shadow(lift.dp, shape, clip = false, ambientColor = Color(0x14242532), spotColor = Color(0x1F242532))
 
 @Composable
 fun WorkspaceTheme(content: @Composable () -> Unit) {

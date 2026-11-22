@@ -117,10 +117,14 @@ internal fun BoardColumns(
                     Column(
                         Modifier.weight(1f)
                             .fillMaxHeight()
-                            .background(WorkspaceStyle.column, RoundedCornerShape(16.dp))
+                            .background(
+                                if (preview?.status == status) Color(0xFFE0E7FF)
+                                else Color(0x80ECEEF4),
+                                RoundedCornerShape(16.dp),
+                            )
                             .border(
-                                if (preview?.status == status) 2.dp else 1.dp,
-                                if (preview?.status == status) Indigo else WorkspaceStyle.line,
+                                1.dp,
+                                if (preview?.status == status) Indigo else Color(0xFFE7E8EE),
                                 RoundedCornerShape(16.dp),
                             )
                             .padding(10.dp)
@@ -128,9 +132,10 @@ internal fun BoardColumns(
                         Row(
                             Modifier.fillMaxWidth(),
                             horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = androidx.compose.ui.Alignment.CenterVertically,
                         ) {
                             Row(
-                                Modifier.weight(1f).padding(vertical = 12.dp),
+                                Modifier.weight(1f).padding(start = 3.dp, top = 9.dp, bottom = 11.dp),
                                 verticalAlignment = androidx.compose.ui.Alignment.CenterVertically,
                                 horizontalArrangement = Arrangement.spacedBy(7.dp),
                             ) {
@@ -148,7 +153,11 @@ internal fun BoardColumns(
                                             androidx.compose.foundation.shape.CircleShape,
                                         )
                                 )
-                                Text(status.label, style = MaterialTheme.typography.labelLarge)
+                                Text(
+                                    status.label,
+                                    style = MaterialTheme.typography.labelLarge,
+                                    fontWeight = androidx.compose.ui.text.font.FontWeight.SemiBold,
+                                )
                                 Surface(
                                     color = Color(0xFFE1E4ED),
                                     shape = RoundedCornerShape(6.dp),
@@ -157,19 +166,22 @@ internal fun BoardColumns(
                                         tasks.size.toString(),
                                         Modifier.padding(horizontal = 6.dp, vertical = 1.dp),
                                         style = MaterialTheme.typography.labelSmall,
-                                        color = WorkspaceStyle.muted,
+                                        color = Color(0xFF5E6475),
                                     )
                                 }
                             }
                             TextButton(
                                 onClick = { onIntent(BoardIntent.Create(status)) },
                                 modifier =
-                                    Modifier.semantics {
+                                    Modifier.size(32.dp).semantics {
                                         contentDescription = "Add task to ${status.label}"
                                     },
                                 enabled = !state.busy,
+                                contentPadding = PaddingValues(0.dp),
+                                colors =
+                                    ButtonDefaults.textButtonColors(contentColor = Color(0xFF5E6475)),
                             ) {
-                                Text("+")
+                                Text("+", style = MaterialTheme.typography.titleLarge)
                             }
                         }
                         LazyColumn(
@@ -178,7 +190,8 @@ internal fun BoardColumns(
                                 Modifier.weight(1f)
                                     .testTag("column-${status.name}")
                                     .onGloballyPositioned { columns[status] = it.boundsInRoot() },
-                            verticalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalArrangement = Arrangement.spacedBy(10.dp),
+                            contentPadding = PaddingValues(bottom = 2.dp),
                         ) {
                             if (tasks.isEmpty())
                                 item {
@@ -186,8 +199,9 @@ internal fun BoardColumns(
                                         if (state.query.isNotBlank() || state.area != null)
                                             "No matching tasks"
                                         else "No tasks yet. Add one to get started.",
-                                        modifier = Modifier.padding(vertical = 24.dp),
-                                        style = MaterialTheme.typography.bodyMedium,
+                                        modifier = Modifier.padding(horizontal = 4.dp, vertical = 20.dp),
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = WorkspaceStyle.muted,
                                     )
                                 }
                             items(tasks, key = Task::id) { task ->
@@ -228,7 +242,27 @@ internal fun BoardColumns(
                             }
                             if (preview?.status == status && preview.beforeId == null)
                                 item { DropIndicator() }
-                            item { Spacer(Modifier.height(48.dp)) }
+                            item {
+                                // The quiet "Add task" row that ends every column in the design.
+                                TextButton(
+                                    onClick = { onIntent(BoardIntent.Create(status)) },
+                                    enabled = !state.busy,
+                                    modifier =
+                                        Modifier.fillMaxWidth().testTag("column-add-${status.name}"),
+                                    contentPadding = PaddingValues(horizontal = 6.dp),
+                                    colors =
+                                        ButtonDefaults.textButtonColors(
+                                            contentColor = Color(0xFF68768A)
+                                        ),
+                                ) {
+                                    Text(
+                                        "+   Add task",
+                                        Modifier.fillMaxWidth(),
+                                        style = MaterialTheme.typography.labelMedium,
+                                    )
+                                }
+                            }
+                            item { Spacer(Modifier.height(40.dp)) }
                         }
                     }
                 }

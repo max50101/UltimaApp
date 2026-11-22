@@ -1,6 +1,20 @@
 # Ultima — Apple-inspired workspace v3
 
-Status: redesigned HTML concept ready for owner review, 2026-11-21. Visual approval remains pending; the approved product architecture is unchanged.
+Status: v3 approved by the owner on 2026-11-22. The application keeps its own menu (Today, Tasks, Time, Focus, Shared inbox, Terminals, Reminders, Devices with the server connection, Settings); only the look follows the prototype. The approved product architecture is unchanged.
+
+## Compose port (C2 of the remaining plan)
+
+Found on 2026-11-22: the tokens, typography, shapes, sidebar and the shared screen surfaces were already taken from the prototype in earlier milestones, so the port is a screen-by-screen finish, not a rewrite.
+
+| Part | State |
+|---|---|
+| Tokens, typography, shapes (`WorkspaceTheme.kt`) | Done earlier; a soft shadow matching `--shadow` added 2026-11-22 and used for panels, task cards, the timer dock and the selected menu item |
+| Sidebar (`WorkspaceNavigation.kt`) | Done earlier |
+| Task board | Done 2026-11-22: card layout (tag, drag grip and actions on top; title; notes; divider; date and estimate below), column tint, header and the closing "Add task" row, compact search field, task count |
+| Settings | Done 2026-11-21 (C3) |
+| Today, Time, Focus, Shared inbox, Reminders, Devices, Terminals | Use the shared v3 surfaces; not yet compared with the prototype screen by screen |
+
+Kept from the application where the prototype has no counterpart: the completion checkbox on a task card (the prototype completes only by moving), and "No date" when a task has no planned date.
 
 ## Open the design
 

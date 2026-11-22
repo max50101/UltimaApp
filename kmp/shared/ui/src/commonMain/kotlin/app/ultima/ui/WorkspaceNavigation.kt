@@ -194,13 +194,13 @@ private fun NavigationItem(
     Surface(
         onClick = { onActivity(ActivityIntent.Navigate(destination)) },
         modifier =
-            Modifier.fillMaxWidth().testTag("navigation-${destination.name}").semantics {
-                this.selected = selected
-            },
+            Modifier.fillMaxWidth()
+                .then(if (selected) Modifier.softShadow(RoundedCornerShape(10.dp), 6) else Modifier)
+                .testTag("navigation-${destination.name}")
+                .semantics { this.selected = selected },
         shape = RoundedCornerShape(10.dp),
         color = if (selected) Color.White.copy(alpha = .9f) else Color.Transparent,
         border = if (selected) BorderStroke(1.dp, Color.White) else null,
-        shadowElevation = if (selected) 1.dp else 0.dp,
     ) {
         Row(
             Modifier.heightIn(min = 48.dp).padding(horizontal = 12.dp, vertical = 8.dp),

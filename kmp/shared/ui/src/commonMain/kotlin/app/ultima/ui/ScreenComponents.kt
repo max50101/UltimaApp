@@ -46,9 +46,8 @@ internal fun ScreenHeading(title: String, subtitle: String) {
 @Composable
 internal fun ScreenSection(title: String? = null, content: @Composable ColumnScope.() -> Unit) {
     Surface(
-        Modifier.fillMaxWidth(),
+        Modifier.fillMaxWidth().softShadow(MaterialTheme.shapes.large),
         color = MaterialTheme.colorScheme.surface,
-        shadowElevation = 1.dp,
         shape = MaterialTheme.shapes.large,
         border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
     ) {

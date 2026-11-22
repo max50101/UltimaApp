@@ -1,14 +1,20 @@
 package app.ultima.ui
 
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectDragGesturesAfterLongPress
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.*
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.scale
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.geometry.Offset
@@ -61,148 +67,100 @@ internal fun TaskCard(
     DisposableEffect(Unit) { onDispose { releasePin() } }
     val focusRequester = remember { FocusRequester() }
     LaunchedEffect(focused, busy) { if (focused && !busy) focusRequester.requestFocus() }
-    Card(
-        Modifier.fillMaxWidth()
-            .testTag("task-${task.id}")
-            .onGloballyPositioned { onBounds(it.boundsInRoot()) }
-            .alpha(if (dragging) 0.55f else 1f),
-        shape = RoundedCornerShape(12.dp),
-        border = BorderStroke(1.dp, WorkspaceStyle.line),
-        elevation = CardDefaults.cardElevation(defaultElevation = 1.dp),
-        colors = CardDefaults.cardColors(containerColor = Color.White),
+    val shape = RoundedCornerShape(12.dp)
+    Surface(
+        modifier =
+            Modifier.fillMaxWidth()
+                .testTag("task-${task.id}")
+                .onGloballyPositioned { onBounds(it.boundsInRoot()) }
+                .alpha(if (dragging) 0.4f else 1f)
+                .softShadow(shape, 5),
+        shape = shape,
+        border = BorderStroke(1.dp, Color(0xFFE5E6ED)),
+        color = Color.White,
     ) {
-        Column(Modifier.padding(15.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+        Column(Modifier.padding(15.dp)) {
             val area = task.draft.area.ifBlank { "Task" }
-            val tagColor =
+            val (tagBack, tagText) =
                 when (area.lowercase()) {
-                    "personal" -> Color(0xFF77539B)
-                    "home" -> Color(0xFF4C7154)
-                    else -> Color(0xFF4263A3)
+                    "personal" -> Color(0xFFF2EDFA) to Color(0xFF77539B)
+                    "home" -> Color(0xFFEDF5EF) to Color(0xFF4C7154)
+                    else -> Color(0xFFEDF2FF) to Color(0xFF4263A3)
                 }
-            Row(
-                Modifier.fillMaxWidth(),
-                verticalAlignment = androidx.compose.ui.Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween,
-            ) {
-                Surface(color = tagColor.copy(alpha = .1f), shape = RoundedCornerShape(5.dp)) {
-                    Text(
-                        area,
-                        Modifier.padding(horizontal = 7.dp, vertical = 3.dp),
-                        color = tagColor,
-                        style = MaterialTheme.typography.labelSmall,
-                    )
-                }
-            }
-            Row(Modifier.fillMaxWidth()) {
-                TextButton(
-                    onClick = { onIntent(BoardIntent.Edit(task.id)) },
-                    enabled = !busy,
-                    modifier = Modifier.weight(1f).focusRequester(focusRequester),
-                    contentPadding = PaddingValues(0.dp),
+            // Compact controls as in the design; the pointer targets stay 28 dp for the desktop.
+            CompositionLocalProvider(LocalMinimumInteractiveComponentSize provides 28.dp) {
+                Row(
+                    Modifier.fillMaxWidth().padding(bottom = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    Text(
-                        task.draft.title,
-                        modifier = Modifier.fillMaxWidth(),
-                        maxLines = 3,
-                        overflow = TextOverflow.Ellipsis,
-                        color = Ink,
-                        fontWeight = FontWeight.SemiBold,
-                    )
-                }
-            }
-            if (task.draft.notes.isNotBlank())
-                Text(
-                    task.draft.notes,
-                    maxLines = 2,
-                    overflow = TextOverflow.Ellipsis,
-                    style = MaterialTheme.typography.bodySmall,
-                    color = WorkspaceStyle.muted,
-                )
-            val details =
-                listOfNotNull(
-                    task.draft.plannedDate.takeIf(String::isNotBlank),
-                    task.draft.estimateMinutes.takeIf(String::isNotBlank)?.let { "$it min" },
-                )
-            HorizontalDivider(color = WorkspaceStyle.line.copy(alpha = .6f))
-            if (details.isNotEmpty())
-                Text(
-                    details.joinToString(" · "),
-                    style = MaterialTheme.typography.bodySmall,
-                    color = WorkspaceStyle.muted,
-                )
-            if (actions?.runningTaskId == task.id) {
-                Surface(color = WorkspaceStyle.soft, shape = RoundedCornerShape(6.dp)) {
-                    Text(
-                        "Timer running on this device",
-                        Modifier.fillMaxWidth().padding(8.dp),
-                        style = MaterialTheme.typography.labelSmall,
-                        color = WorkspaceStyle.accent,
-                    )
-                }
-            }
-            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                Text(
-                    "⠿",
-                    style = MaterialTheme.typography.labelSmall,
-                    modifier =
-                        Modifier.testTag("drag-${task.id}")
-                            .onGloballyPositioned { handleOrigin = it.boundsInRoot().topLeft }
-                            .pointerInput(task.id, busy) {
-                                if (!busy)
-                                    detectDragGesturesAfterLongPress(
-                                        onDragStart = {
-                                            // Keep this lazy item composed until the pointer
-                                            // gesture completes.
-                                            gestureActive = true
-                                            pin = container?.pin()
-                                            start(handleOrigin + it)
-                                        },
-                                        onDragEnd = {
-                                            gestureActive = false
-                                            end()
-                                            releasePin()
-                                        },
-                                        onDragCancel = {
-                                            if (gestureActive) {
-                                                gestureActive = false
-                                                cancel()
-                                            }
-                                            releasePin()
-                                        },
-                                        onDrag = { change, delta ->
-                                            change.consume()
-                                            drag(delta)
-                                        },
-                                    )
-                            }
-                            .padding(12.dp)
-                            .semantics {
-                                contentDescription =
-                                    "Hold to drag ${task.draft.title}. Move controls are in Actions."
-                            },
-                )
-                Checkbox(
-                    checked = task.completed,
-                    enabled = !busy,
-                    onCheckedChange = {
-                        onIntent(
-                            BoardIntent.Move(task.id, if (it) TaskStatus.DONE else TaskStatus.TODO)
+                    Surface(color = tagBack, shape = RoundedCornerShape(5.dp)) {
+                        Text(
+                            area,
+                            Modifier.padding(horizontal = 7.dp, vertical = 3.dp),
+                            color = tagText,
+                            style = MaterialTheme.typography.labelSmall,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
                         )
-                    },
-                    modifier =
-                        Modifier.semantics { contentDescription = "Complete ${task.draft.title}" },
-                )
-                Box {
-                    TextButton(
-                        onClick = { menu = true },
-                        enabled = !busy,
-                        modifier =
-                            Modifier.semantics {
-                                contentDescription = "Actions for ${task.draft.title}"
-                            },
-                    ) {
-                        Text("•••")
                     }
+                    Spacer(Modifier.weight(1f))
+                    Text(
+                        "⠿",
+                        color = Color(0xFF8B95A4),
+                        style = MaterialTheme.typography.labelLarge,
+                        modifier =
+                            Modifier.testTag("drag-${task.id}")
+                                .onGloballyPositioned { handleOrigin = it.boundsInRoot().topLeft }
+                                .pointerInput(task.id, busy) {
+                                    if (!busy)
+                                        detectDragGesturesAfterLongPress(
+                                            onDragStart = {
+                                                // Keep this lazy item composed until the pointer
+                                                // gesture completes.
+                                                gestureActive = true
+                                                pin = container?.pin()
+                                                start(handleOrigin + it)
+                                            },
+                                            onDragEnd = {
+                                                gestureActive = false
+                                                end()
+                                                releasePin()
+                                            },
+                                            onDragCancel = {
+                                                if (gestureActive) {
+                                                    gestureActive = false
+                                                    cancel()
+                                                }
+                                                releasePin()
+                                            },
+                                            onDrag = { change, delta ->
+                                                change.consume()
+                                                drag(delta)
+                                            },
+                                        )
+                                }
+                                .padding(horizontal = 8.dp, vertical = 6.dp)
+                                .semantics {
+                                    contentDescription =
+                                        "Hold to drag ${task.draft.title}. Move controls are in Actions."
+                                },
+                    )
+                    Box {
+                        Box(
+                            Modifier.size(28.dp)
+                                .clip(RoundedCornerShape(7.dp))
+                                .clickable(enabled = !busy, role = Role.Button) { menu = true }
+                                .semantics {
+                                    contentDescription = "Actions for ${task.draft.title}"
+                                },
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Text(
+                                "···",
+                                color = Color(0xFF8B95A4),
+                                style = MaterialTheme.typography.titleMedium,
+                            )
+                        }
                     DropdownMenu(menu, { menu = false }) {
                         if (actions != null) {
                             DropdownMenuItem(
@@ -256,6 +214,90 @@ internal fun TaskCard(
                             },
                         )
                     }
+                    }
+                }
+                Text(
+                    task.draft.title,
+                    modifier =
+                        Modifier.fillMaxWidth()
+                            .focusRequester(focusRequester)
+                            .clip(RoundedCornerShape(6.dp))
+                            .clickable(enabled = !busy, role = Role.Button) {
+                                onIntent(BoardIntent.Edit(task.id))
+                            }
+                            .padding(vertical = 2.dp),
+                    maxLines = 3,
+                    overflow = TextOverflow.Ellipsis,
+                    color = Ink,
+                    style = MaterialTheme.typography.titleSmall,
+                )
+                if (task.draft.notes.isNotBlank())
+                    Text(
+                        task.draft.notes,
+                        Modifier.padding(top = 4.dp),
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = WorkspaceStyle.muted,
+                    )
+                HorizontalDivider(
+                    Modifier.padding(top = 14.dp, bottom = 6.dp),
+                    color = Color(0xFFF0F0F5),
+                )
+                Row(
+                    Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    Checkbox(
+                        checked = task.completed,
+                        enabled = !busy,
+                        onCheckedChange = {
+                            onIntent(
+                                BoardIntent.Move(task.id, if (it) TaskStatus.DONE else TaskStatus.TODO)
+                            )
+                        },
+                        modifier =
+                            Modifier.scale(0.8f).semantics {
+                                contentDescription = "Complete ${task.draft.title}"
+                            },
+                    )
+                    Text(
+                        task.draft.plannedDate.ifBlank { "No date" },
+                        Modifier.weight(1f),
+                        style = MaterialTheme.typography.labelSmall,
+                        color = WorkspaceStyle.muted,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    task.draft.estimateMinutes.takeIf(String::isNotBlank)?.let { minutes ->
+                        Box(
+                            Modifier.size(5.dp)
+                                .background(
+                                    if (task.completed) WorkspaceStyle.green else Color(0xFFC88426),
+                                    CircleShape,
+                                )
+                        )
+                        Text(
+                            "$minutes min",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = WorkspaceStyle.muted,
+                        )
+                    }
+                }
+            }
+            if (actions?.runningTaskId == task.id) {
+                Surface(
+                    Modifier.padding(top = 8.dp),
+                    color = Color(0xFFEDF4FF),
+                    shape = RoundedCornerShape(6.dp),
+                ) {
+                    Text(
+                        "Timer running on this device",
+                        Modifier.fillMaxWidth().padding(7.dp),
+                        style = MaterialTheme.typography.labelSmall,
+                        color = Color(0xFF245FBA),
+                    )
                 }
             }
         }
