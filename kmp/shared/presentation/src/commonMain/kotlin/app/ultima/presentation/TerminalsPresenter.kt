@@ -113,7 +113,6 @@ class TerminalsPresenter(
                                             if (intent.step == 0) TERMINAL_FONT_DEFAULT
                                             else (now.fontSize + intent.step).coerceIn(TERMINAL_FONT_MIN, TERMINAL_FONT_MAX)
                                     )
-                                else -> now
                             }
                     )
                 }
@@ -176,7 +175,6 @@ class TerminalsPresenter(
                             sharing?.shareWithAll(intent.id)
                         else sharing?.stopSharing(intent.id)
                     is TerminalsIntent.Rename -> host.rename(intent.id, intent.title)
-                    else -> Unit
                 }
             } catch (cancelled: CancellationException) {
                 throw cancelled
