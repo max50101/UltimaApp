@@ -12,14 +12,14 @@ import app.ultima.presentation.FocusState
 internal fun FocusActivityHistory(state: FocusState, onIntent: (FocusIntent) -> Unit) {
     if (!state.sharing.linked) return
     Text("Recent synced focus activity", style = MaterialTheme.typography.titleMedium)
-    Text(
+    ScreenNote(
         "Up to 50 events, ordered by device-reported time. History may arrive late while offline and never controls another device."
     )
     TextButton(onClick = { onIntent(FocusIntent.RetryHistory) }, enabled = !state.busy) {
         Text("Retry activity uploads")
     }
     state.sharing.historyMessage?.let { Text(it, color = MaterialTheme.colorScheme.error) }
-    if (state.sharing.history.isEmpty()) Text("No synced focus activity yet.")
+    if (state.sharing.history.isEmpty()) ScreenNote("No synced focus activity yet.")
     state.sharing.history.forEach { event ->
         OutlinedCard(Modifier.fillMaxWidth()) {
             Text("${event.deviceName} · ${actionLabel(event.action)}", Modifier.padding(12.dp))

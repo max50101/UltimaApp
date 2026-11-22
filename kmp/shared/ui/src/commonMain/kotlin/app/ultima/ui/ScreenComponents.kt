@@ -159,6 +159,30 @@ internal fun ScreenDashboardColumns(first: @Composable () -> Unit, second: @Comp
     }
 }
 
+/** Explanatory text under a control or a heading: quieter than the content it explains. */
+@Composable
+internal fun ScreenNote(text: String, modifier: Modifier = Modifier) {
+    Text(text, modifier, style = MaterialTheme.typography.bodyMedium, color = WorkspaceStyle.muted)
+}
+
+/** The amber box of the design (`.callout`): a limit the user should know before relying on it. */
+@Composable
+internal fun ScreenCallout(text: String) {
+    Surface(
+        Modifier.fillMaxWidth(),
+        color = Color(0xFFFFF9EC),
+        shape = RoundedCornerShape(9.dp),
+        border = BorderStroke(1.dp, Color(0xFFEBD8AB)),
+    ) {
+        Text(
+            text,
+            Modifier.padding(horizontal = 16.dp, vertical = 14.dp),
+            style = MaterialTheme.typography.labelLarge,
+            color = Color(0xFF795B21),
+        )
+    }
+}
+
 /** The small rounded label of the design (`.badge`): a state in one or two words. */
 @Composable
 internal fun ScreenBadge(text: String, tone: BadgeTone = BadgeTone.GRAY) {

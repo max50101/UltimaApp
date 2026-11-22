@@ -14,13 +14,16 @@ Found on 2026-11-22: the tokens, typography, shapes, sidebar and the shared scre
 | Settings | Done 2026-11-21 (C3) |
 | Today | Done 2026-11-23: page head with the small line above the title and **New task** on the right; session banner with the clock and its buttons on the right; **Up next** rows with a round tick, area and date, and a play button; panel actions in the panel head; focus panel and links to Terminals, Devices and Settings |
 | Time | Done 2026-11-23: "Current session" panel with a state badge, the large clock and **Pause / Resume timer** and **Stop timer**; session history as one panel with a table (activity, started, duration, status badge) that stacks in a narrow window; counters with the soft shadow |
-| Focus, Shared inbox, Reminders, Devices, Terminals | Use the shared v3 surfaces; not yet compared with the prototype screen by screen |
+| Focus | Done 2026-11-23: state badges on the rule and protection panels; the grey summary box that states the rule in one sentence; explanations in the quieter note style; the "runs on this device" limit as an amber callout |
+| Shared inbox, Reminders, Devices, Terminals | Use the shared v3 surfaces; not yet compared with the prototype screen by screen |
 
 Kept from the application where the prototype has no counterpart: the completion checkbox on a task card (the prototype completes only by moving), and "No date" when a task has no planned date.
 
 Today differs from the prototype where the prototype shows sample data: the title is "Today" instead of a greeting with a name; the three counters stay; "Recent rhythm" lists recorded sessions instead of a sample schedule; the banner offers **Open time tracking** instead of "Move to device", which the application does not have; **New task** opens the editor on the board.
 
 Time differs in the same way: the counters and the chart show what this device recorded (session order, not a seven-day chart of confirmed hours); the history table has no Device column because a local session has no device name; "Move active timer" and "Change device" are not offered; **New activity** stays next to the chart.
+
+Focus keeps its own structure: the rule is edited in place on the page (the prototype shows a read-only rule with an "Edit rule" dialog), there is one rule, and protection is shown for this device only, with its real state instead of a sample device list.
 
 ## Open the design
 

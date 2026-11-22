@@ -16,10 +16,10 @@ private data class RuleImportReview(val rule: SharedFocusRule, val localRevision
 internal fun SharedFocusRules(state: FocusState, onIntent: (FocusIntent) -> Unit) {
     var selected by remember { mutableStateOf<RuleImportReview?>(null) }
     Text("Shared focus rules", style = MaterialTheme.typography.titleMedium)
-    Text(
+    ScreenNote(
         "Publish saved settings to your paired account. Imports are disabled local copies; each desktop chooses whether to activate. Activation and override settings stay on this device; activity facts sync separately. Native executable mappings never leave it."
     )
-    if (!state.sharing.linked) Text("Pair this workspace in Server to share rules.")
+    if (!state.sharing.linked) ScreenNote("Pair this workspace in Server to share rules.")
     else {
         AppButton(
             onClick = { onIntent(FocusIntent.Publish(state.policy.revision)) },
@@ -30,7 +30,7 @@ internal fun SharedFocusRules(state: FocusState, onIntent: (FocusIntent) -> Unit
         if (state.sharing.pending)
             Text("Publication queued; use Sync now in Server, or wait for automatic sync.")
         state.sharing.message?.let { Text(it, color = MaterialTheme.colorScheme.error) }
-        Text(
+        ScreenNote(
             "Up to 50 cached device publications. A newer publication never changes your active local rule."
         )
         state.sharing.rules.forEach { rule ->
@@ -53,7 +53,7 @@ internal fun SharedFocusRules(state: FocusState, onIntent: (FocusIntent) -> Unit
             }
         }
         if (state.policy.enabled)
-            Text("Disable local focus before importing another device's rule.")
+            ScreenNote("Disable local focus before importing another device's rule.")
     }
     FocusActivityHistory(state, onIntent)
     selected?.let { review ->

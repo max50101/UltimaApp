@@ -340,4 +340,19 @@ class FocusScreenTest {
             onNodeWithText("Steam is not running.").assertIsDisplayed()
             onNodeWithText("Steam was last closed at 14:05.").assertIsDisplayed()
         }
+
+    @org.junit.Test(timeout = 30000)
+    fun summaryFollowsTheConditionsBeingEdited() =
+        runDesktopComposeUiTest(width = 1440, height = 1000) {
+            setContent { FocusScreen(FocusState(loading = false), {}) }
+            onNodeWithText("Setup required").assertExists()
+            onNodeWithText("Unlock when any condition is met").assertExists()
+            onNodeWithText("OR").assertExists()
+            onNodeWithText("ALL conditions (AND)").performClick()
+            onNodeWithText("Unlock when all conditions are met").assertExists()
+            onNodeWithText("AND").assertExists()
+            onNodeWithContentDescription("Selected tasks are all Done").performClick()
+            onNodeWithText("Unlock when this condition is met").assertExists()
+            onNodeWithText("Time reaches 20:00").assertExists()
+        }
 }

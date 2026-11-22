@@ -67,13 +67,13 @@ internal fun FocusRuleEditor(
                 )
             },
         )
-        Text(
+        ScreenNote(
             "Each local midnight resets the time condition and today's override. Gaps advance to the next valid time; repeated times use the first occurrence."
         )
     }
     state.day?.let {
         Text("Today's release: ${it.releaseLabel}")
-        it.notice?.let { notice -> Text(notice) }
+        it.notice?.let { notice -> ScreenNote(notice) }
     }
     HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
     Text("Distractions", style = MaterialTheme.typography.titleMedium)
@@ -83,7 +83,7 @@ internal fun FocusRuleEditor(
                 draft.copy(appIds = if (selected) draft.appIds + app.id else draft.appIds - app.id)
             )
         }
-        Text(app.detail)
+        ScreenNote(app.detail)
     }
     FocusWebsites(state, draft, editable, onDraft)
 }
@@ -147,7 +147,7 @@ private fun FocusWebsites(
         }
     }
     if (rejected) Text("Enter a domain such as example.com.", color = MaterialTheme.colorScheme.error)
-    Text("The domain and all its subdomains are blocked.")
+    ScreenNote("The domain and all its subdomains are blocked.")
 }
 
 @Composable
