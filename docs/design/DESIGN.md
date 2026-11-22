@@ -12,9 +12,12 @@ Found on 2026-11-22: the tokens, typography, shapes, sidebar and the shared scre
 | Sidebar (`WorkspaceNavigation.kt`) | Done earlier |
 | Task board | Done 2026-11-22: card layout (tag, drag grip and actions on top; title; notes; divider; date and estimate below), column tint, header and the closing "Add task" row, compact search field, task count |
 | Settings | Done 2026-11-21 (C3) |
-| Today, Time, Focus, Shared inbox, Reminders, Devices, Terminals | Use the shared v3 surfaces; not yet compared with the prototype screen by screen |
+| Today | Done 2026-11-23: page head with the small line above the title and **New task** on the right; session banner with the clock and its buttons on the right; **Up next** rows with a round tick, area and date, and a play button; panel actions in the panel head; focus panel and links to Terminals, Devices and Settings |
+| Time, Focus, Shared inbox, Reminders, Devices, Terminals | Use the shared v3 surfaces; not yet compared with the prototype screen by screen |
 
 Kept from the application where the prototype has no counterpart: the completion checkbox on a task card (the prototype completes only by moving), and "No date" when a task has no planned date.
+
+Today differs from the prototype where the prototype shows sample data: the title is "Today" instead of a greeting with a name; the three counters stay; "Recent rhythm" lists recorded sessions instead of a sample schedule; the banner offers **Open time tracking** instead of "Move to device", which the application does not have; **New task** opens the editor on the board.
 
 ## Open the design
 

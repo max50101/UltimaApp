@@ -105,6 +105,37 @@ class PrototypeDesignTest {
         }
 
     @org.junit.Test(timeout = 30000)
+    fun todayStartsCompletesAndCreatesTasks() =
+        runDesktopComposeUiTest(width = 1440, height = 1000) {
+            val board = mutableListOf<BoardIntent>()
+            val activity = mutableListOf<ActivityIntent>()
+            setContent {
+                TodayScreen(
+                    TaskBoardState(tasks = tasks, loading = false),
+                    ActivityState(loading = false, destination = WorkspaceDestination.TODAY),
+                    { board += it },
+                    { activity += it },
+                )
+            }
+            onNodeWithContentDescription("Track Read a chapter").performClick()
+            onNodeWithContentDescription("Complete Read a chapter").performClick()
+            onNodeWithText("+  New task").performClick()
+            onNodeWithText("Review focus rule").performScrollTo().performClick()
+            assertEquals(
+                listOf(BoardIntent.Move("task-1", TaskStatus.DONE), BoardIntent.Create()),
+                board,
+            )
+            assertEquals(
+                listOf(
+                    ActivityIntent.Start("task-1", "Read a chapter"),
+                    ActivityIntent.Navigate(WorkspaceDestination.TASKS),
+                    ActivityIntent.Navigate(WorkspaceDestination.FOCUS),
+                ),
+                activity,
+            )
+        }
+
+    @org.junit.Test(timeout = 30000)
     fun narrowLargeTextRetainsNavigationDockAndSettingsActions() =
         runDesktopComposeUiTest(width = 480, height = 1000) {
             var destination by mutableStateOf(WorkspaceDestination.SETTINGS)

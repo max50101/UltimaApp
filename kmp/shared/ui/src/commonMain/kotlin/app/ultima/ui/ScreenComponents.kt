@@ -4,6 +4,7 @@ import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.layout.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.Composable
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
@@ -21,30 +22,47 @@ internal fun ScreenSurface(content: @Composable () -> Unit) {
     }
 }
 
+/** The page head of the design: a small line above the title and, when given, actions on the right. */
 @Composable
-internal fun ScreenHeading(title: String, subtitle: String) {
-    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-        Text(
-            "YOUR WORKSPACE",
-            style = MaterialTheme.typography.labelSmall,
-            color = WorkspaceStyle.muted,
-        )
-        Text(
-            title,
-            modifier = Modifier.semantics { heading() },
-            style = MaterialTheme.typography.headlineLarge,
-            fontWeight = FontWeight.Bold,
-        )
-        Text(
-            subtitle,
-            style = MaterialTheme.typography.bodyMedium,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-        )
+internal fun ScreenHeading(
+    title: String,
+    subtitle: String,
+    eyebrow: String = "YOUR WORKSPACE",
+    actions: (@Composable RowScope.() -> Unit)? = null,
+) {
+    Row(
+        Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.spacedBy(20.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Text(
+                eyebrow,
+                style = MaterialTheme.typography.labelSmall,
+                color = WorkspaceStyle.muted,
+            )
+            Text(
+                title,
+                modifier = Modifier.semantics { heading() },
+                style = MaterialTheme.typography.headlineLarge,
+                fontWeight = FontWeight.Bold,
+            )
+            Text(
+                subtitle,
+                style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
+        if (actions != null) actions()
     }
 }
 
 @Composable
-internal fun ScreenSection(title: String? = null, content: @Composable ColumnScope.() -> Unit) {
+internal fun ScreenSection(
+    title: String? = null,
+    action: (@Composable () -> Unit)? = null,
+    content: @Composable ColumnScope.() -> Unit,
+) {
     Surface(
         Modifier.fillMaxWidth().softShadow(MaterialTheme.shapes.large),
         color = MaterialTheme.colorScheme.surface,
@@ -53,12 +71,19 @@ internal fun ScreenSection(title: String? = null, content: @Composable ColumnSco
     ) {
         Column(Modifier.padding(24.dp), verticalArrangement = Arrangement.spacedBy(14.dp)) {
             if (title != null)
-                Text(
-                    title,
-                    modifier = Modifier.semantics { heading() },
-                    style = MaterialTheme.typography.titleMedium,
-                    fontWeight = FontWeight.SemiBold,
-                )
+                Row(
+                    Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(
+                        title,
+                        modifier = Modifier.weight(1f).semantics { heading() },
+                        style = MaterialTheme.typography.titleMedium,
+                        fontWeight = FontWeight.SemiBold,
+                    )
+                    if (action != null) action()
+                }
             content()
         }
     }
