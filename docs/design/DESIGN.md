@@ -15,7 +15,8 @@ Found on 2026-11-22: the tokens, typography, shapes, sidebar and the shared scre
 | Today | Done 2026-11-23: page head with the small line above the title and **New task** on the right; session banner with the clock and its buttons on the right; **Up next** rows with a round tick, area and date, and a play button; panel actions in the panel head; focus panel and links to Terminals, Devices and Settings |
 | Time | Done 2026-11-23: "Current session" panel with a state badge, the large clock and **Pause / Resume timer** and **Stop timer**; session history as one panel with a table (activity, started, duration, status badge) that stacks in a narrow window; counters with the soft shadow |
 | Focus | Done 2026-11-23: state badges on the rule and protection panels; the grey summary box that states the rule in one sentence; explanations in the quieter note style; the "runs on this device" limit as an amber callout |
-| Shared inbox, Reminders, Devices, Terminals | Use the shared v3 surfaces; not yet compared with the prototype screen by screen |
+| Shared inbox | Done 2026-11-23: **Send something** in the page head; each file, shared file and text entry starts with the icon tile, name, one line of detail and a state badge; received text in a grey box; the empty state as the blue note; quieter explanations in the composer |
+| Reminders, Devices, Terminals | Use the shared v3 surfaces; not yet compared with the prototype screen by screen |
 
 Kept from the application where the prototype has no counterpart: the completion checkbox on a task card (the prototype completes only by moving), and "No date" when a task has no planned date.
 
@@ -24,6 +25,8 @@ Today differs from the prototype where the prototype shows sample data: the titl
 Time differs in the same way: the counters and the chart show what this device recorded (session order, not a seven-day chart of confirmed hours); the history table has no Device column because a local session has no device name; "Move active timer" and "Change device" are not offered; **New activity** stays next to the chart.
 
 Focus keeps its own structure: the rule is edited in place on the page (the prototype shows a read-only rule with an "Edit rule" dialog), there is one rule, and protection is shown for this device only, with its real state instead of a sample device list.
+
+Shared inbox keeps one panel per entry instead of one "Ready to pick up" panel, because an entry carries its own notes and actions (save, retry, revoke) and the list can be long. The prototype's "Send to" and "A clear delivery trail" panels are not added: the composer already chooses the recipient and explains delivery.
 
 ## Open the design
 

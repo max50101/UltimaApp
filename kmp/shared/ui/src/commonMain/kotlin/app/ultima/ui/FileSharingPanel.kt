@@ -22,7 +22,7 @@ internal fun FileSharingPanel(
     val sources = state.status.items.filter { it.shareable && it.phase == TransferPhase.UPLOADED }
     val source = sources.firstOrNull { it.id == selected }
     ScreenSection("Share with another user") {
-        Text(
+        ScreenNote(
             "Both accounts must use this backend. Upload a sharing source, then enter the recipient's one-use receive code to grant their account access."
         )
         AppButton(onClick = { onChoose("@share") }, enabled = !state.busy && !pickerBusy) {
@@ -63,11 +63,12 @@ internal fun FileSharingPanel(
         Text(
             "The recipient chooses Save as. Revocation stops future server chunks after confirmation; copies already downloaded cannot be retracted.",
             style = MaterialTheme.typography.bodySmall,
+            color = WorkspaceStyle.muted,
         )
     }
     Spacer(Modifier.height(20.dp))
     ScreenSection("Receive from another user") {
-        Text(
+        ScreenNote(
             "Generate a code and send it to the intended sender. It grants one file to your account; any of your paired devices can explicitly save it."
         )
         AppOutlinedButton(onClick = { onIntent(FileIntent.ReceiveCode) }, enabled = !state.busy) {
@@ -78,6 +79,7 @@ internal fun FileSharingPanel(
             Text(
                 "One use · expires 10 minutes after generation. This is not a public download link.",
                 style = MaterialTheme.typography.bodySmall,
+                color = WorkspaceStyle.muted,
             )
         }
         state.status.sharing.notice?.let {
@@ -90,8 +92,13 @@ internal fun FileSharingPanel(
 internal fun SharedGrantCard(item: FileGrantItem, busy: Boolean, onIntent: (FileIntent) -> Unit) {
     var confirm by remember(item.id) { mutableStateOf(false) }
     ScreenSection {
-        Text(item.fileName, style = MaterialTheme.typography.titleMedium)
-        Text("Account access for ${item.peer}")
+        TransferHead(true, item.fileName, "Account access for ${item.peer}") {
+            when {
+                item.revokePending -> ScreenBadge("Revoking", BadgeTone.AMBER)
+                item.state == "ACTIVE" -> ScreenBadge("Shared", BadgeTone.GREEN)
+                else -> ScreenBadge("Ended")
+            }
+        }
         Text(
             if (item.revokePending) "Revocation waiting for server"
             else
@@ -99,12 +106,15 @@ internal fun SharedGrantCard(item: FileGrantItem, busy: Boolean, onIntent: (File
                     "ACTIVE" -> "Access granted"
                     "REVOKED" -> "Access revoked"
                     else -> "Delivery expired or unavailable"
-                }
+                },
+            style = MaterialTheme.typography.labelLarge,
+            color = WorkspaceStyle.muted,
         )
         if (item.savedAt != null)
             Text(
                 "Recipient account reports saved and verified",
                 style = MaterialTheme.typography.labelLarge,
+                color = WorkspaceStyle.muted,
             )
         if (item.state == "ACTIVE" && !item.revokePending)
             TextButton(onClick = { confirm = true }, enabled = !busy) {

@@ -1,9 +1,20 @@
 package app.ultima.ui
 
+import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.semantics.*
 import androidx.compose.ui.unit.dp
 import app.ultima.domain.*
@@ -19,7 +30,7 @@ internal fun FileTransferControls(
     onChoose: (String) -> Unit,
 ) {
     ScreenSection("Files") {
-        Text(
+        ScreenNote(
             "Choose a file to queue a private snapshot (up to 64 MiB). Received files download only after Save as; saved files are never opened automatically."
         )
         FlowRow(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
@@ -31,10 +42,11 @@ internal fun FileTransferControls(
             }
 
         }
-        if (recipient == null) Text("Choose a recipient above before adding a file.")
+        if (recipient == null) ScreenNote("Choose a recipient above before adding a file.")
         Text(
             "Transfers resume when this workspace reopens and reconnects. Save receipts are device reports; they do not confirm a file was opened or read.",
             style = MaterialTheme.typography.bodySmall,
+            color = WorkspaceStyle.muted,
         )
         state.error?.let {
             Text(
@@ -60,8 +72,32 @@ internal fun FileTransferCard(
 ) {
     var revoke by remember(item.id, item.phase) { mutableStateOf(false) }
     ScreenSection {
-        Text(item.name, style = MaterialTheme.typography.titleMedium)
-        Text((if (item.direction == TransferDirection.OUTGOING) "To " else "From ") + item.peer)
+        TransferHead(
+            outgoing = item.direction == TransferDirection.OUTGOING,
+            title = item.name,
+            detail =
+                (if (item.direction == TransferDirection.OUTGOING) "To " else "From ") +
+                    item.peer +
+                    " · ${fileSize(item.progress)} / ${fileSize(item.size)}",
+        ) {
+            when (item.phase) {
+                TransferPhase.PREPARING,
+                TransferPhase.QUEUED -> ScreenBadge("Waiting")
+                TransferPhase.UPLOADING,
+                TransferPhase.DOWNLOADING ->
+                    ScreenBadge(
+                        "${if (item.size == 0L) 100 else item.progress * 100 / item.size}%",
+                        BadgeTone.BLUE,
+                    )
+                TransferPhase.UPLOADED -> ScreenBadge("On server", BadgeTone.GREEN)
+                TransferPhase.AVAILABLE -> ScreenBadge("Ready", BadgeTone.BLUE)
+                TransferPhase.DOWNLOADED -> ScreenBadge("Saved", BadgeTone.GREEN)
+                TransferPhase.CANCEL_PENDING,
+                TransferPhase.CANCELLED,
+                TransferPhase.EXPIRED -> ScreenBadge("Ended")
+                TransferPhase.FAILED -> ScreenBadge("Attention", BadgeTone.AMBER)
+            }
+        }
         Text(
             when (item.phase) {
                 TransferPhase.PREPARING -> "Preparing private snapshot"
@@ -78,6 +114,7 @@ internal fun FileTransferCard(
                 TransferPhase.EXPIRED -> "Server access ended or expired"
             },
             style = MaterialTheme.typography.labelLarge,
+            color = WorkspaceStyle.muted,
         )
         if (
             item.direction == TransferDirection.OUTGOING &&
@@ -88,6 +125,7 @@ internal fun FileTransferCard(
                 if (item.recipientSavedAt != null) "Recipient reports saved and verified"
                 else "No save receipt yet",
                 style = MaterialTheme.typography.labelLarge,
+                color = WorkspaceStyle.muted,
             )
         }
         if (item.direction == TransferDirection.INCOMING && item.receiptPending)
@@ -102,7 +140,6 @@ internal fun FileTransferCard(
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
         }
-        Text("${fileSize(item.progress)} / ${fileSize(item.size)}")
         if (
             item.phase in
                 setOf(TransferPhase.QUEUED, TransferPhase.UPLOADING, TransferPhase.DOWNLOADING)
@@ -112,6 +149,7 @@ internal fun FileTransferCard(
                     if (item.size == 0L) 1f
                     else (item.progress.toDouble() / item.size).toFloat().coerceIn(0f, 1f)
                 },
+                trackColor = Color(0xFFE6EAF2),
                 modifier =
                     Modifier.fillMaxWidth().semantics {
                         contentDescription = "Transfer progress for ${item.name}"
@@ -184,6 +222,60 @@ internal fun FileTransferCard(
             },
             dismissButton = { TextButton(onClick = { revoke = false }) { Text("Keep available") } },
         )
+}
+
+/**
+ * The first line of an inbox entry in the design: an icon tile, the name with one line of detail,
+ * and the state on the right.
+ */
+@Composable
+internal fun TransferHead(
+    outgoing: Boolean,
+    title: String,
+    detail: String,
+    state: @Composable () -> Unit,
+) {
+    Row(
+        Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.spacedBy(13.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Box(
+            Modifier.size(40.dp, 44.dp)
+                .background(Color(0xFFF1F4FA), RoundedCornerShape(8.dp))
+                .border(1.dp, Color(0xFFDEE5F0), RoundedCornerShape(8.dp)),
+            contentAlignment = Alignment.Center,
+        ) {
+            val ink = Color(0xFF677D9E)
+            Canvas(Modifier.size(18.dp).clearAndSetSemantics {}) {
+                val stroke = Stroke(width = 1.6.dp.toPx(), cap = StrokeCap.Round)
+                val w = size.width
+                val h = size.height
+                if (outgoing) {
+                    // An arrow leaving to the upper right.
+                    drawLine(ink, Offset(w * 0.2f, h * 0.8f), Offset(w * 0.8f, h * 0.2f), stroke.width, StrokeCap.Round)
+                    drawLine(ink, Offset(w * 0.4f, h * 0.2f), Offset(w * 0.8f, h * 0.2f), stroke.width, StrokeCap.Round)
+                    drawLine(ink, Offset(w * 0.8f, h * 0.2f), Offset(w * 0.8f, h * 0.6f), stroke.width, StrokeCap.Round)
+                } else {
+                    // A sheet with two lines.
+                    drawRoundRect(
+                        ink,
+                        Offset(w * 0.2f, h * 0.08f),
+                        Size(w * 0.6f, h * 0.84f),
+                        CornerRadius(w * 0.1f),
+                        style = stroke,
+                    )
+                    drawLine(ink, Offset(w * 0.36f, h * 0.4f), Offset(w * 0.64f, h * 0.4f), stroke.width, StrokeCap.Round)
+                    drawLine(ink, Offset(w * 0.36f, h * 0.62f), Offset(w * 0.64f, h * 0.62f), stroke.width, StrokeCap.Round)
+                }
+            }
+        }
+        Column(Modifier.weight(1f)) {
+            Text(title, style = MaterialTheme.typography.titleSmall)
+            Text(detail, style = MaterialTheme.typography.bodySmall, color = WorkspaceStyle.muted)
+        }
+        state()
+    }
 }
 
 private fun fileSize(bytes: Long) =

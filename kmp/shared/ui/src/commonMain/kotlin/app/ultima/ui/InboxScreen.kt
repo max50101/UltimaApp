@@ -1,12 +1,15 @@
 package app.ultima.ui
 
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.semantics.*
 import androidx.compose.ui.unit.dp
 import app.ultima.domain.InboxDelivery
@@ -32,14 +35,19 @@ fun InboxScreen(
             verticalArrangement = Arrangement.spacedBy(20.dp),
         ) {
             item {
-                ScreenHeading("Shared inbox", "Pick up a note or file wherever you continue.")
-                FlowRow(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                ScreenHeading(
+                    "Shared inbox",
+                    "Pick up a note or file wherever you continue.",
+                    eyebrow = "BETWEEN YOUR DEVICES",
+                ) {
                     AppButton(
                         onClick = { composerOpen = !composerOpen },
                         enabled = state.status.linked,
                     ) {
                         Text(if (composerOpen) "Close composer" else "Send something")
                     }
+                }
+                FlowRow(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                     if (state.status.linked)
                         TextButton(
                             onClick = { onIntent(InboxIntent.Refresh) },
@@ -72,14 +80,14 @@ fun InboxScreen(
             if (!state.status.linked)
                 item {
                     ScreenSection {
-                        Text("Pair this workspace in Server to send and receive text and files.")
+                        ScreenNote("Pair this workspace in Server to send and receive text and files.")
                     }
                 }
             else {
                 if (composerOpen)
                     item {
                         ScreenSection("Send text") {
-                            Text(
+                            ScreenNote(
                                 "Choose another paired device. Queued text survives app restarts and sends during automatic sync. Server delivery expires after seven days."
                             )
                             Box {
@@ -106,7 +114,7 @@ fun InboxScreen(
                                 }
                             }
                             if (state.status.devices.isEmpty())
-                                Text(
+                                ScreenNote(
                                     "Refresh the inbox to load available devices. Pair another desktop if none are listed."
                                 )
                             OutlinedTextField(
@@ -142,6 +150,7 @@ fun InboxScreen(
                             Text(
                                 "Server acceptance and device receipt are separate. Neither confirms the message was read.",
                                 style = MaterialTheme.typography.bodySmall,
+                                color = WorkspaceStyle.muted,
                             )
                         }
                     }
@@ -176,19 +185,36 @@ fun InboxScreen(
                 item { Text("Recent text", style = MaterialTheme.typography.titleLarge) }
                 if (state.status.items.isEmpty())
                     item {
-                        ScreenSection {
+                        // The design's blue note: what the inbox does with incoming text.
+                        Surface(
+                            Modifier.fillMaxWidth(),
+                            color = Color(0xFFF4F6FC),
+                            shape = RoundedCornerShape(9.dp),
+                            border = BorderStroke(1.dp, Color(0xFFE1E6F2)),
+                        ) {
                             Text(
-                                "Your inbox is empty. Received text appears here; select it to copy. Nothing overwrites your clipboard."
+                                "Your inbox is empty. Received text appears here; select it to copy. Nothing overwrites your clipboard.",
+                                Modifier.padding(horizontal = 16.dp, vertical = 14.dp),
+                                style = MaterialTheme.typography.labelLarge,
+                                color = Color(0xFF5C6D88),
                             )
                         }
                     }
                 items(state.status.items, key = { it.id }) { item ->
                     ScreenSection {
-                        Text(
-                            (if (item.status == InboxDelivery.RECEIVED) "From " else "To ") +
-                                item.peer,
-                            style = MaterialTheme.typography.titleMedium,
-                        )
+                        val received = item.status == InboxDelivery.RECEIVED
+                        TransferHead(!received, (if (received) "From " else "To ") + item.peer, "Text") {
+                            when (item.status) {
+                                InboxDelivery.QUEUED -> ScreenBadge("Waiting")
+                                InboxDelivery.SENT ->
+                                    if (item.receivedAt != null)
+                                        ScreenBadge("Delivered", BadgeTone.GREEN)
+                                    else ScreenBadge("On server", BadgeTone.BLUE)
+                                InboxDelivery.RECEIVED -> ScreenBadge("Received", BadgeTone.GREEN)
+                                InboxDelivery.CANCELLED -> ScreenBadge("Ended")
+                                else -> ScreenBadge("Attention", BadgeTone.AMBER)
+                            }
+                        }
                         Text(
                             when (item.status) {
                                 InboxDelivery.QUEUED -> "Queued locally"
@@ -200,11 +226,18 @@ fun InboxScreen(
                                 else -> "Send failed"
                             },
                             style = MaterialTheme.typography.labelLarge,
+                            color = WorkspaceStyle.muted,
                         )
                         item.receiptNotice?.let {
                             Text(it, style = MaterialTheme.typography.bodySmall)
                         }
-                        SelectionContainer { Text(item.text) }
+                        Surface(
+                            Modifier.fillMaxWidth(),
+                            color = Color(0xFFF6F6F9),
+                            shape = RoundedCornerShape(12.dp),
+                        ) {
+                            SelectionContainer { Text(item.text, Modifier.padding(14.dp)) }
+                        }
                         item.error?.let { Text(it, color = MaterialTheme.colorScheme.error) }
                         if (item.status in setOf(InboxDelivery.QUEUED, InboxDelivery.FAILED))
                             TextButton(
