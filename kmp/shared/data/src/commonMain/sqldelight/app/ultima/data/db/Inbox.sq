@@ -1,0 +1,33 @@
+recent:
+SELECT * FROM inbox_local WHERE owner_id=? ORDER BY CASE WHEN status IN ('QUEUED','FAILED') THEN 0 ELSE 1 END,created_at DESC,id LIMIT 200;
+pending:
+SELECT * FROM inbox_local WHERE owner_id=? AND status='QUEUED' ORDER BY created_at,id LIMIT 100;
+cache:
+INSERT OR IGNORE INTO inbox_local VALUES(?,?,?,?,?,?,?,NULL);
+state:
+UPDATE inbox_local SET status=?,error=? WHERE owner_id=? AND id=?;
+retry:
+UPDATE inbox_local SET status='QUEUED',error=NULL WHERE owner_id=? AND status='FAILED';
+cancel:
+UPDATE inbox_local SET status='CANCELLED',error=NULL WHERE owner_id=? AND id=? AND status IN ('QUEUED','FAILED');
+cursor:
+SELECT cursor FROM inbox_cursor WHERE owner_id=? AND device_id=?;
+advance:
+INSERT OR REPLACE INTO inbox_cursor VALUES(?,?,?);
+resetCursors:
+UPDATE inbox_cursor SET cursor=0;
+devices:
+SELECT * FROM inbox_device WHERE owner_id=? ORDER BY name,id;
+clearDevices:
+DELETE FROM inbox_device WHERE owner_id=?;
+device:
+INSERT OR REPLACE INTO inbox_device VALUES(?,?,?);
+notice:
+SELECT message FROM inbox_notice WHERE singleton=1;
+setNotice:
+INSERT OR REPLACE INTO inbox_notice VALUES(1,?);
+clearNotice:
+DELETE FROM inbox_notice;
+
+waitingCount:
+SELECT count(*) FROM inbox_local WHERE owner_id=? AND status IN ('QUEUED','FAILED');

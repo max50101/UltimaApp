@@ -1,0 +1,264 @@
+package app.ultima.ui
+
+import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.lazy.*
+import androidx.compose.material3.*
+import androidx.compose.runtime.*
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.input.key.*
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.*
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import app.ultima.domain.*
+import app.ultima.presentation.*
+
+internal val Canvas = WorkspaceStyle.canvas
+internal val Ink = WorkspaceStyle.ink
+internal val Indigo = WorkspaceStyle.accent
+internal val Sidebar = WorkspaceStyle.sidebar
+
+data class TaskBoardActions(
+    val startTimer: (Task) -> Unit,
+    val reminder: (Task) -> Unit,
+    val ownsNavigation: Boolean = false,
+    val enabled: Boolean = true,
+    val runningTaskId: String? = null,
+)
+
+@Composable
+fun TaskBoardScreen(state: TaskBoardState, onIntent: (BoardIntent) -> Unit) =
+    TaskBoardScreen(state, null, onIntent)
+
+@Composable
+fun TaskBoardScreen(
+    state: TaskBoardState,
+    actions: TaskBoardActions?,
+    onIntent: (BoardIntent) -> Unit,
+) {
+    val addFocus = remember { FocusRequester() }
+    LaunchedEffect(state.focusTaskId, state.busy) {
+        if (
+            !state.busy &&
+                state.editor == null &&
+                state.focusTaskId != null &&
+                state.visibleTasks.none { it.id == state.focusTaskId }
+        )
+            addFocus.requestFocus()
+    }
+    WorkspaceTheme {
+        Surface(Modifier.fillMaxSize(), color = Canvas) {
+            BoxWithConstraints(Modifier.fillMaxSize().safeDrawingPadding()) {
+                val wide = maxWidth >= 900.dp
+                Row(Modifier.fillMaxSize()) {
+                    if (wide && actions?.ownsNavigation != true) BoardSidebar()
+                    Column(
+                        Modifier.weight(1f).fillMaxHeight().padding(if (wide) 24.dp else 12.dp),
+                        verticalArrangement = Arrangement.spacedBy(12.dp),
+                    ) {
+                        Row(
+                            Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                        ) {
+                            Column(Modifier.weight(1f)) {
+                                Text(
+                                    "MAKE ROOM FOR WHAT MATTERS",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = WorkspaceStyle.muted,
+                                    modifier = Modifier.padding(bottom = 10.dp),
+                                )
+                                Text(
+                                    "My tasks",
+                                    style = MaterialTheme.typography.headlineLarge,
+                                    fontWeight = FontWeight.Bold,
+                                )
+                                Text(
+                                    "A little structure. A lot more headspace.",
+                                    style = MaterialTheme.typography.bodySmall,
+                                )
+                            }
+                            AppButton(
+                                onClick = { onIntent(BoardIntent.Create()) },
+                                modifier = Modifier.focusRequester(addFocus),
+                                enabled = !state.loading && !state.busy,
+                            ) {
+                                Text("New task")
+                            }
+                        }
+                        TaskOverview(state)
+                        BoardFilters(state, onIntent)
+                        if (
+                            state.editor == null &&
+                                (state.message != null ||
+                                    state.error != null ||
+                                    state.rejectedMove != null)
+                        ) {
+                            Column(
+                                Modifier.fillMaxWidth().semantics {
+                                    liveRegion = LiveRegionMode.Polite
+                                }
+                            ) {
+                                Text(
+                                    state.error
+                                        ?: state.rejectedMove?.let {
+                                            "Move to ${it.status.label} has not been applied."
+                                        }
+                                        ?: state.message.orEmpty(),
+                                    maxLines = 3,
+                                    overflow = TextOverflow.Ellipsis,
+                                    color =
+                                        if (state.error != null) MaterialTheme.colorScheme.error
+                                        else Ink,
+                                )
+                                Row {
+                                    if (state.error != null)
+                                        TextButton(
+                                            onClick = { onIntent(BoardIntent.Reload) },
+                                            enabled = !state.busy,
+                                        ) {
+                                            Text("Reload")
+                                        }
+                                    state.rejectedMove?.let { move ->
+                                        TextButton(
+                                            onClick = { onIntent(move) },
+                                            enabled =
+                                                !state.busy && state.tasks.any { it.id == move.id },
+                                        ) {
+                                            Text("Retry move to ${move.status.label}")
+                                        }
+                                    }
+                                    if (state.undo != null)
+                                        TextButton(
+                                            onClick = { onIntent(BoardIntent.Undo) },
+                                            enabled = !state.busy,
+                                        ) {
+                                            Text("Undo")
+                                        }
+                                }
+                            }
+                        }
+                        if (state.loading) CircularProgressIndicator()
+                        else BoardColumns(state, wide, onIntent, Modifier.weight(1f), actions)
+                    }
+                }
+            }
+            state.editor?.let { TaskEditorDialog(it, state.busy, state.error, onIntent) }
+        }
+    }
+}
+
+@Composable
+private fun BoardSidebar() {
+    Column(
+        Modifier.width(180.dp).fillMaxHeight().background(Sidebar).padding(16.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp),
+    ) {
+        Text(
+            "Ultima",
+            color = WorkspaceStyle.ink,
+            style = MaterialTheme.typography.headlineMedium,
+            modifier = Modifier.padding(vertical = 16.dp),
+        )
+        FilledTonalButton(
+            onClick = {},
+            modifier = Modifier.fillMaxWidth().semantics { selected = true },
+        ) {
+            Text("Tasks")
+        }
+        Spacer(Modifier.weight(1f))
+        Text(
+            "Your local workspace",
+            color = WorkspaceStyle.muted,
+            style = MaterialTheme.typography.bodySmall,
+        )
+    }
+}
+
+@Composable
+private fun BoardFilters(state: TaskBoardState, onIntent: (BoardIntent) -> Unit) {
+    var areasOpen by remember { mutableStateOf(false) }
+    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        OutlinedTextField(
+            state.query,
+            { onIntent(BoardIntent.Search(it)) },
+            label = { Text("Search tasks") },
+            singleLine = true,
+            modifier =
+                Modifier.weight(1f, fill = false).widthIn(max = 300.dp).testTag("task-search"),
+        )
+        Box {
+            AppOutlinedButton(
+                onClick = { areasOpen = true },
+                modifier = Modifier.padding(top = 8.dp).widthIn(max = 140.dp),
+            ) {
+                Text(state.area ?: "All areas", maxLines = 1, overflow = TextOverflow.Ellipsis)
+            }
+            DropdownMenu(areasOpen, { areasOpen = false }) {
+                DropdownMenuItem(
+                    text = { Text("All areas") },
+                    onClick = {
+                        onIntent(BoardIntent.FilterArea(null))
+                        areasOpen = false
+                    },
+                )
+                state.areas.forEach { area ->
+                    DropdownMenuItem(
+                        text = { Text(area) },
+                        onClick = {
+                            onIntent(BoardIntent.FilterArea(area))
+                            areasOpen = false
+                        },
+                    )
+                }
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun TaskOverview(state: TaskBoardState) {
+    val done = state.tasks.count { it.completed }
+    FlowRow(
+        Modifier.fillMaxWidth().padding(vertical = 10.dp),
+        horizontalArrangement = Arrangement.spacedBy(22.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp),
+        itemVerticalAlignment = androidx.compose.ui.Alignment.CenterVertically,
+    ) {
+        Text(
+            "${state.tasks.size-done} to move forward",
+            style = MaterialTheme.typography.bodySmall,
+            color = WorkspaceStyle.muted,
+        )
+        Text(
+            "${state.tasks.count {it.draft.status==TaskStatus.IN_PROGRESS}} in progress",
+            style = MaterialTheme.typography.bodySmall,
+            color = WorkspaceStyle.muted,
+        )
+        Row(
+            verticalAlignment = androidx.compose.ui.Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            LinearProgressIndicator(
+                progress = { if (state.tasks.isEmpty()) 0f else done.toFloat() / state.tasks.size },
+                modifier =
+                    Modifier.width(90.dp).height(5.dp).semantics {
+                        contentDescription = "Task completion"
+                    },
+                color = WorkspaceStyle.green,
+                trackColor = Color(0xFFE2E6EE),
+            )
+            Text(
+                "$done of ${state.tasks.size} complete",
+                style = MaterialTheme.typography.bodySmall,
+                color = WorkspaceStyle.muted,
+            )
+        }
+    }
+    HorizontalDivider(color = WorkspaceStyle.line)
+}

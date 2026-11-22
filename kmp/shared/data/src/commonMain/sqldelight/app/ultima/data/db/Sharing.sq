@@ -1,0 +1,24 @@
+cache:
+INSERT OR REPLACE INTO shared_cache VALUES(?,?,?,?);
+cached:
+SELECT payload FROM shared_cache WHERE owner_id=? ORDER BY updated_at DESC,grant_id LIMIT 200;
+markDownload:
+INSERT OR IGNORE INTO shared_download VALUES(?,?);
+isDownload:
+SELECT grant_id FROM shared_download WHERE owner_id=? AND grant_id=?;
+revoke:
+INSERT OR IGNORE INTO shared_revoke(owner_id,grant_id) VALUES(?,?);
+revoking:
+SELECT grant_id FROM shared_revoke WHERE owner_id=?;
+pending:
+SELECT grant_id FROM shared_revoke WHERE owner_id=? AND next_attempt<=? ORDER BY next_attempt,grant_id LIMIT 1;
+waitForRetry:
+UPDATE shared_revoke SET next_attempt=? WHERE owner_id=? AND grant_id=?;
+revoked:
+DELETE FROM shared_revoke WHERE owner_id=? AND grant_id=?;
+notice:
+SELECT message FROM shared_notice WHERE owner_id=?;
+setNotice:
+INSERT OR REPLACE INTO shared_notice VALUES(?,?);
+clearNotice:
+DELETE FROM shared_notice WHERE owner_id=?;

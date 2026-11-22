@@ -1,0 +1,142 @@
+package app.ultima.domain
+
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.StateFlow
+
+/** Most shell sessions one workspace may have open at once. */
+const val TERMINAL_SESSION_LIMIT = 6
+
+/** Longest tab title; the same limit the server applies to a shared title. */
+const val TERMINAL_TITLE_LIMIT = 80
+
+const val TERMINAL_FONT_DEFAULT = 14
+const val TERMINAL_FONT_MIN = 8
+const val TERMINAL_FONT_MAX = 28
+
+/** Terminal choices of this device. */
+data class TerminalPreferences(
+    /** A new terminal is shared with the account's other devices at once. Off unless chosen. */
+    val shareNew: Boolean = false,
+    val fontSize: Int = TERMINAL_FONT_DEFAULT,
+)
+
+/** Kept in the workspace's local database only: never synchronized, never in the outbox. */
+interface TerminalSettings {
+    suspend fun load(): TerminalPreferences
+
+    suspend fun save(preferences: TerminalPreferences)
+}
+
+data class TerminalSession(
+    val id: String,
+    val title: String,
+    val cols: Int,
+    val rows: Int,
+    val running: Boolean,
+)
+
+/** Byte-level access to one session for a terminal widget. */
+interface TerminalIo {
+    /**
+     * Each collection first receives the recent output the session kept, then everything new, so a
+     * widget attached late still shows the current screen. A slow collector never slows the shell.
+     */
+    val output: Flow<ByteArray>
+
+    /**
+     * Like [output], but the first element is a clean redraw of the current screen with recent
+     * scrollback, at most [maxBytes] long and meant for a freshly reset terminal, instead of the
+     * raw history. Everything printed after that moment follows, with nothing lost in between.
+     */
+    fun screenThenOutput(maxBytes: Int): Flow<ByteArray>
+
+    fun input(bytes: ByteArray)
+
+    fun resize(cols: Int, rows: Int)
+}
+
+/** Shell sessions started and owned by this application; nothing here uses the network. */
+interface TerminalHost {
+    suspend fun start(): String
+
+    suspend fun close(id: String)
+
+    /**
+     * Names a session. Without a name of its own a session shows the title its shell sets, or
+     * "Terminal N" when the shell sets none; a null or blank [title] returns to that.
+     */
+    suspend fun rename(id: String, title: String?)
+
+    /** A new value whenever a session starts, closes, ends by itself or changes size. */
+    val sessions: StateFlow<List<TerminalSession>>
+
+    /** Null once the session has been closed. */
+    fun io(id: String): TerminalIo?
+
+    suspend fun closeAll()
+}
+
+enum class RelayState {
+    OFFLINE,
+    CONNECTING,
+    ONLINE,
+    UNSUPPORTED,
+}
+
+/** A session another device of the account shares with this one; it can only be watched. */
+data class RemoteTerminal(
+    val sourceDeviceId: String,
+    val sourceName: String,
+    val id: String,
+    val title: String,
+    val cols: Int,
+    val rows: Int,
+)
+
+/** One shared session: the devices it was shared with and how many of them are watching now. */
+data class TerminalShare(val recipients: List<String>, val viewers: Int)
+
+data class TerminalSharingStatus(
+    val linked: Boolean = false,
+    val relay: RelayState = RelayState.OFFLINE,
+    /** By session id. A share survives a lost connection and is published again on reconnect. */
+    val shares: Map<String, TerminalShare> = emptyMap(),
+    /** Other active devices of the linked account; the possible recipients. */
+    val devices: List<PairedDevice> = emptyList(),
+    val notice: String? = null,
+    /**
+     * Sessions other devices share with this one. The last known list is kept while the connection
+     * is lost and for a short time after it returns, so a watched terminal does not disappear.
+     */
+    val remote: List<RemoteTerminal> = emptyList(),
+)
+
+/**
+ * View-only sharing of local sessions with chosen paired devices through the server (ADR-026).
+ * Output leaves this device only while at least one viewer is watching.
+ */
+interface TerminalSharing {
+    /** Owns the server stream; returns only on cancellation. */
+    suspend fun run()
+
+    val status: StateFlow<TerminalSharingStatus>
+
+    /** Ends a wait between connection attempts, so the next attempt starts at once. */
+    fun reconnectNow()
+
+    suspend fun share(id: String, recipientDeviceIds: List<String>)
+
+    /**
+     * Shares with every other active device of the account, including devices paired later and
+     * without devices revoked later, until sharing is stopped.
+     */
+    suspend fun shareWithAll(id: String)
+
+    suspend fun stopSharing(id: String)
+
+    /**
+     * Read-only access to a remote session. Collecting [TerminalIo.output] starts watching and
+     * cancelling it stops; typing and resizing do nothing. Nothing received is stored.
+     */
+    fun view(remote: RemoteTerminal): TerminalIo
+}

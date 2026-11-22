@@ -1,0 +1,8 @@
+policy:
+SELECT * FROM focus_policy WHERE singleton=1;
+
+savePolicy:
+INSERT OR REPLACE INTO focus_policy VALUES(1,?,?,?,?,?,?,?,?,?,?);
+
+recordEvent:
+INSERT INTO focus_event VALUES(?,?,?);

@@ -1,0 +1,6 @@
+CREATE TABLE shared_download(owner_id TEXT NOT NULL,grant_id TEXT NOT NULL,PRIMARY KEY(owner_id,grant_id));
+CREATE TABLE shared_cache(owner_id TEXT NOT NULL,grant_id TEXT NOT NULL,payload TEXT NOT NULL,updated_at INTEGER NOT NULL,PRIMARY KEY(owner_id,grant_id));
+CREATE TABLE shared_revoke(owner_id TEXT NOT NULL,grant_id TEXT NOT NULL,next_attempt INTEGER NOT NULL DEFAULT 0,PRIMARY KEY(owner_id,grant_id));
+CREATE TABLE shared_notice(owner_id TEXT NOT NULL PRIMARY KEY,message TEXT NOT NULL);
+CREATE TABLE text_receipt(owner_id TEXT NOT NULL,id TEXT NOT NULL,pending INTEGER NOT NULL,next_attempt INTEGER NOT NULL DEFAULT 0,received_at INTEGER,notice TEXT,PRIMARY KEY(owner_id,id));
+INSERT INTO text_receipt(owner_id,id,pending) SELECT owner_id,id,CASE WHEN status='RECEIVED' THEN 1 ELSE 0 END FROM inbox_local WHERE status IN ('SENT','RECEIVED');

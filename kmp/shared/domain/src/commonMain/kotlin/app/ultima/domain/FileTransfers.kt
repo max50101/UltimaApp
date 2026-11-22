@@ -1,0 +1,66 @@
+package app.ultima.domain
+
+enum class TransferDirection {
+    OUTGOING,
+    INCOMING,
+}
+
+enum class TransferPhase {
+    PREPARING,
+    QUEUED,
+    UPLOADING,
+    UPLOADED,
+    AVAILABLE,
+    DOWNLOADING,
+    DOWNLOADED,
+    CANCEL_PENDING,
+    CANCELLED,
+    FAILED,
+    EXPIRED,
+}
+
+data class FileTransferItem(
+    val id: String,
+    val name: String,
+    val peer: String,
+    val size: Long,
+    val progress: Long,
+    val direction: TransferDirection,
+    val phase: TransferPhase,
+    val destination: String? = null,
+    val error: String? = null,
+    val shareable: Boolean = false,
+    val recipientSavedAt: Long? = null,
+    val receiptPending: Boolean = false,
+    val receiptNotice: String? = null,
+)
+
+data class FileTransferStatus(
+    val linked: Boolean = false,
+    val items: List<FileTransferItem> = emptyList(),
+    val notice: String? = null,
+    val sharing: FileSharingStatus = FileSharingStatus(),
+)
+
+interface FileTransfers {
+    suspend fun receiveCode(): Unit = throw SyncFailure("Sharing is unavailable.")
+
+    suspend fun grant(fileId: String, code: String): Unit =
+        throw SyncFailure("Sharing is unavailable.")
+
+    suspend fun revokeGrant(id: String): Unit = throw SyncFailure("Sharing is unavailable.")
+
+    suspend fun status(): FileTransferStatus
+
+    suspend fun queueUpload(recipient: String, source: String)
+
+    suspend fun save(id: String, destination: String)
+
+    suspend fun retry(id: String)
+
+    suspend fun cancel(id: String)
+
+    suspend fun refresh()
+
+    suspend fun step(): Boolean
+}

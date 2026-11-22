@@ -1,0 +1,14 @@
+CREATE TABLE focus_policy (
+    singleton INTEGER NOT NULL PRIMARY KEY CHECK(singleton=1),
+    revision INTEGER NOT NULL,
+    enabled INTEGER NOT NULL,
+    match_mode TEXT NOT NULL,
+    tasks_enabled INTEGER NOT NULL,
+    time_enabled INTEGER NOT NULL,
+    task_ids TEXT NOT NULL,
+    app_ids TEXT NOT NULL,
+    release_time TEXT NOT NULL,
+    zone_id TEXT NOT NULL,
+    override_day TEXT
+);
+CREATE TABLE focus_event (id TEXT NOT NULL PRIMARY KEY, happened_at INTEGER NOT NULL, action TEXT NOT NULL);

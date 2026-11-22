@@ -1,0 +1,14 @@
+CREATE TABLE focus_shared (
+    id TEXT NOT NULL PRIMARY KEY,
+    owner_id TEXT NOT NULL,
+    revision INTEGER NOT NULL,
+    payload TEXT NOT NULL
+);
+CREATE TABLE focus_publication (
+    singleton INTEGER NOT NULL PRIMARY KEY CHECK(singleton=1),
+    payload TEXT NOT NULL
+);
+CREATE TABLE focus_share_notice (
+    singleton INTEGER NOT NULL PRIMARY KEY CHECK(singleton=1),
+    message TEXT NOT NULL
+);

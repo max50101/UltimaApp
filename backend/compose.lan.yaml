@@ -1,0 +1,32 @@
+# LAN profile: HTTPS on one LAN address with a self-signed certificate that devices pin.
+# Always combine with compose.yaml:
+#   docker compose -f backend/compose.yaml -f backend/compose.lan.yaml ...
+# Setup, fingerprint, backup and restore steps are in backend/OPERATIONS.md.
+services:
+  backend:
+    environment:
+      ULTIMA_TLS_KEYSTORE: /run/ultima/tls/server.p12
+      ULTIMA_TLS_PASSWORD: ${ULTIMA_TLS_PASSWORD:?Set ULTIMA_TLS_PASSWORD}
+      # Address written into connection links; set it when devices use a name instead of the IP.
+      ULTIMA_PUBLIC_URL: ${ULTIMA_PUBLIC_URL:-https://${ULTIMA_LAN_ADDRESS}:${ULTIMA_HTTPS_PORT:-8443}}
+    volumes:
+      - tls-data:/run/ultima/tls:ro
+    # Replaces the loopback HTTP port of compose.yaml; nothing is published without TLS.
+    ports: !override
+      - "${ULTIMA_LAN_ADDRESS:?Set ULTIMA_LAN_ADDRESS to the LAN IP of this host}:${ULTIMA_HTTPS_PORT:-8443}:8443"
+  # One-off helper: creates the certificate in the TLS volume or prints its fingerprint.
+  tls:
+    profiles: ["setup"]
+    image: ultima-backend:m1
+    build:
+      context: ..
+      dockerfile: backend/Dockerfile
+    network_mode: none
+    entrypoint: ["bin/lan-certificate"]
+    environment:
+      ULTIMA_TLS_PASSWORD: ${ULTIMA_TLS_PASSWORD:?Set ULTIMA_TLS_PASSWORD}
+      ULTIMA_TLS_NAMES: ${ULTIMA_TLS_NAMES:-}
+    volumes:
+      - tls-data:/run/ultima/tls
+volumes:
+  tls-data:

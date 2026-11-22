@@ -1,0 +1,26 @@
+# M5 first increment — new files
+
+Paths are repository-relative; sizes are bytes. Existing-file wiring changes are described in [M5](M5.md). No Gradle library dependency was added; native pause capability requires Python pidfd support.
+
+| File | Bytes | Purpose and responsibility |
+| --- | ---: | --- |
+| [docs/implementation/M5-files.md](../../docs/implementation/M5-files.md) | 5268 | Exact byte sizes and responsibility inventory for every new M5 increment file. |
+| [docs/implementation/M5.md](../../docs/implementation/M5.md) | 8820 | Delivered M5 increment, operating instructions, Linux evidence, verification and remaining gates. |
+| [kmp/platform/desktop/src/main/kotlin/app/ultima/platform/desktop/DesktopFocusCalendar.kt](../../kmp/platform/desktop/src/main/kotlin/app/ultima/platform/desktop/DesktopFocusCalendar.kt) | 1453 | Daily timezone release with explicit DST gap/overlap resolution. |
+| [kmp/platform/desktop/src/main/kotlin/app/ultima/platform/desktop/FocusProcessJournal.kt](../../kmp/platform/desktop/src/main/kotlin/app/ultima/platform/desktop/FocusProcessJournal.kt) | 1906 | Atomic write-ahead ownership journal and conservative recovery parsing. |
+| [kmp/platform/desktop/src/main/kotlin/app/ultima/platform/desktop/LinuxFocusEnforcer.kt](../../kmp/platform/desktop/src/main/kotlin/app/ultima/platform/desktop/LinuxFocusEnforcer.kt) | 6676 | Closed native Steam catalog, capability gating and exact-process pause/release. |
+| [kmp/platform/desktop/src/main/kotlin/app/ultima/platform/desktop/LinuxProcessControl.kt](../../kmp/platform/desktop/src/main/kotlin/app/ultima/platform/desktop/LinuxProcessControl.kt) | 5324 | Same-user proc observations and bounded pidfd-backed signal operations. |
+| [kmp/platform/desktop/src/main/resources/app/ultima/platform/desktop/focus_signal.py](../../kmp/platform/desktop/src/main/resources/app/ultima/platform/desktop/focus_signal.py) | 1313 | One unprivileged pidfd signal after UID/start/boot/executable validation. |
+| [kmp/platform/desktop/src/test/kotlin/app/ultima/platform/desktop/LinuxFocusTest.kt](../../kmp/platform/desktop/src/test/kotlin/app/ultima/platform/desktop/LinuxFocusTest.kt) | 11564 | Real isolated fixture pause/recovery, stale identity, external pause and denial checks. |
+| [kmp/shared/data/src/commonMain/kotlin/app/ultima/data/SqlFocusRepository.kt](../../kmp/shared/data/src/commonMain/kotlin/app/ultima/data/SqlFocusRepository.kt) | 2552 | Transactional local policy persistence with optimistic revision checks. |
+| [kmp/shared/data/src/commonMain/sqldelight/app/ultima/data/db/9.sqm](../../kmp/shared/data/src/commonMain/sqldelight/app/ultima/data/db/9.sqm) | 501 | Additive SQLite migration for revisioned local focus policy and audit events. |
+| [kmp/shared/data/src/commonMain/sqldelight/app/ultima/data/db/Focus.sq](../../kmp/shared/data/src/commonMain/sqldelight/app/ultima/data/db/Focus.sq) | 187 | Focus singleton reads, atomic policy writes and audit insertion queries. |
+| [kmp/shared/data/src/jvmTest/kotlin/app/ultima/data/FocusRepositoryTest.kt](../../kmp/shared/data/src/jvmTest/kotlin/app/ultima/data/FocusRepositoryTest.kt) | 5504 | M4-to-M5 migration, retained tasks, stale revision rejection and restart persistence. |
+| [kmp/shared/domain/src/commonMain/kotlin/app/ultima/domain/Focus.kt](../../kmp/shared/domain/src/commonMain/kotlin/app/ultima/domain/Focus.kt) | 3444 | Focus policy, ANY/ALL evaluation, decisions and repository/calendar/enforcement ports. |
+| [kmp/shared/domain/src/commonTest/kotlin/app/ultima/domain/FocusRulesTest.kt](../../kmp/shared/domain/src/commonTest/kotlin/app/ultima/domain/FocusRulesTest.kt) | 3361 | Condition truth tables, invalid/missing/deleted selections and override/reopen rules. |
+| [kmp/shared/presentation/src/commonMain/kotlin/app/ultima/presentation/FocusPresenter.kt](../../kmp/shared/presentation/src/commonMain/kotlin/app/ultima/presentation/FocusPresenter.kt) | 7169 | Local polling, fixed-membership evaluation, enforcement and audit coordination. |
+| [kmp/shared/presentation/src/commonMain/kotlin/app/ultima/presentation/FocusState.kt](../../kmp/shared/presentation/src/commonMain/kotlin/app/ultima/presentation/FocusState.kt) | 1180 | Focus view state and explicit settings/activation/override/removal intents. |
+| [kmp/shared/presentation/src/commonTest/kotlin/app/ultima/presentation/FocusPresenterTest.kt](../../kmp/shared/presentation/src/commonTest/kotlin/app/ultima/presentation/FocusPresenterTest.kt) | 5585 | Offline time/override behavior, synced-task predicate changes and capability denial. |
+| [kmp/shared/ui/src/commonMain/kotlin/app/ultima/ui/FocusRuleEditor.kt](../../kmp/shared/ui/src/commonMain/kotlin/app/ultima/ui/FocusRuleEditor.kt) | 3670 | Accessible task/app selectors, ANY/ALL controls and time/zone editing. |
+| [kmp/shared/ui/src/commonMain/kotlin/app/ultima/ui/FocusScreen.kt](../../kmp/shared/ui/src/commonMain/kotlin/app/ultima/ui/FocusScreen.kt) | 6763 | Focus status, actions and explicit activation/release confirmation. |
+| [kmp/shared/ui/src/jvmTest/kotlin/app/ultima/ui/FocusScreenTest.kt](../../kmp/shared/ui/src/jvmTest/kotlin/app/ultima/ui/FocusScreenTest.kt) | 13592 | Unavailable activation, pause consent, accessible fixed task selection and render checks. |

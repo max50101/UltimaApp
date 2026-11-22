@@ -1,0 +1,36 @@
+state:
+SELECT payload FROM time_sync_state WHERE singleton=1;
+
+saveState:
+INSERT OR REPLACE INTO time_sync_state VALUES(1,?);
+
+claim:
+SELECT * FROM time_claim WHERE session_id=?;
+
+saveClaim:
+INSERT OR REPLACE INTO time_claim VALUES(?,?,?);
+
+command:
+SELECT payload FROM time_pending_command WHERE singleton=1;
+
+saveCommand:
+INSERT INTO time_pending_command VALUES(1,?);
+
+clearCommand:
+DELETE FROM time_pending_command;
+
+timerQueue:
+SELECT rowid AS ordinal,* FROM outbox WHERE owner_id=? AND entity_type='timer' AND state='pending' AND superseded=0
+ORDER BY rowid;
+
+supersedeEarlier:
+UPDATE outbox SET superseded=1 WHERE owner_id=? AND entity_type='timer' AND task_id=? AND state='pending' AND rowid<?;
+
+insertTakenSession:
+INSERT OR IGNORE INTO time_session VALUES(?,?,?,?,?,'PAUSED',1);
+
+resumeTaken:
+UPDATE time_session SET status='RUNNING',revision=revision+1 WHERE owner_id=? AND id=? AND status!='RUNNING';
+
+finishRemotePaused:
+UPDATE time_session SET status='STOPPED',revision=revision+1 WHERE owner_id=? AND id=? AND status='PAUSED';

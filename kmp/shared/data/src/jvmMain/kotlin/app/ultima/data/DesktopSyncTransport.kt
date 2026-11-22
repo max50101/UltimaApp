@@ -1,0 +1,452 @@
+package app.ultima.data
+
+import app.ultima.domain.*
+import app.ultima.protocol.*
+import io.ktor.client.*
+import io.ktor.client.engine.java.*
+import io.ktor.client.plugins.*
+import io.ktor.client.plugins.websocket.*
+import io.ktor.client.request.*
+import io.ktor.client.statement.*
+import io.ktor.http.*
+import io.ktor.utils.io.*
+import io.ktor.websocket.Frame
+import io.ktor.websocket.readText
+import java.net.URI
+import java.security.MessageDigest
+import java.security.cert.CertificateException
+import java.security.cert.X509Certificate
+import javax.net.ssl.*
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.channels.ReceiveChannel
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.launch
+import kotlinx.serialization.encodeToString
+import kotlinx.serialization.json.Json
+
+/** Pinning is explicit trust of the leaf certificate, with expiry and hostname checks retained. */
+class DesktopSyncTransport(
+    /** Terminal stream keep-alive; a peer silent for twice this long counts as lost. */
+    private val pingMillis: Long = TERMINAL_PING_SECONDS * 1000L,
+) : SyncTransport, AutoCloseable {
+    private val json = Json {
+        encodeDefaults = true
+        ignoreUnknownKeys = true
+    }
+    private val clients = mutableMapOf<ServerConnection, HttpClient>()
+
+    private fun client(connection: ServerConnection): Pair<String, HttpClient> {
+        val uri =
+            try {
+                URI(connection.endpoint)
+            } catch (_: Exception) {
+                throw SyncFailure("Enter a valid server URL.")
+            }
+        if (
+            uri.host == null ||
+                uri.userInfo != null ||
+                uri.query != null ||
+                uri.fragment != null ||
+                uri.path.orEmpty() !in listOf("", "/")
+        )
+            throw SyncFailure("Use a server origin without a path or credentials.")
+        val loopback = uri.host in setOf("127.0.0.1", "[::1]", "::1")
+        if (
+            uri.scheme != "https" &&
+                !(uri.scheme == "http" && loopback && connection.allowLoopbackHttp)
+        )
+            throw SyncFailure(
+                "HTTPS is required. HTTP development mode permits only literal loopback addresses."
+            )
+        val pin = connection.certificatePin.replace(":", "").lowercase()
+        if (pin.isNotEmpty() && !Regex("[0-9a-f]{64}").matches(pin))
+            throw SyncFailure("Certificate fingerprint must be 64 hexadecimal SHA-256 characters.")
+        val client =
+            clients.getOrPut(connection) {
+                HttpClient(Java) {
+                    followRedirects = false
+                    install(HttpTimeout) {
+                        requestTimeoutMillis = 15_000
+                        connectTimeoutMillis = 5_000
+                    }
+                    // Terminal stream only; measured not to be cut by the request timeout.
+                    // The ping lets this side notice a dead network (sleep, Wi-Fi drop) by itself.
+                    install(WebSockets) { pingIntervalMillis = pingMillis }
+                    engine {
+                        config {
+                            sslParameters(
+                                SSLParameters().apply { endpointIdentificationAlgorithm = "HTTPS" }
+                            )
+                            if (pin.isNotEmpty())
+                                sslContext(
+                                    SSLContext.getInstance("TLS").apply {
+                                        init(null, arrayOf(pinnedTrust(pin)), null)
+                                    }
+                                )
+                        }
+                    }
+                }
+            }
+        return connection.endpoint.trimEnd('/') to client
+    }
+
+    private fun pinnedTrust(pin: String): X509TrustManager =
+        object : X509TrustManager {
+            override fun getAcceptedIssuers(): Array<X509Certificate> = emptyArray()
+
+            override fun checkClientTrusted(chain: Array<X509Certificate>, authType: String) {
+                throw CertificateException("Client certificates unsupported")
+            }
+
+            override fun checkServerTrusted(chain: Array<X509Certificate>, authType: String) {
+                val leaf = chain.firstOrNull() ?: throw CertificateException("Missing certificate")
+                leaf.checkValidity()
+                val actual =
+                    MessageDigest.getInstance("SHA-256").digest(leaf.encoded).joinToString("") {
+                        "%02x".format(it)
+                    }
+                if (actual != pin) throw CertificateException("Certificate fingerprint mismatch")
+            }
+        }
+
+    private suspend inline fun <reified T> request(
+        c: ServerConnection,
+        token: String?,
+        path: String,
+        body: String? = null,
+    ): T {
+        val (origin, client) = client(c)
+        return client
+            .prepareRequest(origin + path) {
+                method = if (body == null) HttpMethod.Get else HttpMethod.Post
+                if (token != null) bearerAuth(token)
+                if (body != null) {
+                    contentType(ContentType.Application.Json)
+                    setBody(body)
+                }
+            }
+            .execute { response ->
+                val bytes = java.io.ByteArrayOutputStream()
+                val buffer = ByteArray(8192)
+                val channel = response.bodyAsChannel()
+                while (true) {
+                    val count = channel.readAvailable(buffer, 0, buffer.size)
+                    if (count == -1) break
+                    if (bytes.size() + count > 16_777_216)
+                        throw SyncFailure("Server response exceeds the supported size.")
+                    bytes.write(buffer, 0, count)
+                }
+                val content = bytes.toString(Charsets.UTF_8)
+                if (response.status.value !in 200..299) {
+                    val code = runCatching {
+                        json.decodeFromString<ApiError>(content).code
+                    }
+                        .getOrDefault("request_failed")
+                    throw TransportFailure(response.status.value, code)
+                }
+                if (T::class == Unit::class) Unit as T else json.decodeFromString<T>(content)
+            }
+    }
+
+    private fun filePath(id: String): String {
+        val canonical = java.util.UUID.fromString(id).toString()
+        return "/v1/inbox/files/$canonical"
+    }
+
+    override suspend fun receiveFileCode(connection: ServerConnection, token: String) =
+        request<ReceiveFileCode>(connection, token, "/v1/inbox/shares/code", "{}")
+
+    override suspend fun beginSharedFileUpload(
+        connection: ServerConnection,
+        token: String,
+        request: StartFileUpload,
+    ) =
+        request<InboxFile>(
+            connection,
+            token,
+            "/v1/inbox/shares/uploads",
+            json.encodeToString(request),
+        )
+
+    override suspend fun grantSharedFile(
+        connection: ServerConnection,
+        token: String,
+        request: GrantSharedFile,
+    ) =
+        request<SharedFileGrant>(
+            connection,
+            token,
+            "/v1/inbox/shares",
+            json.encodeToString(request),
+        )
+
+    override suspend fun outgoingSharedFiles(connection: ServerConnection, token: String) =
+        request<SharedFileGrants>(connection, token, "/v1/inbox/shares/outgoing")
+
+    override suspend fun incomingSharedFiles(connection: ServerConnection, token: String) =
+        request<SharedFileGrants>(connection, token, "/v1/inbox/shares")
+
+    override suspend fun revokeSharedFile(connection: ServerConnection, token: String, id: String) =
+        request<SharedFileGrant>(connection, token, sharedPath(id) + "/revoke", "{}")
+
+    override suspend fun reportSharedFileSaved(
+        connection: ServerConnection,
+        token: String,
+        id: String,
+        receipt: FileSavedReceipt,
+    ) =
+        request<FileReceipt>(
+            connection,
+            token,
+            sharedPath(id) + "/saved",
+            json.encodeToString(receipt),
+        )
+
+    override suspend fun downloadSharedFileChunk(
+        connection: ServerConnection,
+        token: String,
+        id: String,
+        offset: Long,
+        count: Int,
+    ) =
+        request<FileChunk>(
+            connection,
+            token,
+            sharedPath(id) + "/chunks?offset=$offset&count=$count",
+        )
+
+    override suspend fun reportTextReceived(
+        connection: ServerConnection,
+        token: String,
+        request: TextReceiptQuery,
+    ) =
+        request<TextReceipts>(
+            connection,
+            token,
+            "/v1/inbox/text/received",
+            json.encodeToString(request),
+        )
+
+    override suspend fun textReceipts(
+        connection: ServerConnection,
+        token: String,
+        request: TextReceiptQuery,
+    ) =
+        request<TextReceipts>(
+            connection,
+            token,
+            "/v1/inbox/text/receipts/query",
+            json.encodeToString(request),
+        )
+
+    private fun sharedPath(id: String): String {
+        java.util.UUID.fromString(id)
+        return "/v1/inbox/shares/$id"
+    }
+
+    override suspend fun beginFileUpload(
+        connection: ServerConnection,
+        token: String,
+        request: StartFileUpload,
+    ) = request<InboxFile>(connection, token, "/v1/inbox/files", json.encodeToString(request))
+
+    override suspend fun reportFileSaved(
+        connection: ServerConnection,
+        token: String,
+        id: String,
+        receipt: FileSavedReceipt,
+    ) =
+        request<FileReceipt>(
+            connection,
+            token,
+            filePath(id) + "/saved",
+            json.encodeToString(receipt),
+        )
+
+    override suspend fun fileReceipts(
+        connection: ServerConnection,
+        token: String,
+        request: FileReceiptQuery,
+    ) =
+        request<FileReceiptList>(
+            connection,
+            token,
+            "/v1/inbox/files/receipts/query",
+            json.encodeToString(request),
+        )
+
+    override suspend fun fileStatus(connection: ServerConnection, token: String, id: String) =
+        request<InboxFile>(connection, token, filePath(id))
+
+    override suspend fun uploadFileChunk(
+        connection: ServerConnection,
+        token: String,
+        id: String,
+        chunk: FileChunk,
+    ) = request<InboxFile>(connection, token, filePath(id) + "/chunks", json.encodeToString(chunk))
+
+    override suspend fun finishFileUpload(connection: ServerConnection, token: String, id: String) =
+        request<InboxFile>(connection, token, filePath(id) + "/finish", "{}")
+
+    override suspend fun cancelFileUpload(connection: ServerConnection, token: String, id: String) =
+        request<AcceptedFileCommand>(connection, token, filePath(id) + "/cancel", "{}")
+
+    override suspend fun inboxFiles(connection: ServerConnection, token: String) =
+        request<InboxFileList>(connection, token, "/v1/inbox/files")
+
+    override suspend fun downloadFileChunk(
+        connection: ServerConnection,
+        token: String,
+        id: String,
+        offset: Long,
+        count: Int,
+    ) = request<FileChunk>(connection, token, filePath(id) + "/chunks?offset=$offset&count=$count")
+
+    override suspend fun sendInboxText(
+        connection: ServerConnection,
+        token: String,
+        request: SendInboxText,
+    ) = request<InboxText>(connection, token, "/v1/inbox/text", json.encodeToString(request))
+
+    override suspend fun pullInboxText(connection: ServerConnection, token: String, cursor: Long) =
+        request<InboxTextPage>(connection, token, "/v1/inbox/text?cursor=$cursor")
+
+    override suspend fun snapshot(
+        connection: ServerConnection,
+        token: String,
+        cursor: Long?,
+        after: String?,
+    ) =
+        request<SnapshotReply>(
+            connection,
+            token,
+            "/v1/sync/snapshot" +
+                listOfNotNull(
+                        cursor?.let { "cursor=$it" },
+                        after?.let { "after=${it.encodeURLParameter()}" },
+                    )
+                    .joinToString("&")
+                    .let { if (it.isBlank()) "" else "?$it" },
+        )
+
+    override suspend fun pausedTimers(
+        connection: ServerConnection,
+        token: String,
+        cursor: String?,
+    ) =
+        request<PausedTimersReply>(
+            connection,
+            token,
+            "/v1/time/paused" + (cursor?.let { "?cursor=${it.encodeURLParameter()}" } ?: ""),
+        )
+
+    override suspend fun timeState(connection: ServerConnection, token: String) =
+        request<AccountTimeState>(connection, token, "/v1/time/state")
+
+    override suspend fun uploadTime(
+        connection: ServerConnection,
+        token: String,
+        request: TimeUpload,
+    ) = request<TimeUploadReply>(connection, token, "/v1/time/upload", json.encodeToString(request))
+
+    override suspend fun timerCommand(
+        connection: ServerConnection,
+        token: String,
+        request: TimerCommand,
+    ) = request<TimerAuthority>(connection, token, "/v1/time/command", json.encodeToString(request))
+
+    override suspend fun resolveTime(
+        connection: ServerConnection,
+        token: String,
+        request: ResolveTime,
+    ) = request<Unit>(connection, token, "/v1/time/resolve", json.encodeToString(request))
+
+    override suspend fun join(connection: ServerConnection, request: JoinRequest) =
+        request<JoinReply>(connection, null, "/v1/pair/join", json.encodeToString(request))
+
+    override suspend fun identity(connection: ServerConnection, token: String) =
+        request<DeviceIdentity>(connection, token, "/v1/me")
+
+    override suspend fun push(connection: ServerConnection, token: String, request: PushRequest) =
+        request<PushReply>(connection, token, "/v1/sync/push", json.encodeToString(request))
+
+    override suspend fun pull(connection: ServerConnection, token: String, cursor: Long) =
+        request<PullReply>(connection, token, "/v1/sync/pull?cursor=$cursor")
+
+    override suspend fun devices(connection: ServerConnection, token: String) =
+        request<List<DeviceInfo>>(connection, token, "/v1/devices")
+
+    override suspend fun pending(connection: ServerConnection, token: String) =
+        request<List<PendingPairing>>(connection, token, "/v1/pair/pending")
+
+    override suspend fun ticket(connection: ServerConnection, token: String) =
+        request<PairingTicket>(connection, token, "/v1/pair/create", "{}")
+
+    override suspend fun confirm(connection: ServerConnection, token: String, id: String) =
+        request<Unit>(connection, token, "/v1/pair/${safeId(id)}/confirm", "{}")
+
+    override suspend fun revoke(connection: ServerConnection, token: String, id: String) =
+        request<Unit>(connection, token, "/v1/devices/${safeId(id)}/revoke", "{}")
+
+    private fun safeId(value: String): String = java.util.UUID.fromString(value).toString()
+
+    override suspend fun terminalStream(
+        connection: ServerConnection,
+        token: String,
+        session: suspend (TerminalStream) -> Unit,
+    ) {
+        val (origin, client) = client(connection)
+        var opened = false
+        try {
+            client.webSocket(
+                origin.replaceFirst("http", "ws") + TERMINAL_STREAM_PATH,
+                { bearerAuth(token) },
+            ) {
+                opened = true
+                send(Frame.Text(TerminalFrame.ClientHello(TERMINAL_PROTOCOL).encode()))
+                val socket = this
+                coroutineScope {
+                    val frames = Channel<TerminalFrame>(Channel.BUFFERED)
+                    val reader = launch {
+                        try {
+                            for (frame in socket.incoming) if (frame is Frame.Text)
+                                frames.send(decodeTerminalFrame(frame.readText()))
+                        } finally {
+                            frames.close()
+                        }
+                    }
+                    session(
+                        object : TerminalStream {
+                            override val incoming: ReceiveChannel<TerminalFrame> = frames
+
+                            override suspend fun send(frame: TerminalFrame) =
+                                socket.send(Frame.Text(frame.encode()))
+                        }
+                    )
+                    reader.cancel()
+                }
+            }
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (failure: TransportFailure) {
+            throw failure
+        } catch (failure: Exception) {
+            if (opened) throw failure
+            // The engine reports a refused handshake without a usable status for 404, so an
+            // ordinary request to the same path tells an older server apart from an outage.
+            if ("401" in failure.message.orEmpty()) throw TransportFailure(401, "unauthorized")
+            try {
+                request<Unit>(connection, token, TERMINAL_STREAM_PATH)
+            } catch (probe: TransportFailure) {
+                if (probe.status == 404 || probe.status == 401) throw probe
+            }
+            throw failure
+        }
+    }
+
+    override fun close() {
+        clients.values.forEach { it.close() }
+        clients.clear()
+    }
+}

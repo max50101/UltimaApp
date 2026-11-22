@@ -1,0 +1,24 @@
+CREATE TABLE file_job (
+ owner_id TEXT NOT NULL,
+ id TEXT NOT NULL,
+ nonce TEXT NOT NULL UNIQUE,
+ direction TEXT NOT NULL,
+ source_device TEXT NOT NULL,
+ recipient TEXT NOT NULL,
+ peer TEXT NOT NULL,
+ name TEXT NOT NULL,
+ size INTEGER NOT NULL,
+ sha256 TEXT NOT NULL,
+ progress INTEGER NOT NULL,
+ phase TEXT NOT NULL,
+ destination TEXT,
+ cache_retained INTEGER NOT NULL,
+ error TEXT,
+ restart_required INTEGER NOT NULL DEFAULT 0,
+ next_attempt INTEGER NOT NULL DEFAULT 0,
+ created_at INTEGER NOT NULL,
+ expires_at INTEGER NOT NULL DEFAULT 0,
+ PRIMARY KEY(owner_id,id)
+);
+CREATE INDEX file_job_recent ON file_job(owner_id,created_at DESC);
+CREATE TABLE file_job_notice(singleton INTEGER NOT NULL PRIMARY KEY CHECK(singleton=1),message TEXT NOT NULL);

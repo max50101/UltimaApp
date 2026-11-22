@@ -1,0 +1,189 @@
+# Ultima
+
+Offline-first personal productivity app. M4 provides a Linux desktop task board, persisted timers/history, targeted reminders, and authenticated desktop/server synchronization. Desktop and backend readiness take priority; Android implementation resumes afterwards, followed by iOS. Blocking and sharing are later milestones.
+
+## Layout
+
+- `backend/`: independently runnable Ktor server (`:server`).
+- `kmp/`: shared domain/protocol/data/presentation/UI, platform boundaries and Linux/Android app roots.
+- `gradle/`: common version catalog and Gradle wrapper.
+- `.ai/context/`: architecture, decisions and delivery roadmap.
+
+The server imports only shared domain/protocol contracts. Physical co-location does not require deploying the clients with it. Every project has a distinct artifact group to avoid duplicate desktop/Android names colliding.
+
+## Prerequisites
+
+JDK 21 and a Linux x86-64 graphical session. First build needs internet. Default builds use `desktopOnly=true` and require no Android SDK. Linux reminders use installed `notify-send` and `gdbus` plus a desktop notification service; absent or muted notifications do not prevent task/time use. Android remains deferred; its retained scaffold is explicitly opt-in with `-PdesktopOnly=false` and requires SDK 36 when mobile work resumes.
+
+The Linux target is an Ubuntu 24.04-based x86-64 desktop; see [Supported configurations](#supported-configurations) for what is tested and what reports unavailable. iOS is a reserved framework boundary, not a runnable app; native targets are opt-in with `-PenableIos=true` on macOS and require further M8 driver/framework wiring.
+
+## Supported configurations
+
+Stated 2026-11-21. "Tested" means run on a real machine; everything else is named as untested. The one tested machine is elementary OS 8.1 (Ubuntu 24.04 base), Pantheon on X11, kernel 6.17, Python 3.12, Flatpak Steam 1.0.0.87, Chrome 148. Details and evidence: [M6D-B5](docs/implementation/M6D-B5.md).
+
+Minimum: x86-64, an Ubuntu 24.04-based distribution (the package depends on that release's library names), a graphical session. Focus additionally needs kernel 5.3+ and Python 3.9+ at `/usr/bin/python3`. Ubuntu 24.04 itself and other derivatives are expected to work and are untested.
+
+| Capability | Works when | Otherwise | Status |
+| --- | --- | --- | --- |
+| Tasks, time, sync, inbox, files | Any graphical session | — | Tested on Pantheon/X11; Wayland and GNOME untested |
+| Reminders | `notify-send`, `gdbus` and a notification service | "Notifications unavailable in this session"; tasks and time keep working | Tested on Pantheon/X11 |
+| Keeping the device signed in | `secret-tool` and an unlocked Secret Service keyring | The credential is not stored; never written to a plain file | Present case tested; absent case covered by tests only |
+| Focus: close Steam | X11 session; Ultima running on the host; native or Flatpak Steam | "Steam protection unavailable", activation stays off | Flatpak Steam tested live; native Steam covered by fixture tests only |
+| Focus: close Steam on Wayland | — | Unavailable | Not supported: no Wayland run exists yet |
+| Focus: Snap Steam | — | Not detected, never closed | Not supported |
+| Focus: block websites | GNOME or Pantheon; no proxy already configured; a browser that follows the system proxy | "Unavailable", with the reason | Tested on Pantheon/X11 with Chrome; GNOME, Wayland and other browsers untested |
+| Ultima itself inside Flatpak or Snap | — | All focus protection unavailable | Not packaged that way |
+| Open at login | Installed from the deb package | Checkbox disabled | Entry writing tested; a real login not yet run |
+| Server on the LAN | Docker with Compose, see [operations](backend/OPERATIONS.md) | — | Rehearsed on one host; second machine not yet run |
+
+**macOS (test only, not a supported platform):** `./gradlew :apps:desktop:macBundle` builds `kmp/apps/desktop/build/mac/ultima-mac-0.1.0.zip` on Linux, a bundle for Apple silicon and Intel Macs that needs Java 21 on the Mac; a real installer needs a Mac (`./gradlew :apps:desktop:packageDmg`). Tasks, time, sync, inbox and terminals are expected to work; focus, reminder notifications, keychain sign-in and open at login are Linux-only. Neither has been run on a Mac yet.
+
+Focus is a voluntary aid: the device owner can always stop Ultima, and a short moment between starting Steam and its close remains.
+
+## Desktop
+
+```sh
+./gradlew :apps:desktop:run
+./gradlew :shared:domain:jvmTest :shared:data:jvmTest :shared:presentation:jvmTest :shared:ui:jvmTest :platform:desktop:test :apps:desktop:jvmJar
+```
+
+### Install on Debian/Ubuntu-based Linux
+
+```sh
+./gradlew :apps:desktop:packageDeb
+sudo apt install ./kmp/apps/desktop/build/compose/binaries/main/deb/ultima_0.1.0_amd64.deb
+```
+
+The package installs to `/opt/ultima`, adds **Ultima** to the desktop menu and brings its own Java runtime. Installing a newer package over an older one upgrades in place; `sudo apt remove ultima` uninstalls. Neither touches your workspaces in `~/.local/share/ultima` or any directory you opened. Optional tools are listed as recommended packages; without them the app reports the missing capability instead of failing: `python3` (closing Steam for focus), `libnotify-bin` and `libglib2.0-bin` (notifications, website blocking), `libsecret-tools` (keyring; otherwise credentials last for the session only). **Settings → Startup → Open Ultima at login** adds or removes a per-user autostart entry and is offered only in the installed app. See [packaging](docs/implementation/M6D-B1.md) for what has and has not been verified.
+
+The desktop opens local SQLite without a server. Linux data is in `$XDG_DATA_HOME/ultima/ultima.db`, falling back to `~/.local/share/ultima/ultima.db`. `ULTIMA_DATA_DIR=/absolute/directory` selects an isolated workspace for testing; one desktop process may own each directory at a time. The Android scaffold retains private app storage but is outside current implementation/verification scope. Failed migrations preserve the database; recovery never silently resets it. Tasks support create/edit/details, four statuses, per-column ordering, search, area filters and a single-session last-change Undo. Hold a card’s Drag handle to move it; Actions provides Move to and Move up/down for touch and keyboard users. Desktop shows four columns at wide widths; phones use status tabs. Saved tasks and their ordering survive restart. Pending operations synchronize after explicit account pairing. Local workspace content is not credential storage.
+
+## Time and reminders
+
+Open a task's **Actions → Start timer**, or go to **Time** and enter a standalone activity. Pause/resume/stop are explicit; task status changes never stop time automatically. Completing the currently timed task offers a Stop/Keep tracking choice. The timer stays visible across Tasks, Time and Reminders. History and reminder lists load more records on demand; totals include all stored time.
+
+Linux `/proc/uptime` and boot ID provide elapsed time that includes suspend. A restart within the same boot preserves exact continuity. Lost boot/clock continuity recovers a marked estimated interval. Clock jumps are surfaced; finalized segments and prior history are retained.
+
+Use **Actions → Set reminder** to choose a local date/time and timezone. DST gaps resolve to the next valid instant and overlaps to the first occurrence, with a visible explanation before save. Cancel reminders from the Reminders screen.
+
+**Reminders require Ultima to stay open or minimized.** Closing warns when a timer/pending reminder exists. On reopening, overdue reminders are reconciled. Submitted means handed to the desktop notification service; OS mute settings can still suppress an alert. Failed submissions are retryable. An interrupted submission is marked uncertain and requires explicit retry to avoid automatic duplicates.
+
+Optional real-session transport check (submits one test alert):
+
+```sh
+ULTIMA_NATIVE_NOTIFICATION_TEST=true ./gradlew :platform:desktop:test
+```
+
+Normal CI skips that manual integration case.
+
+## Backend
+
+```sh
+./gradlew -PbackendOnly=true :server:test :server:installDist
+```
+
+To run directly, provide `ULTIMA_DATABASE_URL` (JDBC PostgreSQL URL), `ULTIMA_DATABASE_USER`, and `ULTIMA_DATABASE_PASSWORD`, then run `./gradlew -PbackendOnly=true :server:run`. Host defaults to loopback; port defaults to 8080. Flyway applies forward migrations before listening. `/health` reports process health and protocol version, not continuous database readiness. Authenticated account, task, timer and reminder APIs are implemented; administrative pairing remains a local server command.
+
+For local Docker development, set `ULTIMA_DATABASE_PASSWORD` in your shell or an ignored environment file, then:
+
+```sh
+docker compose -f backend/compose.yaml up --build
+curl http://127.0.0.1:8080/health
+```
+
+The Docker build context is the repository root because the server uses shared contracts. Only the server distribution enters the runtime image, which runs as an unprivileged user. PostgreSQL has a named persistent volume and no published port. The backend port is bound to loopback for local development. Do not remove the database volume to upgrade.
+
+`backend/compose.yaml` alone is a local development configuration. To serve other devices on your network, add the LAN profile `backend/compose.lan.yaml` (HTTPS with a pinned self-signed certificate) and follow the [server operator guide](backend/OPERATIONS.md) for setup, pairing, upgrade, backup and restore. Hosting on the internet is out of scope for that profile. File bytes persist in the separate `blob-data` volume. Configure the server URL explicitly in the desktop Server screen; use HTTPS outside literal loopback.
+
+## Verification
+
+`./release-checks.sh` runs every automated regression and security check locally (needs Java 21, Python 3 and Docker); see the [inventory](docs/implementation/M6D-B3.md). CI calls the same script: it builds the Linux desktop and independent backend and runs shared business/storage/presentation/UI tests, Linux adapter tests, backend HTTP tests and a backend image build. Android builds/lint are deferred. See `docs/implementation/M4-complete.md` for current verification and remaining release gates; earlier reports preserve historical milestone evidence. Headless Linux CI wraps the client checks with `xvfb-run -a`.
+
+M4 is implemented and locally verified for desktop/backend: pairing, task sync/conflicts, active and paused timer continuity, overlap review, targeted reminders, workspace/logout isolation and explicit snapshot recovery. See [M4 completion and operating instructions](docs/implementation/M4-complete.md).
+
+Desktop connection steps and current limitations: [M4 desktop task sync](docs/implementation/M4-desktop.md).
+
+Timer continuity and current limits: [M4 timer increment](docs/implementation/M4-timers.md).
+
+## Accounts, workspaces and recovery
+
+Use the desktop toolbar to **Open workspace**, create a **New local workspace**, or **Log out**. Each directory has its own SQLite database and account binding. Switching stops the previous workspace's background jobs before closing it. Logout locks its application view until it is paired again; local records are retained. This view lock does not encrypt SQLite. The selected directory is remembered; `ULTIMA_DATA_DIR` overrides it on the next launch.
+
+Create the first account on the server, using its configured database environment:
+
+```sh
+backend/build/install/server/bin/server bootstrap "Personal"
+```
+
+With the LAN profile the command also prints a connection link; for the first device, open **Devices**, paste it into **Connection link** and press **Connect**. Without a link (plain development server), choose **Advanced: enter details manually** and enter the server URL, the certificate fingerprint and the five-minute, one-use code. For every further device, choose **Add a device** on a connected device, **Copy link**, and paste it into **Connection link** on the new device: the link carries the address, fingerprint and code. Press **Connect** there, then **Allow** on the first device when it asks; the new device finishes by itself. The link works once, expires after five minutes and must be sent privately. Credentials use the Linux keyring when available, or an explicitly selected session-only fallback.
+
+If no paired device remains, read the account UUID on the locked desktop screen and run this local administrative command on the server:
+
+```sh
+backend/build/install/server/bin/server recover-pairing <account-UUID>
+```
+
+Use the resulting code to reconnect the original workspace to its original account. With Compose, run `docker compose -f backend/compose.yaml exec backend bin/server recover-pairing <account-UUID>`. Treat pairing codes as secrets; do not paste them in logs or tickets. No administrative bootstrap/recovery HTTP route exists.
+
+Select a paired recipient when scheduling a reminder. Only that recipient submits the alert, while online peers see delivery state. Offline cancellation is best effort; the recipient must have Ultima open/minimized.
+
+After restoring an older server database, select **Recover server snapshot** on the Server screen and confirm. Interrupted downloads resume with **Sync now**. Local drafts, raw timer evidence and reminder receipts survive; conflicting task versions remain available for explicit review. Never delete the local database to repair a cursor.
+
+Developer code guides: [backend](backend/README.md) · [desktop](kmp/apps/desktop/README.md).
+
+## Terminals
+
+Open **Terminals** and choose **New terminal** to start your login shell in your home directory inside Ultima; up to six can be open, one shown at a time, and each keeps its scrollback and screen while you look at another tab or another screen. With the keyboard in a terminal, Ctrl+Shift+T opens a new one, Ctrl+Shift+W closes it, Ctrl+Shift+Right and Left move between tabs, and Ctrl+Plus, Ctrl+Minus and Ctrl+0 change the text size, which is remembered on this device. A tab shows the title its shell sets; click a tab twice to give it your own name, and clear the name to return to the shell title. They are private until you press the share button (**Show … on my devices**) next to the tabs for a terminal, which shares it view-only with the other devices paired to your account through your server, including devices you pair later (**Settings → Features → Share new terminals with my devices** does this for every new terminal; it is off unless you switch it on); output is sent only while one of them is watching, and whoever runs the server can see it. On the other device, open **Terminals**: the shared terminal appears as a tab named after the sharing device and can be watched but not typed into. Both devices must be connected to the server; when the connection is lost the screen says so, offers **Reconnect**, keeps the watched terminal on screen and continues by itself when the connection returns. The viewer shows the same number of columns and rows as the sharing device and shrinks the font to fit, scrolling when even the smallest font does not fit; it starts from a clean copy of the current screen, and when output is faster than the connection it skips ahead to the current screen instead of replaying a backlog. Nothing is written to disk. Terminals and the programs running in them close when you close a terminal, switch or log out of the workspace, or close Ultima. While a menu or dialog is open the terminal is replaced by a notice and keeps running. Tested on X11 only. See [local terminals](docs/implementation/terminals-local.md).
+
+## Focus (M5)
+
+Open **Focus**, choose task/time release conditions and ANY/ALL, then **Save focus settings**. On a supported X11 configuration with native or Flatpak Steam and `/usr/bin/python3` pidfd support, **Activate focus** asks for consent before closing Steam. While the rule is unfinished, Ultima closes Steam and closes it again whenever it is started; activation is refused while a game started from Steam is running, and Steam is never closed under a running game (it is closed when the game ends). This is voluntary and best effort, not launch prevention: a short moment between start and close remains, and Snap is not covered. Unsupported configurations keep activation unavailable.
+
+Release, override, disable, normal close and workspace switch stop the closing; nothing is reopened automatically. No process is left suspended, so an Ultima crash needs no recovery (a launcher paused by an older build is resumed when the workspace opens). Policies are currently local to this device; task completion on another desktop takes effect after sync. See [M5 behavior, evidence and remaining work](docs/implementation/M5.md).
+
+In **Focus → Shared focus rules**, use **Publish saved focus rule** to send settings to your paired account. After sync, another desktop can **Review shared rule → Import disabled rule**, then activate separately if supported. Source updates never automatically change its active local rule. See [M5 sharing](docs/implementation/M5-sharing.md) for ownership, retry and restore behavior. Update backend and desktop together for this feature.
+
+Focus also shows **Recent synced focus activity** from paired desktops. History reports saves, activation, overrides, each time focus closed Steam and other explicit changes; it never changes another desktop's active rule. If reporting was rejected by an older backend, update it, select **Retry activity uploads**, then sync. Existing local focus history joins the account after workspace linking. See [M5 activity synchronization](docs/implementation/M5-audit.md).
+
+Focus capability and native/Flatpak Steam discovery refresh periodically. After installing or repairing a dependency, **Retry focus services** forces a fresh check without activating focus. Recovery records exist only for launchers paused by an older build; if resuming one fails, restore the dependency and retry/reopen the workspace. See [M5 native reliability](docs/implementation/M5-native-reliability.md).
+
+**Twitch (website)** and **YouTube (website)** can be selected under Distractions next to Steam, and **Website to block** adds your own domains (the domain and all its subdomains, at most 50 distractions per rule). While the rule is unfinished, Ultima points your desktop proxy setting at a script that blocks those domains and restores the setting on release. This needs no root, works in browsers that follow the system proxy setting on GNOME or Pantheon, and is unavailable if you already use a proxy. If Ultima is killed the block stays until Ultima is opened again, or until you set the system network proxy to None. See [website blocking](docs/implementation/focus-websites.md).
+
+Focus task selection supports search and a selected-only view; filtering keeps hidden selections. See [M5 acceptance](docs/implementation/M5-acceptance.md) for what was verified live and what was accepted on tests.
+
+Flatpak Steam launcher discovery and host-side closing are implemented. The close method was chosen on the real Flatpak client and the owner accepted M5 on 2026-11-21; some release paths were accepted on automated tests without a live run. See [close-and-keep-closed](docs/implementation/M5-close.md) and [Flatpak Steam support](docs/implementation/M5-flatpak.md).
+
+### Shared text inbox (M6 first increment)
+
+Update/restart both backend and desktop to use the new inbox endpoints and additive migrations. Pair two desktop workspaces with the same backend/account. Open **Inbox → Refresh inbox**, explicitly choose the other device, enter text and choose **Queue text**. Automatic sync sends queued text; **Refresh inbox** receives it immediately on the other desktop. Select received text to copy; nothing reads or replaces the clipboard automatically.
+
+Queued text survives restart; session-only credentials still require re-pairing after restart. **Sent to server** confirms acceptance, not recipient receipt/read. Send at most 16 KiB UTF-8; server delivery expires after seven days, with up to 1,000 live messages/account. Local queued/failed sends are limited to 100. Cancel/retry applies to unsent local work; accepted sends cannot be retracted here. Received text remains in the local workspace. Account grants and durable delivery receipts are implemented; see the completed M6 flow below. See [M6 text delivery](docs/implementation/M6-text.md).
+
+### Desktop file transfers (M6)
+
+Update/restart backend and desktop. In **Inbox**, refresh available devices, choose a recipient above, then **Choose file to send**. Ultima queues a private snapshot, so later edits to the original do not change the upload. The recipient chooses **Save as…** and a new destination name. Files are verified before publication; existing files are never replaced or opened automatically.
+
+Progress survives workspace/app restarts and reconnects. **Retry transfer** retries failures; **Cancel transfer** stops unfinished work. **Revoke file** blocks future server downloads after confirmation, but cannot retract copies already downloaded. Server acceptance does not confirm the recipient saved a copy. Files are limited to 64 MiB; the private local cache holds at most 8 retained transfers / 256 MiB per account, alongside the server quota. Expiry is seven days. Interrupted source preparation requires choosing the source again. Keep the workspace directory, including its private cache, together when moving it. See [desktop implementation and checks](docs/implementation/M6-desktop-files.md) and [backend protocol](docs/implementation/M6-files.md).
+
+Native backend runs store bytes under `ULTIMA_BLOB_DIRECTORY`, defaulting to `data/blobs` relative to their working directory. Use a private directory outside the source tree for deployment. Compose now includes a separate `blob-data` volume; this source update does not migrate or restart a running deployment. Back up PostgreSQL and the entire blob directory together while writes are quiesced. Rebuilding/restarting the backend is required to expose the file endpoints.
+
+The backend now runs inbox cleanup at startup and in bounded minute batches even while clients are offline. Expired text and cancelled/expired file bytes are removed; failed deletion retains quota until retry succeeds. Terminal metadata remains to prevent retry resurrection. Restart the updated backend to activate this behavior. See [M6 cleanup](docs/implementation/M6-cleanup.md).
+
+### File save receipts (M6)
+
+After the recipient explicitly saves a file and its checksum is verified, the desktop queues a durable save receipt. It retries after reconnect/restart without downloading or opening the saved file again. The sender sees **Recipient reports saved and verified** after synchronization; **No save receipt yet** does not prove non-delivery. A receipt is a device report, not evidence the file was read or remains on disk. **Refresh files** requests an immediate receipt refresh; normal pending-source polling uses minute backoff.
+
+Update/restart backend and desktop to apply additive PostgreSQL V9 and SQLite schema 15. Receipt synchronization failures never undo a successful local Save. Receipts can arrive after delivery expiry or sender cancellation for copies saved earlier. The completed M6 flow below also includes text receipt acknowledgments and account grants. [Implementation and verification](docs/implementation/M6-receipts.md).
+
+### M6: share a file with another account
+
+Restart the updated backend and desktop to apply PostgreSQL V10 and SQLite schema 16. Both users must have paired accounts on the **same backend**.
+
+1. Recipient: open **Inbox → Receive from another user → Create receive code**, then share that one-use code with the intended sender. It expires in ten minutes.
+2. Sender: choose **Choose file to share**. After upload, select it in **Choose uploaded sharing source**, paste the recipient's code and choose **Grant account access**.
+3. Recipient: refresh files and choose **Save as…** on the offered file. Any active paired device in that recipient account can save a copy; bytes resume and verify through the existing file engine.
+4. Sender: **Revoke account access** requires confirmation. Offline revocations persist and take effect when the server confirms. Already downloaded copies remain available to their owner.
+
+Text now distinguishes server acceptance from **Recipient device reports received**. That receipt follows local persistence and survives retries/restarts; it does not mean the message was read. **Refresh inbox** requests receipt refresh as well. Shared-file save reports are retained per recipient device. One-use code retries cannot recreate a revoked grant; use a new upload for a new delivery.
+
+After building the backend distribution, `python3 backend/scripts/test-restore.py` rehearses matching database/blob backup and restore using temporary processes, credentials, databases and payloads only. See [M6 completion and verification](docs/implementation/M6-complete.md). M5 real-Steam testing is next; physical/native-platform acceptance remains a readiness check.

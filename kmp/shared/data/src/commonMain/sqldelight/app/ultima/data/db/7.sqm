@@ -1,0 +1,3 @@
+CREATE TABLE time_sync_state (singleton INTEGER NOT NULL PRIMARY KEY CHECK(singleton=1), payload TEXT NOT NULL);
+CREATE TABLE time_claim (session_id TEXT NOT NULL PRIMARY KEY, segment_id TEXT NOT NULL, generation INTEGER NOT NULL);
+CREATE TABLE time_pending_command (singleton INTEGER NOT NULL PRIMARY KEY CHECK(singleton=1), payload TEXT NOT NULL);

@@ -1,0 +1,24 @@
+pending:
+SELECT * FROM outbox WHERE owner_id=? AND entity_type='reminder' AND state='pending' AND superseded=0 ORDER BY rowid;
+
+supersede:
+UPDATE outbox SET superseded=1 WHERE owner_id=? AND entity_type='reminder' AND task_id=? AND state='pending';
+
+allReminders:
+SELECT * FROM local_reminder WHERE owner_id=? ORDER BY due_at,id;
+
+applyReminder:
+INSERT OR REPLACE INTO local_reminder(id,owner_id,task_id,title,due_at,local_date_time,zone_id,occurrence_id,status,revision,attempts,target_device_id,sender_device_id)
+VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?);
+
+setRecipient:
+UPDATE local_reminder SET target_device_id=?,sender_device_id=? WHERE id=?;
+
+notice:
+INSERT OR REPLACE INTO sync_reminder_notice VALUES(?,?);
+
+notices:
+SELECT message FROM sync_reminder_notice ORDER BY entity_id LIMIT 100;
+
+occurrence:
+SELECT id FROM local_reminder WHERE owner_id=? AND occurrence_id=?;

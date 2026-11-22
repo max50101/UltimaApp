@@ -1,0 +1,11 @@
+hidden:
+SELECT name FROM hidden_feature ORDER BY name;
+
+hide:
+INSERT OR IGNORE INTO hidden_feature(name) VALUES (?);
+
+show:
+DELETE FROM hidden_feature WHERE name = ?;
+
+showAll:
+DELETE FROM hidden_feature;

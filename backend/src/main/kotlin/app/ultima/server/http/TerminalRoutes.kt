@@ -1,0 +1,98 @@
+package app.ultima.server.http
+
+import app.ultima.protocol.*
+import app.ultima.server.ApiFailure
+import app.ultima.server.Principal
+import app.ultima.server.TerminalRelay
+import io.ktor.http.HttpStatusCode
+import io.ktor.server.application.createRouteScopedPlugin
+import io.ktor.server.application.install
+import io.ktor.server.response.respond
+import io.ktor.server.routing.Route
+import io.ktor.server.routing.route
+import io.ktor.server.websocket.webSocket
+import io.ktor.util.AttributeKey
+import io.ktor.websocket.CloseReason
+import io.ktor.websocket.Frame
+import io.ktor.websocket.close
+import io.ktor.websocket.readText
+import kotlin.time.Duration.Companion.seconds
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
+import kotlinx.serialization.SerializationException
+
+private val terminalPrincipal = AttributeKey<Principal>("terminal-principal")
+
+/**
+ * Terminal stream (ADR-026). The device credential is checked before the upgrade, so an
+ * unauthenticated client never gets a socket. Frame content is never logged.
+ */
+internal fun Route.terminalRoutes(context: RequestContext, relay: TerminalRelay) {
+    route("/terminals/stream") {
+        install(
+            createRouteScopedPlugin("terminal-authentication") {
+                onCall { call ->
+                    try {
+                        call.attributes.put(terminalPrincipal, context.principal(call))
+                    } catch (failure: ApiFailure) {
+                        call.respond(
+                            HttpStatusCode.fromValue(failure.status),
+                            ApiError(failure.code, failure.message.orEmpty()),
+                        )
+                    }
+                }
+            }
+        )
+        webSocket {
+            suspend fun refuse(code: String) {
+                send(Frame.Text(TerminalFrame.Failure(code).encode()))
+                close(CloseReason(CloseReason.Codes.VIOLATED_POLICY, code))
+            }
+            val hello = withTimeoutOrNull(10.seconds) { incoming.receiveCatching().getOrNull() }
+            val protocol =
+                try {
+                    ((hello as? Frame.Text)?.let { decodeTerminalFrame(it.readText()) }
+                            as? TerminalFrame.ClientHello)
+                        ?.protocol
+                } catch (_: SerializationException) {
+                    null
+                } catch (_: IllegalArgumentException) {
+                    null
+                }
+            if (protocol == null) return@webSocket refuse("invalid_frame")
+            if (protocol != TERMINAL_PROTOCOL) return@webSocket refuse("unsupported_protocol")
+            val connection =
+                try {
+                    relay.connect(call.attributes[terminalPrincipal])
+                } catch (_: ApiFailure) {
+                    return@webSocket refuse("forbidden")
+                }
+            try {
+                launch {
+                    for (frame in connection.outbound) send(Frame.Text(frame.encode()))
+                    // The relay closed this stream: replaced, revoked or server stopping.
+                    close(CloseReason(CloseReason.Codes.NORMAL, "closed"))
+                }
+                for (frame in incoming) {
+                    if (frame !is Frame.Text) continue
+                    val parsed =
+                        try {
+                            decodeTerminalFrame(frame.readText())
+                        } catch (_: SerializationException) {
+                            null
+                        } catch (_: IllegalArgumentException) {
+                            null
+                        }
+                    relay.handle(connection, parsed ?: TerminalFrame.Failure("invalid_frame"))
+                }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: ApiFailure) {
+                // The credential stopped being valid mid-stream; the stream simply ends.
+            } finally {
+                relay.disconnect(connection)
+            }
+        }
+    }
+}

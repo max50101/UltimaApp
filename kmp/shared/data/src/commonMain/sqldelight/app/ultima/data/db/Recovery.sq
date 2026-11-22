@@ -1,0 +1,41 @@
+locked:
+SELECT locked FROM workspace_access WHERE singleton=1;
+
+lockWorkspace:
+UPDATE workspace_access SET locked=? WHERE singleton=1;
+
+start:
+INSERT OR REPLACE INTO sync_recovery(singleton) VALUES(1);
+
+state:
+SELECT * FROM sync_recovery WHERE singleton=1;
+
+progress:
+UPDATE sync_recovery SET watermark=?,after_key=?,done=? WHERE singleton=1;
+
+stage:
+INSERT OR REPLACE INTO sync_snapshot VALUES(?,?);
+
+staged:
+SELECT * FROM sync_snapshot WHERE entity_key>? ORDER BY entity_key LIMIT 100;
+
+findStaged:
+SELECT record FROM sync_snapshot WHERE entity_key=?;
+
+clearStage:
+DELETE FROM sync_snapshot;
+
+clearRecovery:
+DELETE FROM sync_recovery;
+
+clearBases:
+DELETE FROM sync_base;
+
+clearConflicts:
+DELETE FROM sync_conflict;
+
+supersedePending:
+UPDATE outbox SET superseded=1 WHERE owner_id=? AND state='pending';
+
+sessions:
+SELECT * FROM time_session WHERE owner_id=? ORDER BY started_at,id;

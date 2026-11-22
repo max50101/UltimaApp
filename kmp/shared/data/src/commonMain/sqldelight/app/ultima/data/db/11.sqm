@@ -1,0 +1,12 @@
+CREATE TABLE focus_audit_cache (
+    id TEXT NOT NULL PRIMARY KEY,
+    owner_id TEXT NOT NULL,
+    happened_at INTEGER NOT NULL,
+    payload TEXT NOT NULL
+);
+CREATE INDEX focus_audit_recent ON focus_audit_cache(owner_id, happened_at DESC, id);
+CREATE TABLE focus_audit_rejected (id TEXT NOT NULL PRIMARY KEY);
+CREATE TABLE focus_audit_notice (
+    singleton INTEGER NOT NULL PRIMARY KEY CHECK(singleton=1),
+    message TEXT NOT NULL
+);

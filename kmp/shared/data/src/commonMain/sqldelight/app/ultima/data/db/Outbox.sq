@@ -1,0 +1,8 @@
+queueOperation:
+INSERT INTO outbox(operation_id, owner_id, task_id, entity_type, expected_revision, payload) VALUES (?, ?, ?, ?, ?, ?);
+
+changedRows:
+SELECT changes();
+
+operations:
+SELECT operation_id, owner_id, task_id AS entity_id, entity_type, expected_revision, payload, state FROM outbox WHERE owner_id = ? ORDER BY rowid;

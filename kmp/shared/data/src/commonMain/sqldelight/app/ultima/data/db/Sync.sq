@@ -1,0 +1,86 @@
+binding:
+SELECT * FROM sync_binding WHERE singleton = 1;
+
+bindAccount:
+INSERT INTO sync_binding(singleton, endpoint, pin, account_id, account_name, device_id, device_name) VALUES (1, ?, ?, ?, ?, ?, ?);
+
+advanceCursor:
+UPDATE sync_binding SET cursor = ? WHERE singleton = 1;
+
+synced:
+UPDATE sync_binding SET last_sync = ? WHERE singleton = 1;
+
+base:
+SELECT * FROM sync_base WHERE kind = ? AND entity_id = ?;
+
+setBase:
+INSERT OR REPLACE INTO sync_base(kind, entity_id, revision, payload) VALUES (?, ?, ?, ?);
+
+conflicts:
+SELECT * FROM sync_conflict ORDER BY entity_id;
+
+setConflict:
+INSERT OR REPLACE INTO sync_conflict(entity_id, remote_record, reason) VALUES (?, ?, ?);
+
+clearConflict:
+DELETE FROM sync_conflict WHERE entity_id = ?;
+
+pending:
+SELECT * FROM outbox WHERE owner_id = ? AND entity_type = 'task' AND state = 'pending' AND superseded = 0 ORDER BY rowid;
+
+freeze:
+UPDATE outbox SET wire_request = ? WHERE operation_id = ? AND wire_request IS NULL;
+
+acknowledge:
+UPDATE outbox SET state = 'acknowledged' WHERE operation_id = ?;
+
+supersede:
+UPDATE outbox SET superseded = 1 WHERE task_id = ? AND entity_type = 'task' AND state = 'pending';
+
+supersedeGuest:
+UPDATE outbox SET superseded = 1 WHERE entity_type = 'task' AND state = 'pending';
+
+allStoredTasks:
+SELECT * FROM task WHERE owner_id = ? ORDER BY status, sort_order, id;
+
+linkIdentity:
+UPDATE local_identity SET owner_id = ? WHERE singleton = 1;
+
+linkTasks:
+UPDATE task SET owner_id = ? WHERE owner_id = ?;
+
+linkSessions:
+UPDATE time_session SET owner_id = ? WHERE owner_id = ?;
+
+linkSegments:
+UPDATE time_segment SET owner_id = ? WHERE owner_id = ?;
+
+linkReminders:
+UPDATE local_reminder SET owner_id = ? WHERE owner_id = ?;
+
+linkOutbox:
+UPDATE outbox SET owner_id = ? WHERE owner_id = ?;
+
+applyTask:
+INSERT OR REPLACE INTO task(id, owner_id, title, notes, status, sort_order, area, planned_date, estimate_minutes, revision, deleted)
+VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+
+setAutoConnect:
+UPDATE sync_binding SET auto_connect = ? WHERE singleton = 1;
+
+pendingCount:
+SELECT count(*) FROM outbox WHERE owner_id = ? AND entity_type = 'task' AND state = 'pending' AND superseded = 0;
+
+entityPending:
+SELECT * FROM outbox WHERE owner_id = ? AND task_id = ? AND entity_type = 'task' AND state = 'pending' AND superseded = 0 ORDER BY rowid;
+
+nextPending:
+SELECT * FROM outbox WHERE owner_id = ? AND entity_type = 'task' AND state = 'pending' AND superseded = 0
+AND NOT EXISTS (SELECT 1 FROM sync_conflict WHERE sync_conflict.entity_id = outbox.task_id)
+ORDER BY rowid LIMIT 1;
+
+allTaskBases:
+SELECT * FROM sync_base WHERE kind = 'task';
+
+restoreRank:
+UPDATE task SET sort_order = ?, revision = revision + 1 WHERE owner_id = ? AND id = ? AND sort_order != ?;

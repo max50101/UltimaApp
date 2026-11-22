@@ -1,0 +1,32 @@
+profiles:
+SELECT * FROM focus_shared WHERE owner_id=? ORDER BY rowid DESC LIMIT 50;
+
+profile:
+SELECT * FROM focus_shared WHERE owner_id=? AND id=?;
+
+applyProfile:
+INSERT OR REPLACE INTO focus_shared VALUES(?,?,?,?);
+
+clearProfiles:
+DELETE FROM focus_shared WHERE owner_id=?;
+
+publication:
+SELECT payload FROM focus_publication WHERE singleton=1;
+
+rememberPublication:
+INSERT OR REPLACE INTO focus_publication VALUES(1,?);
+
+notice:
+SELECT message FROM focus_share_notice WHERE singleton=1;
+
+setNotice:
+INSERT OR REPLACE INTO focus_share_notice VALUES(1,?);
+
+clearNotice:
+DELETE FROM focus_share_notice;
+
+pending:
+SELECT * FROM outbox WHERE owner_id=? AND entity_type='focus' AND state='pending' AND superseded=0 ORDER BY rowid;
+
+supersede:
+UPDATE outbox SET superseded=1 WHERE owner_id=? AND entity_type='focus' AND state='pending';

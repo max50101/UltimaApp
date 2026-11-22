@@ -1,0 +1,35 @@
+services:
+  database:
+    image: postgres:17.9
+    environment:
+      POSTGRES_DB: ultima
+      POSTGRES_USER: ultima
+      POSTGRES_PASSWORD: ${ULTIMA_DATABASE_PASSWORD:?Set ULTIMA_DATABASE_PASSWORD}
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ultima -d ultima"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+  backend:
+    image: ultima-backend:m1
+    build:
+      context: ..
+      dockerfile: backend/Dockerfile
+    environment:
+      ULTIMA_HOST: 0.0.0.0
+      ULTIMA_BLOB_DIRECTORY: /var/lib/ultima/blobs
+      ULTIMA_DATABASE_URL: jdbc:postgresql://database:5432/ultima
+      ULTIMA_DATABASE_USER: ultima
+      ULTIMA_DATABASE_PASSWORD: ${ULTIMA_DATABASE_PASSWORD:?Set ULTIMA_DATABASE_PASSWORD}
+    volumes:
+      - blob-data:/var/lib/ultima/blobs
+    ports:
+      - "127.0.0.1:${ULTIMA_HTTP_PORT:-8080}:8080"
+    depends_on:
+      database:
+        condition: service_healthy
+volumes:
+  postgres-data:
+  blob-data:

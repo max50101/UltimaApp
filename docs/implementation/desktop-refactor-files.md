@@ -1,0 +1,34 @@
+# Desktop refactor — new files
+
+Paths are repository-relative; sizes are bytes. Existing-file changes and verification are described in the [desktop guide](../../kmp/apps/desktop/README.md). No runtime dependency, module or migration was added.
+
+| File | Bytes | Purpose and responsibility |
+| --- | ---: | --- |
+| [docs/implementation/desktop-refactor-files.md](../../docs/implementation/desktop-refactor-files.md) | 6947 | Exact new-file byte sizes and responsibilities for the desktop refactor. |
+| [kmp/apps/desktop/README.md](../../kmp/apps/desktop/README.md) | 6480 | Desktop code navigation, lifecycle invariants, formatting scope and verification results. |
+| [kmp/apps/desktop/src/jvmMain/kotlin/app/ultima/desktop/DesktopApplication.kt](../../kmp/apps/desktop/src/jvmMain/kotlin/app/ultima/desktop/DesktopApplication.kt) | 8203 | Compose window, workspace toolbar/loading state and user confirmations. |
+| [kmp/apps/desktop/src/jvmMain/kotlin/app/ultima/desktop/DesktopController.kt](../../kmp/apps/desktop/src/jvmMain/kotlin/app/ultima/desktop/DesktopController.kt) | 5115 | Structured workspace/intent lifetime, state publication and serialized transitions. |
+| [kmp/apps/desktop/src/jvmMain/kotlin/app/ultima/desktop/DesktopResources.kt](../../kmp/apps/desktop/src/jvmMain/kotlin/app/ultima/desktop/DesktopResources.kt) | 2649 | Exclusive directory lock, SQLite/HTTP ownership and partial-open/close cleanup. |
+| [kmp/apps/desktop/src/jvmMain/kotlin/app/ultima/desktop/DesktopSession.kt](../../kmp/apps/desktop/src/jvmMain/kotlin/app/ultima/desktop/DesktopSession.kt) | 2755 | Presenter service lifetime, locked-workspace startup and task/timer coordination. |
+| [kmp/apps/desktop/src/jvmMain/kotlin/app/ultima/desktop/DesktopSessionFactory.kt](../../kmp/apps/desktop/src/jvmMain/kotlin/app/ultima/desktop/DesktopSessionFactory.kt) | 3188 | Manual construction of repositories, presenters and native adapters. |
+| [kmp/apps/desktop/src/jvmMain/kotlin/app/ultima/desktop/WorkspaceSession.kt](../../kmp/apps/desktop/src/jvmMain/kotlin/app/ultima/desktop/WorkspaceSession.kt) | 1225 | Workspace lifecycle/factory contracts and Open/Logout/Retry actions. |
+| [kmp/apps/desktop/src/jvmTest/kotlin/app/ultima/desktop/DesktopControllerTest.kt](../../kmp/apps/desktop/src/jvmTest/kotlin/app/ultima/desktop/DesktopControllerTest.kt) | 8682 | Four lifecycle regressions covering join order, locked reopen, retry cleanup and real lock release. |
+| [kmp/shared/data/src/commonMain/kotlin/app/ultima/data/SnapshotRecovery.kt](../../kmp/shared/data/src/commonMain/kotlin/app/ultima/data/SnapshotRecovery.kt) | 3083 | Resumable bounded snapshot downloads and atomic installer coordination. |
+| [kmp/shared/data/src/commonMain/kotlin/app/ultima/data/SqlTaskSync.kt](../../kmp/shared/data/src/commonMain/kotlin/app/ultima/data/SqlTaskSync.kt) | 7332 | Transaction-scoped task application, conflict state/resolution and outbox queueing. |
+| [kmp/shared/data/src/commonMain/kotlin/app/ultima/data/TaskSyncTransport.kt](../../kmp/shared/data/src/commonMain/kotlin/app/ultima/data/TaskSyncTransport.kt) | 3895 | Frozen task envelopes, network upload and acknowledgment/conflict reconciliation. |
+| [kmp/shared/presentation/src/commonMain/kotlin/app/ultima/presentation/ActivityMonitor.kt](../../kmp/shared/presentation/src/commonMain/kotlin/app/ultima/presentation/ActivityMonitor.kt) | 1975 | Periodic native-service recovery, checkpointing and claimed reminder submission. |
+| [kmp/shared/presentation/src/commonMain/kotlin/app/ultima/presentation/ActivityState.kt](../../kmp/shared/presentation/src/commonMain/kotlin/app/ultima/presentation/ActivityState.kt) | 2225 | Activity/time/reminder view state, editor values, destinations and intents. |
+| [kmp/shared/presentation/src/commonMain/kotlin/app/ultima/presentation/ServerState.kt](../../kmp/shared/presentation/src/commonMain/kotlin/app/ultima/presentation/ServerState.kt) | 1377 | Server/account view state and connection/sync intents. |
+| [kmp/shared/presentation/src/commonMain/kotlin/app/ultima/presentation/TaskBoardState.kt](../../kmp/shared/presentation/src/commonMain/kotlin/app/ultima/presentation/TaskBoardState.kt) | 2180 | Task board/editor/drag view state and board intents. |
+| [kmp/shared/ui/src/commonMain/kotlin/app/ultima/ui/PersistentTimer.kt](../../kmp/shared/ui/src/commonMain/kotlin/app/ultima/ui/PersistentTimer.kt) | 4730 | Persistent local timer overview and pause/resume/stop controls. |
+| [kmp/shared/ui/src/commonMain/kotlin/app/ultima/ui/ReminderDialog.kt](../../kmp/shared/ui/src/commonMain/kotlin/app/ultima/ui/ReminderDialog.kt) | 5356 | Reminder schedule/editor with explicit recipient selection. |
+| [kmp/shared/ui/src/commonMain/kotlin/app/ultima/ui/RemindersScreen.kt](../../kmp/shared/ui/src/commonMain/kotlin/app/ultima/ui/RemindersScreen.kt) | 8340 | Reminder list, delivery/cancellation status and recipient-authorized actions. |
+| [kmp/shared/ui/src/commonMain/kotlin/app/ultima/ui/ServerPairingForm.kt](../../kmp/shared/ui/src/commonMain/kotlin/app/ultima/ui/ServerPairingForm.kt) | 5717 | Pairing fields and credential/link consent controls. |
+| [kmp/shared/ui/src/commonMain/kotlin/app/ultima/ui/ServerPairingFormState.kt](../../kmp/shared/ui/src/commonMain/kotlin/app/ultima/ui/ServerPairingFormState.kt) | 1361 | Screen-scoped remembered pairing draft with original field reset keys. |
+| [kmp/shared/ui/src/commonMain/kotlin/app/ultima/ui/TaskBoardColumns.kt](../../kmp/shared/ui/src/commonMain/kotlin/app/ultima/ui/TaskBoardColumns.kt) | 10085 | Status-column rendering, drag geometry, autoscroll and drop previews. |
+| [kmp/shared/ui/src/commonMain/kotlin/app/ultima/ui/TaskCard.kt](../../kmp/shared/ui/src/commonMain/kotlin/app/ultima/ui/TaskCard.kt) | 9964 | Task content/actions, focus, drag gesture lifetime and lazy-item pinning. |
+| [kmp/shared/ui/src/commonMain/kotlin/app/ultima/ui/TaskConflictCard.kt](../../kmp/shared/ui/src/commonMain/kotlin/app/ultima/ui/TaskConflictCard.kt) | 2985 | Task version comparison and explicit conflict resolution controls. |
+| [kmp/shared/ui/src/commonMain/kotlin/app/ultima/ui/TaskEditorDialog.kt](../../kmp/shared/ui/src/commonMain/kotlin/app/ultima/ui/TaskEditorDialog.kt) | 5027 | Task detail/create form and validation feedback. |
+| [kmp/shared/ui/src/commonMain/kotlin/app/ultima/ui/TimeScreen.kt](../../kmp/shared/ui/src/commonMain/kotlin/app/ultima/ui/TimeScreen.kt) | 6010 | Local time history, totals, standalone activity and paused-session controls. |
+| [kmp/shared/ui/src/commonMain/kotlin/app/ultima/ui/WorkspaceNavigation.kt](../../kmp/shared/ui/src/commonMain/kotlin/app/ultima/ui/WorkspaceNavigation.kt) | 2383 | Wide sidebar and compact workspace navigation. |
+| [kmp/shared/ui/src/commonMain/kotlin/app/ultima/ui/WorkspaceStatus.kt](../../kmp/shared/ui/src/commonMain/kotlin/app/ultima/ui/WorkspaceStatus.kt) | 2298 | Workspace service failures, retry and remote timer ownership status. |

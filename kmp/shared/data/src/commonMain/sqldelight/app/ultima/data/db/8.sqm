@@ -1,0 +1,7 @@
+ALTER TABLE local_reminder ADD COLUMN target_device_id TEXT NOT NULL DEFAULT '';
+ALTER TABLE local_reminder ADD COLUMN sender_device_id TEXT NOT NULL DEFAULT '';
+CREATE TABLE sync_reminder_notice (entity_id TEXT NOT NULL PRIMARY KEY, message TEXT NOT NULL);
+CREATE TABLE workspace_access (singleton INTEGER NOT NULL PRIMARY KEY CHECK(singleton=1), locked INTEGER NOT NULL DEFAULT 0);
+INSERT INTO workspace_access VALUES(1,0);
+CREATE TABLE sync_snapshot (entity_key TEXT NOT NULL PRIMARY KEY, record TEXT NOT NULL);
+CREATE TABLE sync_recovery (singleton INTEGER NOT NULL PRIMARY KEY CHECK(singleton=1), watermark INTEGER, after_key TEXT NOT NULL DEFAULT '', done INTEGER NOT NULL DEFAULT 0);

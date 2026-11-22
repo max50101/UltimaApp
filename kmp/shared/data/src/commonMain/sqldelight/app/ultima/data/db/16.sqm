@@ -1,0 +1,2 @@
+-- Destinations hidden from this device's menu. Device-local: never synchronized, never queued.
+CREATE TABLE hidden_feature (name TEXT NOT NULL PRIMARY KEY);

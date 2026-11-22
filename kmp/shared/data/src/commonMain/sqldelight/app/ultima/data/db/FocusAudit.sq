@@ -1,0 +1,36 @@
+missing:
+SELECT focus_event.* FROM focus_event
+WHERE NOT EXISTS (SELECT 1 FROM focus_audit_cache WHERE focus_audit_cache.id=focus_event.id AND owner_id=?)
+AND NOT EXISTS (SELECT 1 FROM outbox WHERE entity_type='focus_event' AND task_id=focus_event.id AND state='pending' AND superseded=0)
+AND NOT EXISTS (SELECT 1 FROM focus_audit_rejected WHERE focus_audit_rejected.id=focus_event.id)
+ORDER BY happened_at,id LIMIT 100;
+
+pending:
+SELECT * FROM outbox WHERE owner_id=? AND entity_type='focus_event' AND state='pending' AND superseded=0 ORDER BY rowid LIMIT 100;
+
+supersede:
+UPDATE outbox SET superseded=1 WHERE owner_id=? AND entity_type='focus_event' AND task_id=? AND state='pending';
+
+reject:
+INSERT OR IGNORE INTO focus_audit_rejected VALUES(?);
+
+cache:
+INSERT OR REPLACE INTO focus_audit_cache VALUES(?,?,?,?);
+
+recent:
+SELECT payload FROM focus_audit_cache WHERE owner_id=? ORDER BY happened_at DESC,id LIMIT 50;
+
+clearCache:
+DELETE FROM focus_audit_cache WHERE owner_id=?;
+
+clearRejected:
+DELETE FROM focus_audit_rejected;
+
+notice:
+SELECT message FROM focus_audit_notice WHERE singleton=1;
+
+setNotice:
+INSERT OR REPLACE INTO focus_audit_notice VALUES(1,?);
+
+clearNotice:
+DELETE FROM focus_audit_notice;

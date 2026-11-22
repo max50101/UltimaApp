@@ -1,0 +1,29 @@
+.gradle/
+.kotlin/
+**/build/
+local.properties
+.env
+.idea/
+*.db
+*.db-shm
+*.db-wal
+
+/data/blobs/
+
+/backend/data/blobs/
+
+**/.ultima-transfer-cache/
+**/.ultima-*.part
+
+**/__pycache__/
+
+# Operator material: server backups and TLS key stores never belong in the repository.
+/backup/
+*.dump
+*.p12
+*.jks
+*.pem
+*.key
+
+# Assistant tooling installed locally; not project code.
+/.agents/

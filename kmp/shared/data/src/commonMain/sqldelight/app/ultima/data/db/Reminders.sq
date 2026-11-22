@@ -1,0 +1,21 @@
+reminders:
+SELECT * FROM local_reminder WHERE owner_id = ? ORDER BY CASE status WHEN 'PENDING' THEN 0 WHEN 'FAILED' THEN 1 WHEN 'UNCERTAIN' THEN 2 ELSE 3 END, due_at DESC, id LIMIT ?;
+
+findReminder:
+SELECT * FROM local_reminder WHERE owner_id = ? AND id = ?;
+
+byStatus:
+SELECT * FROM local_reminder WHERE owner_id = ? AND status = ?;
+
+due:
+SELECT * FROM local_reminder WHERE owner_id = ? AND status = 'PENDING' AND (target_device_id='' OR target_device_id=(SELECT device_id FROM local_device WHERE singleton=1)) AND due_at <= ? ORDER BY due_at, id LIMIT 5;
+
+orphaned:
+SELECT * FROM local_reminder WHERE owner_id = ? AND status = 'PENDING' AND task_id NOT IN (SELECT id FROM task WHERE owner_id = ? AND deleted = 0);
+
+insertReminder:
+INSERT INTO local_reminder(id, owner_id, task_id, title, due_at, local_date_time, zone_id, occurrence_id, status, revision, attempts)
+VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'PENDING', 1, 0);
+
+updateReminder:
+UPDATE local_reminder SET status = ?, revision = ?, attempts = ? WHERE owner_id = ? AND id = ? AND revision = ?;

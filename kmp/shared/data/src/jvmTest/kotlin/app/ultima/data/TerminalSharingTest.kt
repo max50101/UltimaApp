@@ -1,0 +1,454 @@
+package app.ultima.data
+
+import app.ultima.domain.*
+import app.ultima.protocol.*
+import app.ultima.protocol.TerminalFrame.*
+import app.ultima.server.*
+import io.ktor.server.engine.*
+import io.ktor.server.netty.*
+import java.io.ByteArrayOutputStream
+import java.nio.file.Files
+import java.util.Base64
+import java.util.UUID
+import java.util.concurrent.atomic.AtomicInteger
+import kotlin.test.*
+import kotlinx.coroutines.*
+import kotlinx.coroutines.flow.*
+import org.flywaydb.core.Flyway
+
+/** Source side against the real relay; a second paired device plays the viewer on a raw stream. */
+class TerminalSharingTest {
+    private class Vault : CredentialStore {
+        val values = mutableMapOf<String, String>()
+
+        override suspend fun read(key: String) = values[key]
+
+        override suspend fun write(key: String, credential: String): Boolean {
+            values[key] = credential
+            return true
+        }
+
+        override suspend fun remove(key: String) = values.remove(key) != null
+    }
+
+    private class Host : TerminalHost {
+        private val listed = MutableStateFlow(listOf(TerminalSession("t1", "Terminal 1", 80, 24, true)))
+        override val sessions = listed.asStateFlow()
+        var session: TerminalSession
+            get() = listed.value.single()
+            set(value) {
+                listed.value = listOf(value)
+            }
+        val collectors = AtomicInteger()
+        val typed = AtomicInteger()
+        private val kept = ByteArrayOutputStream()
+        private val live = MutableSharedFlow<ByteArray>(extraBufferCapacity = 4096)
+        private val io =
+            object : TerminalIo {
+                override val output: Flow<ByteArray> = flow {
+                    collectors.incrementAndGet()
+                    try {
+                        emitAll(live.onSubscription { emit(synchronized(kept) { kept.toByteArray() }) })
+                    } finally {
+                        collectors.decrementAndGet()
+                    }
+                }
+
+                // Stands in for the screen copy: the most recent output that fits, then live output.
+                override fun screenThenOutput(maxBytes: Int): Flow<ByteArray> = flow {
+                    collectors.incrementAndGet()
+                    try {
+                        emitAll(
+                            live.onSubscription {
+                                emit(synchronized(kept) { kept.toByteArray() }.let { it.copyOfRange(maxOf(0, it.size - maxBytes), it.size) })
+                            }
+                        )
+                    } finally {
+                        collectors.decrementAndGet()
+                    }
+                }
+
+                override fun input(bytes: ByteArray) {
+                    typed.incrementAndGet()
+                }
+
+                override fun resize(cols: Int, rows: Int) = Unit
+            }
+
+        suspend fun print(bytes: ByteArray) {
+            synchronized(kept) { kept.write(bytes) }
+            live.emit(bytes)
+        }
+
+        override suspend fun start() = error("unused")
+
+        override suspend fun close(id: String) = Unit
+
+        override suspend fun rename(id: String, title: String?) = Unit
+
+        override fun io(id: String): TerminalIo? = io.takeIf { id == session.id }
+
+        override suspend fun closeAll() = Unit
+    }
+
+    /** Lets a test break the stream or pretend the server is older. */
+    private class Line(private val real: SyncTransport) : SyncTransport by real {
+        @Volatile var unsupported = false
+        @Volatile var down = false
+        /** Delay per sent frame, to play a connection that cannot keep up. */
+        @Volatile var slowMillis = 0L
+        @Volatile private var current: Job? = null
+
+        fun cut() = current?.cancel()
+
+        override suspend fun terminalStream(
+            connection: ServerConnection,
+            token: String,
+            session: suspend (TerminalStream) -> Unit,
+        ) {
+            if (unsupported) throw TransportFailure(404, "not_found")
+            if (down) throw java.io.IOException("down")
+            val cut = coroutineScope {
+                val job = launch {
+                    real.terminalStream(connection, token) { stream ->
+                        session(
+                            object : TerminalStream by stream {
+                                override suspend fun send(frame: TerminalFrame) {
+                                    if (slowMillis > 0) delay(slowMillis)
+                                    stream.send(frame)
+                                }
+                            }
+                        )
+                    }
+                }
+                current = job
+                job.join()
+                job.isCancelled
+            }
+            if (cut) throw java.io.IOException("cut")
+        }
+    }
+
+    private class Client(transport: SyncTransport) : AutoCloseable {
+        val driver = openDesktopDatabase(Files.createTempDirectory("ultima-terminal-").resolve("ultima.db"))
+        val sync =
+            SqlServerSync(driver, Dispatchers.IO.limitedParallelism(1), transport, Vault(), System::currentTimeMillis)
+
+        override fun close() = driver.close()
+    }
+
+    private suspend fun TerminalStream.next(): TerminalFrame = withTimeout(15_000) { incoming.receive() }
+
+    private suspend inline fun <reified T : TerminalFrame> TerminalStream.await(): T {
+        while (true) (next() as? T)?.let { return it }
+    }
+
+    private suspend fun until(what: String, condition: suspend () -> Boolean) {
+        withTimeoutOrNull(15_000) { while (!condition()) delay(20) } ?: fail("Timed out: $what")
+    }
+
+    /**
+     * Applies a snapshot and the output that follows until [size] bytes are known. Returns the
+     * position after the last byte; fails when a frame does not continue exactly where the
+     * previous one ended.
+     */
+    private suspend fun TerminalStream.read(size: Int): Pair<Long, ByteArray> {
+        val snapshot = await<Snapshot>()
+        assertTrue(snapshot.seq >= 0)
+        val bytes = ByteArrayOutputStream()
+        bytes.write(Base64.getDecoder().decode(snapshot.data))
+        var end = snapshot.seq + bytes.size()
+        while (bytes.size() < size) {
+            val output = await<Output>()
+            val data = Base64.getDecoder().decode(output.data)
+            assertTrue(data.size <= TERMINAL_OUTPUT_MAX_BYTES)
+            assertEquals(end, output.seq, "output does not continue where the last frame ended")
+            bytes.write(data)
+            end += data.size
+        }
+        return end to bytes.toByteArray()
+    }
+
+    @Test
+    fun sharedOutputReachesAnAttachedViewerInOrderAndNothingLeavesBeforeThat() = runBlocking<Unit> {
+        org.junit.Assume.assumeTrue("Dedicated PostgreSQL required", System.getenv("ULTIMA_TEST_DATABASE_URL") != null)
+        val url = requireNotNull(System.getenv("ULTIMA_TEST_DATABASE_URL"))
+        val user = requireNotNull(System.getenv("ULTIMA_TEST_DATABASE_USER"))
+        val password = requireNotNull(System.getenv("ULTIMA_TEST_DATABASE_PASSWORD"))
+        val schema = "terminal_" + UUID.randomUUID().toString().replace("-", "")
+        Flyway.configure().dataSource(url, user, password).schemas(schema).defaultSchema(schema).load().migrate()
+        val store = PgStore(url + (if ('?' in url) "&" else "?") + "currentSchema=$schema", user, password)
+        val server = embeddedServer(Netty, port = 0, host = "127.0.0.1") { foundation(store) }.start()
+        val older = embeddedServer(Netty, port = 0, host = "127.0.0.1") { foundation() }.start()
+        try {
+            fun origin(of: EmbeddedServer<*, *>) = runBlocking {
+                ServerConnection("http://127.0.0.1:${of.engine.resolvedConnectors().first().port}", allowLoopbackHttp = true)
+            }
+            val connection = origin(server)
+            DesktopSyncTransport().use { transport ->
+                // A server without the endpoint and a refused credential are told apart.
+                assertEquals(404, assertFailsWith<TransportFailure> { transport.terminalStream(origin(older), "0".repeat(64)) {} }.status)
+                assertEquals(401, assertFailsWith<TransportFailure> { transport.terminalStream(connection, "0".repeat(64)) {} }.status)
+
+                val line = Line(transport)
+                Client(line).use { first ->
+                    Client(transport).use { second ->
+                        val identities = IdentityService(store)
+                        assertTrue(first.sync.pair(connection, identities.bootstrap("Personal").code, "Desktop", true, false))
+                        val ticket = first.sync.createPairing()
+                        assertFalse(second.sync.pair(connection, ticket, "Laptop", true, false))
+                        first.sync.confirmPairing(first.sync.devices().second.single().id)
+                        assertTrue(second.sync.pair(connection, ticket, "Laptop", true, false))
+                        first.sync.refreshInbox()
+                        val (viewer, viewerToken) = requireNotNull(second.sync.terminalAccess.first())
+                        val source = requireNotNull(first.sync.status().account)
+
+                        val host = Host()
+                        val sharing = DesktopTerminalSharing(host, first.sync, line) { 20 }
+                        val running = launch { sharing.run() }
+                        until("online") { sharing.status.value.relay == RelayState.ONLINE }
+                        until("device known") { sharing.status.value.devices.isNotEmpty() }
+                        val laptop = sharing.status.value.devices.single()
+                        assertEquals(viewer.deviceId, laptop.id)
+                        assertFailsWith<SyncFailure> { sharing.share("t1", emptyList()) }
+                        assertFailsWith<SyncFailure> { sharing.share("missing", listOf(laptop.id)) }
+
+                        host.print("before sharing ".toByteArray())
+                        sharing.share("t1", listOf(laptop.id))
+                        transport.terminalStream(connection, viewerToken) { stream ->
+                            assertEquals(Hello(TERMINAL_PROTOCOL), stream.next())
+                            until("listed") { stream.await<Directory>().sources.isNotEmpty() }
+                            delay(300)
+                            assertEquals(0, host.collectors.get(), "output must not be read before a viewer attaches")
+
+                            stream.send(Attach(source.deviceId, "t1"))
+                            until("pumping") { host.collectors.get() == 1 }
+                            val large = ByteArray(20_000) { ('a' + it % 26).code.toByte() }
+                            host.print(large)
+                            val expected = "before sharing ".toByteArray() + large
+                            val (end, received) = stream.read(expected.size)
+                            assertContentEquals(expected, received)
+                            assertEquals(1, sharing.status.value.shares.getValue("t1").viewers)
+
+                            host.session = host.session.copy(cols = 120, rows = 40)
+                            assertEquals(Resized("t1", 120, 40, source.deviceId), stream.await<Resized>())
+
+                            // A fresh attach gets a new bounded screen copy that ends exactly where
+                            // the output stream stands.
+                            host.print(ByteArray(TERMINAL_SNAPSHOT_MAX_BYTES + 5000) { 'z'.code.toByte() })
+                            val total = end + TERMINAL_SNAPSHOT_MAX_BYTES + 5000L
+                            until("sent") { stream.await<Output>().let { it.seq + terminalPayloadBytes(it.data) == total } }
+                            stream.send(Attach(source.deviceId, "t1"))
+                            val again = stream.await<Snapshot>()
+                            assertEquals(TERMINAL_SNAPSHOT_MAX_BYTES, terminalPayloadBytes(again.data))
+                            assertEquals(total, again.seq + TERMINAL_SNAPSHOT_MAX_BYTES)
+                            assertEquals(120 to 40, again.cols to again.rows)
+
+                            // A broken connection is noticed by the viewer and repaired by the source.
+                            line.cut()
+                            assertEquals("source_offline", stream.await<Closed>().reason)
+                            until("republished") { stream.await<Directory>().sources.singleOrNull()?.cols == 120 }
+                            until("idle") { host.collectors.get() == 0 }
+
+                            stream.send(Attach(source.deviceId, "t1"))
+                            stream.await<Snapshot>()
+                            stream.send(Detach(source.deviceId, "t1"))
+                            until("stopped reading") { host.collectors.get() == 0 }
+
+                            sharing.stopSharing("t1")
+                            until("withdrawn") { stream.await<Directory>().sources.isEmpty() }
+
+                            // Clearing the credential ends the stream at once.
+                            sharing.share("t1", listOf(laptop.id))
+                            until("listed again") { stream.await<Directory>().sources.isNotEmpty() }
+                            first.sync.disconnect()
+                            until("gone") { stream.await<Directory>().sources.isEmpty() }
+                            until("offline") { sharing.status.value.let { !it.linked && it.relay == RelayState.OFFLINE } }
+                        }
+
+                        line.unsupported = true
+                        assertTrue(first.sync.pair(connection, identities.recoveryPairing(source.accountId).code, "Desktop", true, false))
+                        until("unsupported") { sharing.status.value.relay == RelayState.UNSUPPORTED }
+                        assertContains(sharing.status.value.notice.orEmpty(), "does not support")
+                        running.cancelAndJoin()
+                        assertEquals(RelayState.OFFLINE, sharing.status.value.relay)
+                    }
+                }
+            }
+        } finally {
+            server.stop(0, 1000)
+            older.stop(0, 1000)
+        }
+    }
+
+    @Test
+    fun aSecondDeviceWatchesReadOnlyAndRecoversAfterTheConnectionBreaks() = runBlocking<Unit> {
+        org.junit.Assume.assumeTrue("Dedicated PostgreSQL required", System.getenv("ULTIMA_TEST_DATABASE_URL") != null)
+        val url = requireNotNull(System.getenv("ULTIMA_TEST_DATABASE_URL"))
+        val user = requireNotNull(System.getenv("ULTIMA_TEST_DATABASE_USER"))
+        val password = requireNotNull(System.getenv("ULTIMA_TEST_DATABASE_PASSWORD"))
+        val schema = "terminal_" + UUID.randomUUID().toString().replace("-", "")
+        Flyway.configure().dataSource(url, user, password).schemas(schema).defaultSchema(schema).load().migrate()
+        val store = PgStore(url + (if ('?' in url) "&" else "?") + "currentSchema=$schema", user, password)
+        val server = embeddedServer(Netty, port = 0, host = "127.0.0.1") { foundation(store) }.start()
+        try {
+            val connection =
+                ServerConnection("http://127.0.0.1:${server.engine.resolvedConnectors().first().port}", allowLoopbackHttp = true)
+            DesktopSyncTransport().use { transport ->
+                val line = Line(transport)
+                Client(line).use { first ->
+                    Client(transport).use { second ->
+                        val identities = IdentityService(store)
+                        assertTrue(first.sync.pair(connection, identities.bootstrap("Personal").code, "Desktop", true, false))
+                        val ticket = first.sync.createPairing()
+                        assertFalse(second.sync.pair(connection, ticket, "Laptop", true, false))
+                        first.sync.confirmPairing(first.sync.devices().second.single().id)
+                        assertTrue(second.sync.pair(connection, ticket, "Laptop", true, false))
+                        first.sync.refreshInbox()
+
+                        val host = Host()
+                        val nothing =
+                            object : TerminalHost {
+                                override suspend fun start() = error("unused")
+
+                                override suspend fun close(id: String) = Unit
+
+                                override suspend fun rename(id: String, title: String?) = Unit
+
+                                override val sessions = MutableStateFlow(emptyList<TerminalSession>())
+
+                                override fun io(id: String): TerminalIo? = null
+
+                                override suspend fun closeAll() = Unit
+                            }
+                        val source = DesktopTerminalSharing(host, first.sync, line) { 20 }
+                        val viewerLine = Line(transport)
+                        var waitLong = false
+                        val viewer =
+                            DesktopTerminalSharing(
+                                nothing,
+                                second.sync,
+                                viewerLine,
+                                graceMillis = 400,
+                            ) {
+                                if (waitLong) 600_000 else 20
+                            }
+                        val running = listOf(launch { source.run() }, launch { viewer.run() })
+                        until("both online") {
+                            source.status.value.relay == RelayState.ONLINE && viewer.status.value.relay == RelayState.ONLINE
+                        }
+                        assertTrue(viewer.status.value.remote.isEmpty())
+
+                        host.print("before sharing ".toByteArray())
+                        source.shareWithAll("t1")
+                        until("listed") { viewer.status.value.remote.size == 1 }
+                        val remote = viewer.status.value.remote.single()
+                        assertEquals(listOf("Desktop", "Terminal 1", "t1"), listOf(remote.sourceName, remote.title, remote.id))
+
+                        val screen = ByteArrayOutputStream()
+                        fun shown(): String {
+                            val text = synchronized(screen) { screen.toString(Charsets.ISO_8859_1) }
+                            // What a terminal shows after the last full reset.
+                            return text.substringAfterLast("\u001bc")
+                        }
+                        val io = viewer.view(remote)
+                        val watching = launch(Dispatchers.IO) {
+                            io.output.collect { synchronized(screen) { screen.write(it) } }
+                        }
+                        val large = String(CharArray(20_000) { 'a' + it % 26 })
+                        until("source reads") { host.collectors.get() == 1 }
+                        host.print(large.toByteArray())
+                        until("all output shown") { shown() == "before sharing $large" }
+                        assertEquals(1, source.status.value.shares.getValue("t1").viewers)
+
+                        // A viewer cannot type or resize.
+                        io.input("rm -rf /\n".toByteArray())
+                        io.resize(10, 10)
+                        delay(300)
+                        assertEquals(0, host.typed.get())
+                        assertEquals(80, host.session.cols)
+
+                        host.session = host.session.copy(cols = 120, rows = 40)
+                        until("size follows") { viewer.status.value.remote.singleOrNull()?.cols == 120 }
+
+                        // The source loses its connection: the viewer is told, then continues by itself.
+                        line.cut()
+                        until("ended notice") { "Sharing of this terminal has ended" in synchronized(screen) { screen.toString(Charsets.ISO_8859_1) } }
+                        until("restored") { shown() == "before sharing $large" }
+                        host.print(" and after".toByteArray())
+                        until("continues") { shown() == "before sharing $large and after" }
+
+                        // Output faster than the connection: the source stops sending, and when
+                        // the line is clear the viewer skips ahead to the current screen once,
+                        // instead of being reset again and again.
+                        fun resets() =
+                            synchronized(screen) { screen.toString(Charsets.ISO_8859_1) }.split("\u001bc").size - 1
+                        val resetsBefore = resets()
+                        line.slowMillis = 3
+                        host.print(ByteArray(3_000_000) { 'q'.code.toByte() })
+                        host.print("END".toByteArray())
+                        until("skipped ahead") { shown().endsWith("qqqEND") }
+                        line.slowMillis = 0
+                        assertTrue(shown().length in TERMINAL_SNAPSHOT_MAX_BYTES..TERMINAL_SNAPSHOT_MAX_BYTES + 3)
+                        assertTrue(resets() - resetsBefore in 1..3, "viewer was reset ${resets() - resetsBefore} times")
+                        host.print(" and after".toByteArray())
+                        until("continues after skipping") { shown().endsWith("qqqEND and after") }
+
+                        // The viewer loses its own connection and would wait long before trying
+                        // again. The terminal stays listed, and "reconnect now" brings it back
+                        // with everything printed meanwhile, without attaching by hand.
+                        waitLong = true
+                        viewerLine.down = true
+                        viewerLine.cut()
+                        until("viewer offline") { viewer.status.value.relay == RelayState.OFFLINE }
+                        host.print(" and more".toByteArray())
+                        delay(300)
+                        assertEquals(listOf(remote.id), viewer.status.value.remote.map { it.id })
+                        viewerLine.down = false
+                        viewer.reconnectNow()
+                        until("viewer online") { viewer.status.value.relay == RelayState.ONLINE }
+                        until("caught up") { shown().endsWith("END and after and more") }
+
+                        // Sharing ends while the viewer is away: after reconnecting the terminal
+                        // is kept for the short grace time only.
+                        viewerLine.down = true
+                        viewerLine.cut()
+                        until("viewer offline again") { viewer.status.value.relay == RelayState.OFFLINE }
+                        source.stopSharing("t1")
+                        viewerLine.down = false
+                        viewer.reconnectNow()
+                        until("viewer back") { viewer.status.value.relay == RelayState.ONLINE }
+                        until("withdrawn after grace") { viewer.status.value.remote.isEmpty() }
+                        waitLong = false
+
+                        // Shared again with all devices: a device paired afterwards is included
+                        // without sharing again, and the title follows a rename.
+                        source.shareWithAll("t1")
+                        until("listed again") { viewer.status.value.remote.size == 1 }
+                        Client(transport).use { third ->
+                            val later = first.sync.createPairing()
+                            assertFalse(third.sync.pair(connection, later, "Tablet", true, false))
+                            first.sync.confirmPairing(first.sync.devices().second.single().id)
+                            assertTrue(third.sync.pair(connection, later, "Tablet", true, false))
+                            first.sync.refreshInbox()
+                            until("later device included") {
+                                source.status.value.shares["t1"]?.recipients?.size == 2
+                            }
+                        }
+                        host.session = host.session.copy(title = "build")
+                        until("title follows") { viewer.status.value.remote.singleOrNull()?.title == "build" }
+
+                        // Withdrawn while connected: gone at once.
+                        watching.cancelAndJoin()
+                        until("source stops reading") { host.collectors.get() == 0 }
+                        source.stopSharing("t1")
+                        until("withdrawn") { viewer.status.value.remote.isEmpty() }
+                        running.forEach { it.cancelAndJoin() }
+                    }
+                }
+            }
+        } finally {
+            server.stop(0, 1000)
+        }
+    }
+}

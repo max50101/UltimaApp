@@ -1,0 +1,15 @@
+CREATE TABLE inbox_local (
+ owner_id TEXT NOT NULL,
+ id TEXT NOT NULL,
+ recipient_id TEXT NOT NULL,
+ peer TEXT NOT NULL,
+ body TEXT NOT NULL,
+ created_at INTEGER NOT NULL,
+ status TEXT NOT NULL,
+ error TEXT,
+ PRIMARY KEY(owner_id,id)
+);
+CREATE INDEX inbox_local_recent ON inbox_local(owner_id,created_at DESC);
+CREATE TABLE inbox_cursor(owner_id TEXT NOT NULL, device_id TEXT NOT NULL, cursor INTEGER NOT NULL, PRIMARY KEY(owner_id,device_id));
+CREATE TABLE inbox_device(owner_id TEXT NOT NULL,id TEXT NOT NULL,name TEXT NOT NULL, PRIMARY KEY(owner_id,id));
+CREATE TABLE inbox_notice(singleton INTEGER NOT NULL PRIMARY KEY CHECK(singleton=1),message TEXT NOT NULL);

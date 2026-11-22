@@ -1,0 +1,470 @@
+package app.ultima.ui
+
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.*
+import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.*
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.dp
+import app.ultima.presentation.*
+
+private enum class SettingsPane(val label: String, val icon: WorkspaceDestination, val tint: Color) {
+    GENERAL("General", WorkspaceDestination.SETTINGS, Color(0xFF777E91)),
+    FEATURES("Features", WorkspaceDestination.TASKS, Color(0xFF397EE6)),
+    NOTIFICATIONS("Notifications", WorkspaceDestination.REMINDERS, Color(0xFFC2554D)),
+    APPEARANCE("Appearance", WorkspaceDestination.TODAY, Color(0xFF8A62C2)),
+    PRIVACY("Privacy", WorkspaceDestination.FOCUS, Color(0xFF47917C)),
+}
+
+private val featureNotes =
+    mapOf(
+        WorkspaceDestination.TODAY to "Daily overview and next tasks.",
+        WorkspaceDestination.TIME to
+            "Totals and session history. The timer bar stays while a session runs.",
+        WorkspaceDestination.FOCUS to
+            "Rule editor and protection status. An active rule keeps working while hidden.",
+        WorkspaceDestination.INBOX to
+            "Text and files between your devices. Deliveries continue while hidden.",
+        WorkspaceDestination.TERMINALS to
+            "Shell sessions on this computer and those shared with it. Hiding it stops sharing.",
+        WorkspaceDestination.REMINDERS to
+            "Scheduled reminders. They are still delivered while hidden.",
+        WorkspaceDestination.SERVER to "Paired devices and the server connection.",
+    )
+
+/**
+ * Settings in the layout of the approved design: a searchable section list beside grouped rows.
+ * Every control here changes something real; nothing is a demonstration switch.
+ */
+@Composable
+internal fun WorkspaceSettingsScreen(
+    activity: ActivityState,
+    server: ServerState,
+    onActivity: (ActivityIntent) -> Unit,
+    terminals: TerminalsState = TerminalsState(),
+    onTerminals: (TerminalsIntent) -> Unit = {},
+) {
+    var pane by remember { mutableStateOf(SettingsPane.GENERAL) }
+    var query by remember { mutableStateOf("") }
+    val matching =
+        SettingsPane.entries.filter { candidate ->
+            val q = query.trim()
+            q.isEmpty() ||
+                candidate.label.contains(q, ignoreCase = true) ||
+                (candidate == SettingsPane.FEATURES &&
+                    featureNotes.keys.any { it.label().contains(q, ignoreCase = true) })
+        }
+    ScreenSurface {
+        Column(
+            Modifier.fillMaxSize()
+                .verticalScroll(rememberScrollState())
+                .padding(32.dp)
+                .testTag("settings-screen"),
+            verticalArrangement = Arrangement.spacedBy(22.dp),
+        ) {
+            ScreenHeading("Settings", "Adapt the workspace to the way you work.")
+            BoxWithConstraints(Modifier.fillMaxWidth()) {
+                val sections: @Composable () -> Unit = {
+                    SettingsSections(matching, pane, query, { query = it }) { pane = it }
+                }
+                val content: @Composable () -> Unit = {
+                    Column(verticalArrangement = Arrangement.spacedBy(14.dp)) {
+                        when (pane) {
+                            SettingsPane.GENERAL -> GeneralPane(activity, server, onActivity)
+                            SettingsPane.FEATURES ->
+                                FeaturesPane(activity, onActivity, terminals, onTerminals)
+                            SettingsPane.NOTIFICATIONS -> NotificationsPane(activity, onActivity)
+                            SettingsPane.APPEARANCE -> AppearancePane()
+                            SettingsPane.PRIVACY -> PrivacyPane()
+                        }
+                    }
+                }
+                if (maxWidth >= 760.dp)
+                    Row(horizontalArrangement = Arrangement.spacedBy(24.dp)) {
+                        Box(Modifier.width(240.dp)) { sections() }
+                        Box(Modifier.weight(1f)) { content() }
+                    }
+                else
+                    Column(verticalArrangement = Arrangement.spacedBy(20.dp)) {
+                        sections()
+                        content()
+                    }
+            }
+        }
+    }
+}
+
+@Composable
+private fun SettingsSections(
+    panes: List<SettingsPane>,
+    selected: SettingsPane,
+    query: String,
+    onQuery: (String) -> Unit,
+    onSelect: (SettingsPane) -> Unit,
+) {
+    Surface(
+        Modifier.fillMaxWidth(),
+        shape = MaterialTheme.shapes.large,
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+    ) {
+        Column(Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+            OutlinedTextField(
+                query,
+                onQuery,
+                Modifier.fillMaxWidth(),
+                singleLine = true,
+                label = { Text("Search settings") },
+            )
+            if (panes.isEmpty())
+                Text(
+                    "No matching settings.",
+                    Modifier.padding(8.dp),
+                    color = WorkspaceStyle.muted,
+                    style = MaterialTheme.typography.bodySmall,
+                )
+            panes.forEach { pane ->
+                val active = pane == selected
+                Surface(
+                    onClick = { onSelect(pane) },
+                    modifier =
+                        Modifier.fillMaxWidth().testTag("settings-${pane.name}").semantics {
+                            this.selected = active
+                            role = Role.Tab
+                        },
+                    shape = RoundedCornerShape(9.dp),
+                    color = if (active) WorkspaceStyle.accent else Color.Transparent,
+                ) {
+                    Row(
+                        Modifier.heightIn(min = 44.dp).padding(horizontal = 8.dp, vertical = 6.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
+                        SettingsTile(pane.icon, pane.tint)
+                        Text(
+                            pane.label,
+                            color = if (active) Color.White else WorkspaceStyle.ink,
+                            style = MaterialTheme.typography.bodyMedium,
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun SettingsTile(icon: WorkspaceDestination, tint: Color) {
+    Box(
+        Modifier.size(26.dp).background(tint, RoundedCornerShape(7.dp)),
+        contentAlignment = Alignment.Center,
+    ) {
+        WorkspaceIcon(icon, Color.White, Modifier.size(17.dp))
+    }
+}
+
+@Composable
+private fun PaneHeading(title: String, subtitle: String) {
+    Text(
+        title,
+        Modifier.semantics { heading() },
+        style = MaterialTheme.typography.headlineSmall,
+        fontWeight = FontWeight.SemiBold,
+    )
+    Text(subtitle, color = WorkspaceStyle.muted, style = MaterialTheme.typography.bodyMedium)
+}
+
+@Composable
+private fun GroupLabel(text: String) {
+    Text(
+        text,
+        Modifier.padding(start = 14.dp, top = 6.dp),
+        style = MaterialTheme.typography.labelMedium,
+        color = WorkspaceStyle.muted,
+    )
+}
+
+@Composable
+private fun GroupNote(text: String) {
+    Text(
+        text,
+        Modifier.padding(horizontal = 14.dp),
+        style = MaterialTheme.typography.bodySmall,
+        color = WorkspaceStyle.muted,
+    )
+}
+
+/** Rows that belong together, separated by hairlines, as in the design's grouped lists. */
+@Composable
+private fun SettingsGroup(rows: List<@Composable () -> Unit>) {
+    Surface(
+        Modifier.fillMaxWidth(),
+        shape = MaterialTheme.shapes.large,
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+    ) {
+        Column {
+            rows.forEachIndexed { index, row ->
+                if (index > 0) HorizontalDivider(color = WorkspaceStyle.line)
+                row()
+            }
+        }
+    }
+}
+
+@Composable
+private fun SettingsRow(
+    title: String,
+    body: String?,
+    lead: @Composable (() -> Unit)? = null,
+    control: @Composable () -> Unit = {},
+) {
+    Row(
+        Modifier.fillMaxWidth().heightIn(min = 62.dp).padding(horizontal = 14.dp, vertical = 10.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(12.dp),
+    ) {
+        lead?.invoke()
+        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+            Text(title, style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
+            if (body != null)
+                Text(body, style = MaterialTheme.typography.bodySmall, color = WorkspaceStyle.muted)
+        }
+        control()
+    }
+}
+
+@Composable
+private fun SettingsTag(text: String) {
+    Surface(color = Color(0xFFEDEEF3), shape = RoundedCornerShape(7.dp)) {
+        Text(
+            text,
+            Modifier.padding(horizontal = 9.dp, vertical = 4.dp),
+            style = MaterialTheme.typography.labelSmall,
+            color = Color(0xFF44516D),
+        )
+    }
+}
+
+@Composable
+private fun GeneralPane(
+    activity: ActivityState,
+    server: ServerState,
+    onActivity: (ActivityIntent) -> Unit,
+) {
+    PaneHeading("General", "Basics for this device and workspace.")
+    SettingsGroup(
+        listOf(
+            {
+                SettingsRow("Open at login", activity.startup.message) {
+                    Switch(
+                        activity.startup.enabled,
+                        { onActivity(ActivityIntent.OpenAtLogin(it)) },
+                        enabled = activity.startup.available && !activity.busy,
+                        modifier =
+                            Modifier.semantics { contentDescription = "Open Ultima at login" },
+                    )
+                }
+            },
+            {
+                SettingsRow(
+                    "Workspace",
+                    "Tasks and queued changes stay in the folder you opened. Use the workspace menu to open, create or leave one.",
+                ) {
+                    SettingsTag(server.status.account?.accountName ?: "Local")
+                }
+            },
+            {
+                SettingsRow(
+                    "Server and devices",
+                    if (server.status.connected) "Connected · ${server.lastSyncLabel}"
+                    else "Local work is available while the server is offline.",
+                ) {
+                    if (WorkspaceDestination.SERVER !in activity.hidden)
+                        AppOutlinedButton(
+                            onClick = {
+                                onActivity(ActivityIntent.Navigate(WorkspaceDestination.SERVER))
+                            }
+                        ) {
+                            Text("Manage server and devices")
+                        }
+                }
+            },
+        )
+    )
+}
+
+@Composable
+private fun FeaturesPane(
+    activity: ActivityState,
+    onActivity: (ActivityIntent) -> Unit,
+    terminals: TerminalsState,
+    onTerminals: (TerminalsIntent) -> Unit,
+) {
+    PaneHeading(
+        "Features",
+        "Choose what appears in the menu on this device. Hiding a feature never deletes its data.",
+    )
+    GroupLabel("Always shown")
+    SettingsGroup(
+        listOf {
+            SettingsRow(
+                "Tasks",
+                "The status board is the home of the workspace.",
+                lead = { SettingsTile(WorkspaceDestination.TASKS, Color(0xFF397EEB)) },
+            ) {
+                SettingsTag("Always on")
+            }
+        }
+    )
+    GroupLabel("Show in menu")
+    SettingsGroup(
+        featureNotes.map { (destination, note) ->
+            {
+                SettingsRow(
+                    destination.label(),
+                    note,
+                    lead = { SettingsTile(destination, Color(0xFF71829D)) },
+                ) {
+                    Switch(
+                        destination !in activity.hidden,
+                        { onActivity(ActivityIntent.ShowFeature(destination, it)) },
+                        enabled = !activity.busy,
+                        modifier =
+                            Modifier.testTag("feature-${destination.name}").semantics {
+                                contentDescription = "Show ${destination.label()}"
+                            },
+                    )
+                }
+            }
+        }
+    )
+    GroupNote(
+        "Each device keeps its own menu; this is not synchronized. Settings always stays in the menu."
+    )
+    Box(Modifier.padding(start = 14.dp)) {
+        AppOutlinedButton(
+            onClick = { onActivity(ActivityIntent.ShowAllFeatures) },
+            enabled = activity.hidden.isNotEmpty() && !activity.busy,
+        ) {
+            Text("Show all")
+        }
+    }
+    if (WorkspaceDestination.TERMINALS !in activity.hidden) {
+        GroupLabel("Terminals on this device")
+        SettingsGroup(
+            listOf {
+                SettingsRow(
+                    "Share new terminals with my devices",
+                    "Off: a new terminal is private until you share it. On: each new terminal is shown, view-only, on the other devices paired to your account, and whoever runs your server can see its output.",
+                    lead = { SettingsTile(WorkspaceDestination.TERMINALS, Color(0xFF71829D)) },
+                ) {
+                    Switch(
+                        terminals.preferences.shareNew,
+                        { onTerminals(TerminalsIntent.ShareNew(it)) },
+                        modifier =
+                            Modifier.testTag("terminals-share-new").semantics {
+                                contentDescription = "Share new terminals with my devices"
+                            },
+                    )
+                }
+            }
+        )
+        GroupNote("Terminals that are already open keep their current sharing.")
+    }
+}
+
+@Composable
+private fun NotificationsPane(activity: ActivityState, onActivity: (ActivityIntent) -> Unit) {
+    PaneHeading("Notifications", "Reminders are scheduled on the device that shows them.")
+    SettingsGroup(
+        listOf(
+            {
+                SettingsRow("Task reminders", activity.notifications.message) {
+                    SettingsTag(
+                        if (activity.notifications.available) "Available" else "Unavailable"
+                    )
+                }
+            },
+            {
+                SettingsRow("Delivery", "Each reminder is shown once, on its chosen device.") {
+                    if (WorkspaceDestination.REMINDERS !in activity.hidden)
+                        AppOutlinedButton(
+                            onClick = {
+                                onActivity(ActivityIntent.Navigate(WorkspaceDestination.REMINDERS))
+                            }
+                        ) {
+                            Text("Manage reminders")
+                        }
+                }
+            },
+        )
+    )
+}
+
+@Composable
+private fun AppearancePane() {
+    PaneHeading("Appearance", "A calm workspace, adapted to the way you work.")
+    SettingsGroup(
+        listOf(
+            {
+                SettingsRow("Theme", "A dark theme is not part of this version.") {
+                    SettingsTag("Light")
+                }
+            },
+            {
+                SettingsRow(
+                    "Text size",
+                    "The interface follows the system text scaling and supports keyboard navigation.",
+                ) {
+                    SettingsTag("System")
+                }
+            },
+        )
+    )
+}
+
+@Composable
+private fun PrivacyPane() {
+    PaneHeading(
+        "Privacy",
+        "Your data stays deliberate. Nothing is shared without a choice you made.",
+    )
+    SettingsGroup(
+        listOf(
+            {
+                SettingsRow("Clipboard", "Incoming text waits in the inbox until you copy it.") {
+                    SettingsTag("Manual")
+                }
+            },
+            {
+                SettingsRow("Files", "Recipients are selected explicitly for every send.") {
+                    SettingsTag("Explicit")
+                }
+            },
+            {
+                SettingsRow(
+                    "Terminal sharing",
+                    "Off for every new terminal. Other devices can only read, and whoever runs your server can see shared output.",
+                ) {
+                    SettingsTag("View only")
+                }
+            },
+            {
+                SettingsRow(
+                    "Credentials",
+                    "Kept in the system keyring when one is available, otherwise only until the app closes. Never in the workspace database.",
+                ) {
+                    SettingsTag("Not in files")
+                }
+            },
+        )
+    )
+}

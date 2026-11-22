@@ -1,0 +1,553 @@
+package app.ultima.data
+
+import app.ultima.domain.*
+import app.ultima.protocol.*
+import app.ultima.protocol.TerminalFrame.*
+import java.util.Base64
+import kotlin.random.Random
+import kotlinx.coroutines.*
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.selects.select
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+
+/**
+ * Source side of terminal sharing. Keeps one stream to the server while the workspace is connected,
+ * publishes the shared sessions again after every reconnect, and sends a session's output only
+ * while a viewer is attached. Shares live in memory and end with the application.
+ *
+ * A viewer starts from a clean copy of the current screen. When the connection cannot keep up with
+ * fast output, sending stops and, once the line is clear, continues from a new screen copy: the
+ * viewer skips ahead once instead of receiving a backlog.
+ */
+class DesktopTerminalSharing(
+    private val host: TerminalHost,
+    private val sync: SqlServerSync,
+    private val transport: SyncTransport,
+    /** How long sessions listed before a reconnect are kept while their source may still return. */
+    private val graceMillis: Long = 10_000,
+    private val retryMillis: (attempt: Int) -> Long = { attempt ->
+        // 1, 2, 5, then 10 s, with a little jitter so several devices do not reconnect in step.
+        listOf(1000L, 2000L, 5000L).getOrElse(attempt) { 10_000L }.let { it + Random.nextLong(it / 5) }
+    },
+) : TerminalSharing {
+    private class Share(var recipients: List<String>, val all: Boolean) {
+        val viewers = mutableSetOf<String>()
+        var pump: Job? = null
+        var published: TerminalSession? = null
+        /** A viewer attached or asked again: start over from a new screen copy. */
+        val refresh = Channel<Unit>(Channel.CONFLATED)
+        /**
+         * Position in the output stream, used by viewers to notice missing frames. It starts
+         * above the largest snapshot, so the position before a snapshot is never negative.
+         */
+        var total = TERMINAL_SNAPSHOT_MAX_BYTES.toLong()
+    }
+
+    /** The frames waiting for the socket of the current connection, and how many they are. */
+    private class Line(val frames: Channel<TerminalFrame>) {
+        val waiting = java.util.concurrent.atomic.AtomicInteger()
+
+        fun offer(frame: TerminalFrame): Boolean =
+            frames.trySend(frame).isSuccess.also { if (it) waiting.incrementAndGet() }
+
+        suspend fun send(frame: TerminalFrame) {
+            frames.send(frame)
+            waiting.incrementAndGet()
+        }
+    }
+
+    private data class RemoteKey(val sourceDeviceId: String, val sessionId: String)
+
+    /** One collector of a remote session. Frames it cannot take are dropped and flagged. */
+    private class Watch {
+        val frames = Channel<TerminalFrame>(WATCH_FRAMES)
+        @Volatile var lost = false
+
+        fun offer(frame: TerminalFrame) {
+            if (!frames.trySend(frame).isSuccess) lost = true
+        }
+    }
+
+    private val gate = Mutex()
+    private val shares = LinkedHashMap<String, Share>()
+    private val watches = HashMap<RemoteKey, MutableSet<Watch>>()
+    // Everything below is changed only while holding the gate, followed by announce().
+    private var remote = emptyList<RemoteTerminal>()
+    /** What the current connection listed; [remote] may also hold sessions from before it. */
+    private var fresh = emptySet<RemoteKey>()
+    /** Sessions listed before this connection that it has not listed yet. */
+    private var stale = emptySet<RemoteKey>()
+    private var outbound: Line? = null
+    private var relay = RelayState.OFFLINE
+    private var linked = false
+    private var notice: String? = null
+    private var devices = emptyList<PairedDevice>()
+    private val wake = Channel<Unit>(Channel.CONFLATED)
+    private val state = MutableStateFlow(TerminalSharingStatus())
+    override val status: StateFlow<TerminalSharingStatus> = state.asStateFlow()
+
+    private fun announce() {
+        state.value =
+            TerminalSharingStatus(
+                linked,
+                relay,
+                shares.mapValues { TerminalShare(it.value.recipients, it.value.viewers.size) },
+                devices,
+                notice,
+                remote,
+            )
+    }
+
+    private suspend fun change(block: () -> Unit) =
+        gate.withLock {
+            block()
+            announce()
+        }
+
+    override fun reconnectNow() {
+        wake.trySend(Unit)
+    }
+
+    /** A wait between attempts that [reconnectNow] cuts short. */
+    private suspend fun pause(millis: Long) {
+        withTimeoutOrNull(millis) { wake.receive() }
+    }
+
+    private suspend fun refreshDevices() {
+        val now = sync.pairedDevices()
+        gate.withLock {
+            if (now != devices) {
+                devices = now
+                // A share with all devices follows the list: a device paired later is included,
+                // a revoked one left out. With no device left the last list stays; the server
+                // refuses revoked devices by itself.
+                val active = now.filterNot { it.revoked }.map { it.id }
+                val running = host.sessions.value.associateBy { it.id }
+                if (active.isNotEmpty())
+                    shares.forEach { (id, share) ->
+                        if (share.all && share.recipients != active) {
+                            share.recipients = active
+                            running[id]?.let { publish(it, share) }
+                        }
+                    }
+                announce()
+            }
+        }
+    }
+
+    override suspend fun shareWithAll(id: String) {
+        if (state.value.linked) refreshDevices()
+        start(id, state.value.devices.filterNot { it.revoked }.map { it.id }, all = true)
+    }
+
+    override suspend fun share(id: String, recipientDeviceIds: List<String>) =
+        start(id, recipientDeviceIds, all = false)
+
+    private suspend fun start(id: String, recipientDeviceIds: List<String>, all: Boolean) {
+        val session = host.sessions.value.find { it.id == id && it.running }
+        val linked = state.value.linked
+        if (!linked) throw SyncFailure("Pair this workspace with a server to share a terminal.")
+        if (session == null) throw SyncFailure("This terminal is no longer running.")
+        if (recipientDeviceIds.isEmpty()) throw SyncFailure("Pair another device first.")
+        gate.withLock {
+            shares.remove(id)?.pump?.cancel()
+            val share = Share(recipientDeviceIds.distinct(), all)
+            shares[id] = share
+            notice = null
+            publish(session, share)
+            announce()
+        }
+    }
+
+    override suspend fun stopSharing(id: String): Unit =
+        gate.withLock {
+            val share = shares.remove(id) ?: return
+            share.pump?.cancel()
+            outbound?.offer(Unpublish(id))
+            announce()
+        }
+
+    override fun view(remote: RemoteTerminal): TerminalIo =
+        object : TerminalIo {
+            private val key = RemoteKey(remote.sourceDeviceId, remote.id)
+
+            override val output: Flow<ByteArray> = flow {
+                val watch = Watch()
+                suspend fun attach() =
+                    gate.withLock {
+                        outbound?.offer(Attach(key.sourceDeviceId, key.sessionId))
+                        Unit
+                    }
+                gate.withLock { watches.getOrPut(key) { mutableSetOf() } += watch }
+                try {
+                    attach()
+                    // Offset of the next expected byte; negative while waiting for a snapshot.
+                    var expected = -1L
+                    for (frame in watch.frames) {
+                        if (watch.lost) {
+                            watch.lost = false
+                            expected = -1
+                            attach()
+                            continue
+                        }
+                        when (frame) {
+                            is Snapshot -> {
+                                val data = Base64.getDecoder().decode(frame.data)
+                                emit(RESET + data)
+                                expected = frame.seq + data.size
+                            }
+                            is Output -> {
+                                if (expected < 0) continue
+                                val data = Base64.getDecoder().decode(frame.data)
+                                val skip = expected - frame.seq
+                                if (skip < 0) {
+                                    // Bytes are missing: start again from a fresh snapshot.
+                                    expected = -1
+                                    attach()
+                                } else if (skip < data.size) {
+                                    emit(data.copyOfRange(skip.toInt(), data.size))
+                                    expected = frame.seq + data.size
+                                }
+                            }
+                            is Resync -> {
+                                expected = -1
+                                attach()
+                            }
+                            is Closed -> {
+                                expected = -1
+                                emit(ENDED)
+                            }
+                            else -> Unit
+                        }
+                    }
+                } finally {
+                    withContext(NonCancellable) {
+                        gate.withLock {
+                            watches[key]?.let {
+                                it -= watch
+                                if (it.isEmpty()) {
+                                    watches -= key
+                                    outbound?.offer(Detach(key.sourceDeviceId, key.sessionId))
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            override fun screenThenOutput(maxBytes: Int): Flow<ByteArray> = output
+
+            override fun input(bytes: ByteArray) = Unit
+
+            override fun resize(cols: Int, rows: Int) = Unit
+        }
+
+    private fun publish(session: TerminalSession, share: Share) {
+        share.published = session
+        outbound?.offer(
+            Publish(session.id, session.title, session.cols, session.rows, share.recipients)
+        )
+    }
+
+    override suspend fun run() {
+        try {
+            sync.terminalAccess.collectLatest { access ->
+                if (access == null) {
+                    change {
+                        linked = false
+                        relay = RelayState.OFFLINE
+                        devices = emptyList()
+                        remote = emptyList()
+                    }
+                    return@collectLatest
+                }
+                change { linked = true }
+                coroutineScope {
+                    // The device list is local data; reading it again notices a device paired later.
+                    launch {
+                        while (true) {
+                            refreshDevices()
+                            delay(DEVICES_MILLIS)
+                        }
+                    }
+                    connect(access.first, access.second)
+                }
+            }
+        } finally {
+            withContext(NonCancellable) { change { relay = RelayState.OFFLINE } }
+        }
+    }
+
+    private suspend fun connect(account: LinkedAccount, token: String) {
+        var attempt = 0
+        while (true) {
+            wake.tryReceive()
+            change { relay = RelayState.CONNECTING }
+            try {
+                transport.terminalStream(account.connection, token) { stream ->
+                    serve(stream)
+                    attempt = 0
+                }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (failure: TransportFailure) {
+                if (failure.status == 404) {
+                    change {
+                        relay = RelayState.UNSUPPORTED
+                        notice = "This server does not support terminal sharing. Update it."
+                    }
+                    pause(60_000)
+                    continue
+                }
+                // A refused credential is not retried; a new one restarts this block.
+                if (failure.status == 401) {
+                    change { relay = RelayState.OFFLINE }
+                    awaitCancellation()
+                }
+            } catch (_: Exception) {
+                // Network trouble: retry below.
+            }
+            change { relay = RelayState.OFFLINE }
+            pause(retryMillis(attempt++))
+        }
+    }
+
+    private suspend fun serve(stream: TerminalStream) {
+        val hello = stream.incoming.receiveCatching().getOrNull()
+        if (hello is Failure && hello.code == "unsupported_protocol")
+            throw TransportFailure(404, "terminals_unsupported")
+        if (hello !is Hello) throw java.io.IOException("Terminal stream refused")
+        // Bounded: if the socket cannot keep up, output frames are dropped and the viewer, seeing
+        // a gap, asks for a fresh snapshot. Local terminals are never slowed by the network.
+        val frames = Channel<TerminalFrame>(OUTBOUND_FRAMES)
+        val line = Line(frames)
+        try {
+            coroutineScope {
+                gate.withLock {
+                    outbound = line
+                    val running = host.sessions.value.associateBy { it.id }
+                    shares.forEach { (id, share) -> running[id]?.let { publish(it, share) } }
+                    if (notice?.startsWith("This server") == true) notice = null
+                    relay = RelayState.ONLINE
+                    fresh = emptySet()
+                    stale = remote.map { RemoteKey(it.sourceDeviceId, it.id) }.toSet()
+                    announce()
+                    // Viewers that were watching before a reconnect ask for a fresh snapshot.
+                    watches.forEach { (key, set) ->
+                        set.forEach { it.offer(Resync(key.sourceDeviceId, key.sessionId)) }
+                    }
+                }
+                launch {
+                    for (frame in frames) {
+                        stream.send(frame)
+                        line.waiting.decrementAndGet()
+                    }
+                }
+                // Size, title and ended shells are passed on when they happen.
+                launch { host.sessions.collect { follow(it) } }
+                // Sources may reconnect a little later than this device; then the list settles.
+                launch {
+                    delay(graceMillis)
+                    change {
+                        stale = emptySet()
+                        remote = remote.filter { RemoteKey(it.sourceDeviceId, it.id) in fresh }
+                    }
+                }
+                for (frame in stream.incoming) {
+                    when (frame) {
+                        is ViewerAttached -> attached(this, frame)
+                        is ViewerDetached ->
+                            gate.withLock {
+                                val share = shares[frame.sessionId] ?: return@withLock
+                                share.viewers -= frame.viewerDeviceId
+                                if (share.viewers.isEmpty()) stopPump(share)
+                                announce()
+                            }
+                        is Failure ->
+                            change {
+                                notice =
+                                    when (frame.code) {
+                                        "forbidden" ->
+                                            "A device this terminal was shared with is no longer available. Share it again."
+                                        "limit_exceeded" ->
+                                            "The server's terminal sharing limit was reached."
+                                        else -> notice
+                                    }
+                            }
+                        is Directory -> listed(frame)
+                        is Snapshot -> watching(frame.sourceDeviceId, frame.sessionId, frame)
+                        is Output -> watching(frame.sourceDeviceId, frame.sessionId, frame)
+                        is Resync -> watching(frame.sourceDeviceId, frame.sessionId, frame)
+                        is Closed -> watching(frame.sourceDeviceId, frame.sessionId, frame)
+                        is Resized ->
+                            change {
+                                remote =
+                                    remote.map {
+                                        if (it.sourceDeviceId == frame.sourceDeviceId && it.id == frame.sessionId)
+                                            it.copy(cols = frame.cols, rows = frame.rows)
+                                        else it
+                                    }
+                            }
+                        else -> Unit
+                    }
+                }
+                // The server closed the stream: stop the writer, the watcher and every pump.
+                coroutineContext.cancelChildren()
+            }
+        } finally {
+            withContext(NonCancellable) {
+                gate.withLock {
+                    outbound = null
+                    // The listed sessions stay: a watched terminal must not vanish on a lost
+                    // connection. The next connection replaces them (see the grace job above).
+                    fresh = emptySet()
+                    shares.values.forEach {
+                        it.viewers.clear()
+                        stopPump(it)
+                    }
+                    announce()
+                }
+            }
+            frames.close()
+        }
+    }
+
+    private suspend fun watching(source: String, session: String, frame: TerminalFrame) =
+        gate.withLock { watches[RemoteKey(source, session)]?.forEach { it.offer(frame) } }
+
+    private suspend fun listed(frame: Directory) =
+        gate.withLock {
+            val before = fresh
+            val now =
+                frame.sources.map {
+                    RemoteTerminal(it.sourceDeviceId, it.sourceName, it.sessionId, it.title, it.cols, it.rows)
+                }
+            fresh = now.map { RemoteKey(it.sourceDeviceId, it.id) }.toSet()
+            // Once this connection has listed a session, its later withdrawal counts at once.
+            stale = stale - fresh
+            remote = now + remote.filter { RemoteKey(it.sourceDeviceId, it.id) in stale }
+            // A session that has just become available again: waiting viewers attach now.
+            fresh
+                .filter { it !in before }
+                .forEach { key ->
+                    watches[key]?.forEach { it.offer(Resync(key.sourceDeviceId, key.sessionId)) }
+                }
+            announce()
+        }
+
+    /** Keeps published size and title current and withdraws sessions that ended. */
+    private suspend fun follow(sessions: List<TerminalSession>) =
+        gate.withLock {
+            val running = sessions.filter { it.running }.associateBy { it.id }
+            shares.keys
+                .filter { it !in running }
+                .forEach { id ->
+                    shares.remove(id)?.pump?.cancel()
+                    outbound?.offer(Unpublish(id))
+                }
+            shares.forEach { (id, share) ->
+                val now = running.getValue(id)
+                val before = share.published
+                if (before == null || before.title != now.title) publish(now, share)
+                else if (before.cols != now.cols || before.rows != now.rows) {
+                    share.published = now
+                    outbound?.offer(Resized(id, now.cols, now.rows))
+                }
+            }
+            announce()
+        }
+
+    private suspend fun attached(scope: CoroutineScope, frame: ViewerAttached): Unit =
+        gate.withLock {
+            val share = shares[frame.sessionId] ?: return
+            val out = outbound ?: return
+            share.viewers += frame.viewerDeviceId
+            announce()
+            if (share.pump == null) {
+                val io = host.io(frame.sessionId) ?: return
+                share.pump = scope.launch { pump(frame.sessionId, share, io, out) }
+            } else share.refresh.trySend(Unit)
+        }
+
+    private fun stopPump(share: Share) {
+        share.pump?.cancel()
+        share.pump = null
+    }
+
+    /**
+     * Runs while someone watches. Each round sends every viewer a copy of the current screen and
+     * then the output that follows, in frames of at most 8 KiB and at most one burst every 30 ms.
+     * A round ends when a viewer attaches or asks again, or when the socket falls behind; the
+     * next one starts only when the waiting frames have gone out.
+     */
+    private suspend fun pump(id: String, share: Share, io: TerminalIo, out: Line) {
+        while (true) {
+            while (out.waiting.get() > CLEAR_FRAMES) delay(20)
+            coroutineScope {
+                val chunks = Channel<ByteArray>(Channel.UNLIMITED)
+                val reader = launch {
+                    io.screenThenOutput(TERMINAL_SNAPSHOT_MAX_BYTES).collect { chunks.send(it) }
+                }
+                try {
+                    val screen = Base64.getEncoder().encodeToString(chunks.receive())
+                    share.refresh.tryReceive()
+                    val (viewers, session) = gate.withLock { share.viewers.toList() to share.published }
+                    if (session != null)
+                        viewers.forEach {
+                            val start = share.total - terminalPayloadBytes(screen)
+                            out.send(Snapshot(id, it, start, session.cols, session.rows, screen))
+                        }
+                    var behind = false
+                    while (!behind) {
+                        val first =
+                            select<ByteArray?> {
+                                share.refresh.onReceive { null }
+                                chunks.onReceive { it }
+                            } ?: break
+                        val pending = java.io.ByteArrayOutputStream()
+                        pending.write(first)
+                        while (true) pending.write(chunks.tryReceive().getOrNull() ?: break)
+                        val bytes = pending.toByteArray()
+                        var offset = 0
+                        while (offset < bytes.size && !behind) {
+                            val count = minOf(TERMINAL_OUTPUT_MAX_BYTES, bytes.size - offset)
+                            val piece = bytes.copyOfRange(offset, offset + count)
+                            out.offer(Output(id, share.total, Base64.getEncoder().encodeToString(piece)))
+                            share.total += count
+                            offset += count
+                            // Too much is waiting: stop here and continue from a new screen copy.
+                            behind = out.waiting.get() > BEHIND_FRAMES
+                        }
+                        delay(COALESCE_MILLIS)
+                    }
+                } finally {
+                    reader.cancel()
+                }
+            }
+            // Several viewers asking at once, or a line that stays slow, get one copy per pause.
+            delay(ROUND_PAUSE_MILLIS)
+        }
+    }
+
+    private companion object {
+        const val OUTBOUND_FRAMES = 256
+        /** About 0.5 MiB of output waiting for the socket counts as falling behind. */
+        const val BEHIND_FRAMES = 64
+        const val CLEAR_FRAMES = 2
+        const val ROUND_PAUSE_MILLIS = 150L
+        const val COALESCE_MILLIS = 30L
+        const val WATCH_FRAMES = 512
+        const val DEVICES_MILLIS = 3_000L
+
+        /** Full terminal reset, so a snapshot always starts from a clean screen. */
+        val RESET = byteArrayOf(0x1b, 'c'.code.toByte())
+        val ENDED = "\r\n[Sharing of this terminal has ended]\r\n".toByteArray()
+    }
+}

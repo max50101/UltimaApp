@@ -1,0 +1,34 @@
+recent:
+SELECT * FROM file_job WHERE owner_id=? ORDER BY CASE WHEN phase IN ('PREPARING','QUEUED','UPLOADING','DOWNLOADING','CANCEL_PENDING','FAILED') THEN 0 ELSE 1 END,created_at DESC,id LIMIT 200;
+allJobs:
+SELECT * FROM file_job WHERE owner_id=?;
+job:
+SELECT * FROM file_job WHERE owner_id=? AND id=?;
+insertJob:
+INSERT OR IGNORE INTO file_job VALUES(?,?,?,?,?,?,?,?,?,?,0,?,NULL,?,NULL,0,0,?,?);
+prepared:
+UPDATE file_job SET sha256=?,phase='QUEUED' WHERE owner_id=? AND id=? AND phase='PREPARING';
+progress:
+UPDATE file_job SET progress=?,phase=?,expires_at=?,error=NULL,next_attempt=0 WHERE owner_id=? AND id=? AND phase NOT IN ('CANCEL_PENDING','CANCELLED');
+fail:
+UPDATE file_job SET phase=?,error=?,restart_required=?,next_attempt=? WHERE owner_id=? AND id=? AND phase NOT IN ('CANCEL_PENDING','CANCELLED');
+waitForRetry:
+UPDATE file_job SET error=?,next_attempt=? WHERE owner_id=? AND id=?;
+phase:
+UPDATE file_job SET phase=?,error=NULL,next_attempt=0 WHERE owner_id=? AND id=?;
+save:
+UPDATE file_job SET destination=?,cache_retained=1,phase='DOWNLOADING',error=NULL,next_attempt=0 WHERE owner_id=? AND id=?;
+resetProgress:
+UPDATE file_job SET progress=0,restart_required=0 WHERE owner_id=? AND id=?;
+releaseCache:
+UPDATE file_job SET cache_retained=0 WHERE owner_id=? AND id=?;
+reservedBytes:
+SELECT COALESCE(sum(size),0) FROM file_job WHERE owner_id=? AND cache_retained=1;
+reservedCount:
+SELECT count(*) FROM file_job WHERE owner_id=? AND cache_retained=1;
+notice:
+SELECT message FROM file_job_notice WHERE singleton=1;
+setNotice:
+INSERT OR REPLACE INTO file_job_notice VALUES(1,?);
+clearNotice:
+DELETE FROM file_job_notice;

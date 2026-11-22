@@ -1,0 +1,2 @@
+CREATE TABLE workspace (id INTEGER NOT NULL PRIMARY KEY CHECK (id = 1), name TEXT NOT NULL);
+INSERT INTO workspace(id, name) VALUES (1, 'My workspace');

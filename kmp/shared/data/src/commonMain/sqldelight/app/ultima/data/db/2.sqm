@@ -1,0 +1,1 @@
+ALTER TABLE workspace ADD COLUMN created_locally INTEGER NOT NULL DEFAULT 1;

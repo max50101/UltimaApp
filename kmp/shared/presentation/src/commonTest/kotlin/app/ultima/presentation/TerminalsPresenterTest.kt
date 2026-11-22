@@ -1,0 +1,286 @@
+package app.ultima.presentation
+
+import app.ultima.domain.*
+import kotlin.test.*
+import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
+
+class TerminalsPresenterTest {
+    private class Host : TerminalHost {
+        private val listed = MutableStateFlow(emptyList<TerminalSession>())
+        override val sessions = listed.asStateFlow()
+        val open
+            get() = listed.value
+        var failStart = false
+
+        override suspend fun start(): String {
+            if (failStart) error("no pty")
+            val id = "t${open.size + 1}"
+            listed.update { it + TerminalSession(id, "Terminal ${open.size + 1}", 80, 24, true) }
+            return id
+        }
+
+        override suspend fun close(id: String) {
+            listed.update { all -> all.filterNot { it.id == id } }
+        }
+
+        override suspend fun rename(id: String, title: String?) {
+            listed.update { all ->
+                all.map { if (it.id == id) it.copy(title = title?.ifBlank { null } ?: "shell title") else it }
+            }
+        }
+
+        override fun io(id: String): TerminalIo? = null
+
+        override suspend fun closeAll() {
+            listed.value = emptyList()
+        }
+    }
+
+    @Test
+    fun newTerminalIsSelectedAndClosingFallsBackToTheRemainingOne() = runBlocking {
+        val host = Host()
+        val presenter = TerminalsPresenter(host)
+        presenter.handle(TerminalsIntent.New)
+        presenter.handle(TerminalsIntent.New)
+        assertEquals("t2", presenter.state.value.selected)
+        presenter.handle(TerminalsIntent.Select("t1"))
+        presenter.handle(TerminalsIntent.Select("missing"))
+        assertEquals("t1", presenter.state.value.selected)
+        presenter.handle(TerminalsIntent.Close("t1"))
+        assertEquals(listOf("t2"), presenter.state.value.sessions.map { it.id })
+        assertEquals("t2", presenter.state.value.selected)
+        assertFalse(presenter.state.value.busy)
+    }
+
+    @Test
+    fun limitAndStartFailureAreReportedWithoutStartingAnything() = runBlocking {
+        val host = Host()
+        val presenter = TerminalsPresenter(host)
+        repeat(TERMINAL_SESSION_LIMIT) { presenter.handle(TerminalsIntent.New) }
+        assertFalse(presenter.state.value.canStart)
+        presenter.handle(TerminalsIntent.New)
+        assertEquals(TERMINAL_SESSION_LIMIT, host.open.size)
+        assertContains(presenter.state.value.error.orEmpty(), "Close one first")
+
+        presenter.handle(TerminalsIntent.Close("t1"))
+        assertNull(presenter.state.value.error)
+        host.failStart = true
+        presenter.handle(TerminalsIntent.New)
+        assertContains(presenter.state.value.error.orEmpty(), "could not be started")
+        assertEquals(TERMINAL_SESSION_LIMIT - 1, presenter.state.value.sessions.size)
+    }
+
+    private class Sharing(devices: List<PairedDevice>) : TerminalSharing {
+        private val state =
+            MutableStateFlow(TerminalSharingStatus(true, RelayState.ONLINE, devices = devices))
+        override val status = state.asStateFlow()
+        var reconnects = 0
+        val shared
+            get() = state.value.shares
+        var devices: List<PairedDevice>
+            get() = state.value.devices
+            set(value) = state.update { it.copy(devices = value) }
+        var remote: List<RemoteTerminal>
+            get() = state.value.remote
+            set(value) = state.update { it.copy(remote = value) }
+
+        override suspend fun run() = Unit
+
+        override fun reconnectNow() {
+            reconnects++
+        }
+
+        override suspend fun share(id: String, recipientDeviceIds: List<String>) {
+            if (recipientDeviceIds.isEmpty()) throw SyncFailure("Pair another device first.")
+            state.update { it.copy(shares = it.shares + (id to TerminalShare(recipientDeviceIds, 0))) }
+        }
+
+        override suspend fun shareWithAll(id: String) =
+            share(id, devices.filterNot { it.revoked }.map { it.id })
+
+        override suspend fun stopSharing(id: String) {
+            state.update { it.copy(shares = it.shares - id) }
+        }
+
+        override fun view(remote: RemoteTerminal) = error("unused")
+    }
+
+    @Test
+    fun newTerminalsArePrivateAndSharingUsesTheActiveDevicesAndEndsOnClose() = runBlocking {
+        val sharing = Sharing(listOf(PairedDevice("laptop", "Laptop", false), PairedDevice("old", "Old", true)))
+        val presenter = TerminalsPresenter(Host(), sharing)
+        presenter.handle(TerminalsIntent.New)
+        assertTrue(presenter.state.value.sharing.shares.isEmpty())
+        presenter.handle(TerminalsIntent.Share("t1", true))
+        assertEquals(listOf("laptop"), presenter.state.value.sharing.shares.getValue("t1").recipients)
+        presenter.handle(TerminalsIntent.Share("t1", false))
+        assertTrue(presenter.state.value.sharing.shares.isEmpty())
+
+        presenter.handle(TerminalsIntent.Share("t1", true))
+        presenter.handle(TerminalsIntent.Close("t1"))
+        assertTrue(sharing.shared.isEmpty())
+
+        presenter.handle(TerminalsIntent.New)
+        sharing.devices = emptyList()
+        presenter.handle(TerminalsIntent.Share(presenter.state.value.selected!!, true))
+        assertEquals("Pair another device first.", presenter.state.value.error)
+    }
+
+    @Test
+    fun aRemoteTerminalCanBeWatchedUntilItsOwnerStopsSharing() = runBlocking {
+        val sharing = Sharing(emptyList())
+        val presenter = TerminalsPresenter(Host(), sharing)
+        presenter.handle(TerminalsIntent.New)
+        presenter.handle(TerminalsIntent.View("laptop", "r1"))
+        assertNull(presenter.state.value.viewing)
+
+        sharing.remote = listOf(RemoteTerminal("laptop", "Laptop", "r1", "Terminal 1", 80, 24))
+        presenter.handle(TerminalsIntent.Share("none", false))
+        presenter.handle(TerminalsIntent.View("laptop", "r1"))
+        assertEquals("r1", presenter.state.value.viewing?.id)
+
+        // The size follows the source, and selecting a local terminal leaves the remote one.
+        sharing.remote = listOf(sharing.remote.single().copy(cols = 120))
+        presenter.handle(TerminalsIntent.Share("none", false))
+        assertEquals(120, presenter.state.value.viewing?.cols)
+        presenter.handle(TerminalsIntent.Select("t1"))
+        assertNull(presenter.state.value.viewing)
+
+        presenter.handle(TerminalsIntent.View("laptop", "r1"))
+        sharing.remote = emptyList()
+        presenter.handle(TerminalsIntent.Share("none", false))
+        assertNull(presenter.state.value.viewing)
+        assertEquals("t1", presenter.state.value.selected)
+    }
+
+    @Test
+    fun shortcutsStepThroughLocalThenRemoteTabsAndCloseOnlyALocalTerminal() = runBlocking {
+        val host = Host()
+        val sharing = Sharing(emptyList())
+        val presenter = TerminalsPresenter(host, sharing)
+        presenter.handle(TerminalsIntent.Step(true))
+        presenter.handle(TerminalsIntent.CloseSelected)
+        assertNull(presenter.state.value.selected)
+
+        presenter.handle(TerminalsIntent.New)
+        sharing.remote = listOf(RemoteTerminal("laptop", "Laptop", "r1", "Terminal 1", 80, 24))
+        presenter.handle(TerminalsIntent.New)
+        assertEquals("t2", presenter.state.value.selected)
+
+        presenter.handle(TerminalsIntent.Step(true))
+        assertEquals("r1", presenter.state.value.viewing?.id)
+        presenter.handle(TerminalsIntent.CloseSelected)
+        assertEquals(2, host.open.size)
+        presenter.handle(TerminalsIntent.Step(true))
+        assertNull(presenter.state.value.viewing)
+        assertEquals("t1", presenter.state.value.selected)
+        presenter.handle(TerminalsIntent.Step(false))
+        assertEquals("r1", presenter.state.value.viewing?.id)
+        presenter.handle(TerminalsIntent.Step(false))
+        assertEquals("t2", presenter.state.value.selected)
+
+        presenter.handle(TerminalsIntent.CloseSelected)
+        assertEquals(listOf("t1"), host.open.map { it.id })
+        presenter.handle(TerminalsIntent.Reconnect)
+        assertEquals(1, sharing.reconnects)
+    }
+
+    @Test
+    fun changesArriveByThemselvesAndAWatchedTerminalStaysWhileItIsStillListed() = runBlocking {
+        val host = Host()
+        val sharing = Sharing(emptyList())
+        val presenter = TerminalsPresenter(host, sharing)
+        val running = launch { presenter.run() }
+        suspend fun await(condition: (TerminalsState) -> Boolean) =
+            withTimeout(5000) { presenter.state.first(condition) }
+
+        // Nothing is asked of the presenter: the host and the sharing side push their changes.
+        host.start()
+        await { it.selected == "t1" }
+        val remote = RemoteTerminal("laptop", "Laptop", "r1", "Terminal 1", 80, 24)
+        sharing.remote = listOf(remote)
+        await { it.sharing.remote.size == 1 }
+        presenter.handle(TerminalsIntent.View("laptop", "r1"))
+        sharing.remote = listOf(remote.copy(cols = 132))
+        await { it.viewing?.cols == 132 }
+        sharing.remote = emptyList()
+        await { it.viewing == null }
+        host.close("t1")
+        await { it.sessions.isEmpty() && it.selected == null }
+        running.cancelAndJoin()
+    }
+
+    private class Stored(var saved: TerminalPreferences = TerminalPreferences()) : TerminalSettings {
+        var failing = false
+
+        override suspend fun load() = saved
+
+        override suspend fun save(preferences: TerminalPreferences) {
+            if (failing) error("disk full")
+            saved = preferences
+        }
+    }
+
+    @Test
+    fun aNewTerminalIsSharedOnlyWhenThisDeviceChoseSoAndStartsPrivateWhenSharingIsImpossible() = runBlocking {
+        val laptop = PairedDevice("laptop", "Laptop", false)
+        val sharing = Sharing(listOf(laptop))
+        val stored = Stored()
+        val presenter = TerminalsPresenter(Host(), sharing, stored)
+        presenter.handle(TerminalsIntent.New)
+        assertTrue(sharing.shared.isEmpty(), "private by default")
+
+        presenter.handle(TerminalsIntent.ShareNew(true))
+        assertTrue(stored.saved.shareNew)
+        assertTrue(sharing.shared.isEmpty(), "terminals already open keep their sharing")
+        presenter.handle(TerminalsIntent.New)
+        assertEquals(listOf("laptop"), sharing.shared.getValue("t2").recipients)
+
+        // No other device: the terminal still starts, private and without an error.
+        sharing.devices = emptyList()
+        presenter.handle(TerminalsIntent.New)
+        assertEquals(3, presenter.state.value.sessions.size)
+        assertNull(presenter.state.value.error)
+        assertFalse("t3" in sharing.shared)
+
+        presenter.handle(TerminalsIntent.ShareNew(false))
+        sharing.devices = listOf(laptop)
+        presenter.handle(TerminalsIntent.New)
+        assertFalse("t4" in sharing.shared)
+    }
+
+    @Test
+    fun fontSizeIsLoadedSteppedWithinItsLimitsAndRememberedAndATabCanBeRenamed() = runBlocking {
+        val stored = Stored(TerminalPreferences(fontSize = TERMINAL_FONT_MAX - 1))
+        val host = Host()
+        val presenter = TerminalsPresenter(host, null, stored)
+        val running = launch { presenter.run() }
+        withTimeout(5000) { presenter.state.first { it.preferences.fontSize == TERMINAL_FONT_MAX - 1 } }
+        repeat(3) { presenter.handle(TerminalsIntent.Zoom(1)) }
+        assertEquals(TERMINAL_FONT_MAX, presenter.state.value.preferences.fontSize)
+        assertEquals(TERMINAL_FONT_MAX, stored.saved.fontSize)
+        repeat(40) { presenter.handle(TerminalsIntent.Zoom(-1)) }
+        assertEquals(TERMINAL_FONT_MIN, stored.saved.fontSize)
+        presenter.handle(TerminalsIntent.Zoom(0))
+        assertEquals(TERMINAL_FONT_DEFAULT, stored.saved.fontSize)
+
+        // A size that cannot be stored still applies until the application closes.
+        stored.failing = true
+        presenter.handle(TerminalsIntent.Zoom(1))
+        assertEquals(TERMINAL_FONT_DEFAULT + 1, presenter.state.value.preferences.fontSize)
+
+        presenter.handle(TerminalsIntent.New)
+        presenter.handle(TerminalsIntent.Rename("t1", "build"))
+        assertEquals("build", presenter.state.value.sessions.single().title)
+        presenter.handle(TerminalsIntent.Rename("t1", " "))
+        assertEquals("shell title", presenter.state.value.sessions.single().title)
+        running.cancelAndJoin()
+    }
+}

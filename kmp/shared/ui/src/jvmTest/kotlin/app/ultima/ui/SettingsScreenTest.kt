@@ -1,0 +1,131 @@
+package app.ultima.ui
+
+import androidx.compose.runtime.*
+import androidx.compose.ui.test.*
+import app.ultima.domain.LoginStartupState
+import app.ultima.presentation.*
+import kotlin.test.*
+
+@OptIn(ExperimentalTestApi::class)
+class SettingsScreenTest {
+    @org.junit.Test(timeout = 30000)
+    fun featureSwitchesRemoveDestinationsFromTheMenuAndShowAllRestoresThem() =
+        runDesktopComposeUiTest(width = 1440, height = 1100) {
+            var activity by
+                mutableStateOf(ActivityState(loading = false, destination = WorkspaceDestination.SETTINGS))
+            val events = mutableListOf<ActivityIntent>()
+            setContent {
+                DesktopWorkspaceScreen(
+                    TaskBoardState(loading = false),
+                    activity,
+                    {},
+                    {
+                        events += it
+                        activity =
+                            when (it) {
+                                is ActivityIntent.ShowFeature ->
+                                    activity.copy(
+                                        hidden =
+                                            if (it.visible) activity.hidden - it.destination
+                                            else activity.hidden + it.destination
+                                    )
+                                ActivityIntent.ShowAllFeatures -> activity.copy(hidden = emptySet())
+                                else -> activity
+                            }
+                    },
+                )
+            }
+            onNodeWithTag("settings-FEATURES").performClick()
+            onNodeWithText("Always on").assertExists()
+            onNodeWithText("Show all").assertIsNotEnabled()
+            // Tasks and Settings have no switch at all.
+            onNodeWithTag("feature-TASKS").assertDoesNotExist()
+            onNodeWithTag("feature-SETTINGS").assertDoesNotExist()
+
+            onNodeWithTag("navigation-FOCUS").assertExists()
+            onNodeWithTag("feature-FOCUS").performScrollTo().assertIsOn().performClick()
+            onNodeWithTag("feature-TERMINALS").performScrollTo().performClick()
+            assertEquals(
+                listOf<ActivityIntent>(
+                    ActivityIntent.ShowFeature(WorkspaceDestination.FOCUS, false),
+                    ActivityIntent.ShowFeature(WorkspaceDestination.TERMINALS, false),
+                ),
+                events,
+            )
+            onNodeWithTag("navigation-FOCUS").assertDoesNotExist()
+            onNodeWithTag("navigation-TERMINALS").assertDoesNotExist()
+            onNodeWithTag("navigation-TASKS").assertExists()
+            onNodeWithTag("navigation-SETTINGS").assertExists()
+            onNodeWithTag("feature-FOCUS").assertIsOff()
+
+            onNodeWithText("Show all").performScrollTo().assertIsEnabled().performClick()
+            onNodeWithTag("navigation-FOCUS").assertExists()
+            onNodeWithTag("navigation-TERMINALS").assertExists()
+        }
+
+    @org.junit.Test(timeout = 30000)
+    fun sectionsAreSearchableAndOpenAtLoginReflectsTheRealCapability() =
+        runDesktopComposeUiTest(width = 1440, height = 1000) {
+            var activity by
+                mutableStateOf(
+                    ActivityState(
+                        loading = false,
+                        destination = WorkspaceDestination.SETTINGS,
+                        startup = LoginStartupState(true, false, "Starts Ultima when you log in."),
+                    )
+                )
+            val events = mutableListOf<ActivityIntent>()
+            setContent {
+                DesktopWorkspaceScreen(TaskBoardState(loading = false), activity, {}, { events += it })
+            }
+            onNodeWithContentDescription("Open Ultima at login").assertIsOff().performClick()
+            assertEquals(listOf<ActivityIntent>(ActivityIntent.OpenAtLogin(true)), events)
+            activity = activity.copy(startup = LoginStartupState(false, false, "Available in the installed app."))
+            onNodeWithContentDescription("Open Ultima at login").assertIsNotEnabled()
+            onNodeWithText("Available in the installed app.").assertExists()
+
+            // Searching for a feature name finds the Features section.
+            onNodeWithText("Search settings").performTextInput("termin")
+            onNodeWithTag("settings-FEATURES").assertExists()
+            onNodeWithTag("settings-PRIVACY").assertDoesNotExist()
+            onNodeWithText("Search settings").performTextInput("zzz")
+            onNodeWithText("No matching settings.").assertExists()
+            onNodeWithText("Search settings").performTextClearance()
+            onNodeWithTag("settings-PRIVACY").performClick()
+            onNodeWithText("View only").assertExists()
+            onNodeWithTag("settings-APPEARANCE").performClick()
+            onNodeWithText("Light").assertExists()
+        }
+
+    @org.junit.Test(timeout = 30000)
+    fun sharingOfNewTerminalsIsOffUntilChosenAndGoesAwayWithTheFeature() =
+        runDesktopComposeUiTest(width = 1440, height = 1300) {
+            var activity by
+                mutableStateOf(ActivityState(loading = false, destination = WorkspaceDestination.SETTINGS))
+            var terminals by mutableStateOf(TerminalsState())
+            val events = mutableListOf<TerminalsIntent>()
+            setContent {
+                DesktopWorkspaceScreen(
+                    TaskBoardState(loading = false),
+                    activity,
+                    {},
+                    {},
+                    terminals = terminals,
+                    onTerminals = {
+                        events += it
+                        if (it is TerminalsIntent.ShareNew)
+                            terminals = terminals.copy(preferences = terminals.preferences.copy(shareNew = it.enabled))
+                    },
+                )
+            }
+            onNodeWithTag("settings-FEATURES").performClick()
+            val switch = onNodeWithTag("terminals-share-new")
+            switch.performScrollTo().assertIsOff().performClick()
+            assertEquals(listOf<TerminalsIntent>(TerminalsIntent.ShareNew(true)), events)
+            switch.assertIsOn()
+            onNodeWithText("whoever runs your server can see its output", substring = true).assertExists()
+
+            activity = activity.copy(hidden = setOf(WorkspaceDestination.TERMINALS))
+            onNodeWithTag("terminals-share-new").assertDoesNotExist()
+        }
+}

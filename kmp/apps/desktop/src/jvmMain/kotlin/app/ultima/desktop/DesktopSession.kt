@@ -1,0 +1,119 @@
+package app.ultima.desktop
+
+import app.ultima.data.*
+import app.ultima.domain.*
+import app.ultima.platform.desktop.*
+import app.ultima.presentation.*
+import kotlinx.coroutines.*
+import kotlinx.coroutines.flow.first
+
+internal class DesktopSession(
+    private val resources: DesktopResources,
+    private val board: TaskBoardPresenter,
+    private val activity: ActivityPresenter,
+    private val server: ServerPresenter,
+    private val sync: ServerSync,
+    private val focus: FocusPresenter,
+    private val inbox: InboxPresenter,
+    private val files: FileTransferPresenter,
+    private val terminals: TerminalsPresenter,
+    private val terminalHost: TerminalHost,
+    private val terminalSharing: TerminalSharing,
+    override val initiallyLocked: Boolean,
+) : WorkspaceSession {
+    override val directory
+        get() = resources.directory
+
+    override val boardState
+        get() = board.state
+
+    override val activityState
+        get() = activity.state
+
+    override val serverState
+        get() = server.state
+
+    override val fileState
+        get() = files.state
+
+    override val inboxState
+        get() = inbox.state
+
+    override val focusState
+        get() = focus.state
+
+    override val terminalState
+        get() = terminals.state
+
+    override suspend fun run(onUnlocked: () -> Unit) {
+        try {
+            // Recover previous process leases even when the account workspace is locked.
+            focus.recover()
+            coroutineScope {
+                launch { server.run() }
+                launch {
+                    if (initiallyLocked) {
+                        server.state.first { it.status.connected }
+                        onUnlocked()
+                    }
+                    coroutineScope {
+                        launch {
+                            board.start()
+                            activity.run()
+                        }
+                        launch { focus.run() }
+                        launch { inbox.run() }
+                        launch { files.run() }
+                        launch { terminals.run() }
+                    }
+                }
+                awaitCancellation()
+            }
+        } finally {
+            // The nested scope has joined all workers before releasing owned process pauses.
+            withContext(NonCancellable) {
+                try {
+                    focus.close()
+                } finally {
+                    // Shells belong to this workspace session; none may outlive it.
+                    terminalHost.closeAll()
+                }
+            }
+        }
+    }
+
+    override suspend fun handleBoard(intent: BoardIntent) {
+        val timedTaskId = activity.state.value.time.running?.taskId
+        val before = board.state.value.tasks.find { it.id == timedTaskId }
+        board.handle(intent)
+        val after = board.state.value.tasks.find { it.id == timedTaskId }
+        activity.taskChanged(before, after)
+    }
+
+    override suspend fun handleActivity(intent: ActivityIntent) {
+        activity.handle(intent)
+        // Nothing may stay shared from a screen the user has hidden.
+        if (WorkspaceDestination.TERMINALS in activity.state.value.hidden)
+            terminals.state.value.sharing.shares.keys.forEach {
+                terminals.handle(TerminalsIntent.Share(it, false))
+            }
+    }
+
+    override suspend fun handleServer(intent: ServerIntent) = server.handle(intent)
+
+    override suspend fun handleFocus(intent: FocusIntent) = focus.handle(intent)
+
+    override suspend fun handleInbox(intent: InboxIntent) = inbox.handle(intent)
+
+    override suspend fun handleFiles(intent: FileIntent) = files.handle(intent)
+
+    override suspend fun handleTerminals(intent: TerminalsIntent) = terminals.handle(intent)
+
+    override fun terminalIo(id: String) = terminalHost.io(id)
+
+    override fun remoteTerminalIo(remote: RemoteTerminal) = terminalSharing.view(remote)
+
+    override suspend fun logout() = sync.logout()
+
+    override fun close() = resources.close()
+}

@@ -1,0 +1,2 @@
+-- Choices of this device only (terminal font size, sharing of new terminals); never synchronized.
+CREATE TABLE device_setting (name TEXT NOT NULL PRIMARY KEY, value TEXT NOT NULL);

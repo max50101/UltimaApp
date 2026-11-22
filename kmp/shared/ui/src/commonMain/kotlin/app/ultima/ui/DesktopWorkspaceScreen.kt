@@ -1,0 +1,239 @@
+package app.ultima.ui
+
+import androidx.compose.foundation.layout.*
+import androidx.compose.material3.*
+import androidx.compose.runtime.Composable
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.unit.dp
+import app.ultima.domain.*
+import app.ultima.presentation.*
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+fun DesktopWorkspaceScreen(
+    board: TaskBoardState,
+    activity: ActivityState,
+    onBoard: (BoardIntent) -> Unit,
+    onActivity: (ActivityIntent) -> Unit,
+    server: ServerState = ServerState(),
+    onServer: (ServerIntent) -> Unit = {},
+    locked: Boolean = false,
+    focus: FocusState = FocusState(),
+    onFocus: (FocusIntent) -> Unit = {},
+    workspaceActions: @Composable () -> Unit = {},
+    inbox: InboxState = InboxState(),
+    onInbox: (InboxIntent) -> Unit = {},
+    files: FileTransferView = FileTransferView(),
+    onFiles: (FileIntent) -> Unit = {},
+    filePickerBusy: Boolean = false,
+    chooseFile: (String) -> Unit = {},
+    saveFile: (String, String) -> Unit = { _, _ -> },
+    terminals: TerminalsState = TerminalsState(),
+    onTerminals: (TerminalsIntent) -> Unit = {},
+    terminalSurface: @Composable (TerminalSession, Modifier) -> Unit = { _, _ -> },
+    remoteTerminalSurface: @Composable (RemoteTerminal, Modifier) -> Unit = { _, _ -> },
+) {
+    WorkspaceTheme {
+        Surface(Modifier.fillMaxSize(), color = WorkspaceStyle.canvas) {
+            if (locked)
+                ServerScreen(
+                    server.copy(
+                        pairingLink = null,
+                        status =
+                            server.status.copy(
+                                connected = false,
+                                time = null,
+                                conflicts = emptyList(),
+                                reminderNotices = emptyList(),
+                                devices = emptyList(),
+                                requests = emptyList(),
+                                pending = 0,
+                            ),
+                    ),
+                    onServer,
+                )
+            else
+                BoxWithConstraints(Modifier.fillMaxSize().safeDrawingPadding()) {
+                    val wide = maxWidth >= 1000.dp
+                    Row(Modifier.fillMaxSize()) {
+                        if (wide)
+                            WorkspaceSidebar(
+                                activity.destination,
+                                onActivity,
+                                server,
+                                board.tasks.count { !it.completed },
+                                inbox.status.items.size +
+                                    files.status.items.count {
+                                        it.phase == TransferPhase.AVAILABLE
+                                    },
+                                workspaceActions,
+                                activity.hidden,
+                            )
+                        Column(Modifier.weight(1f).fillMaxHeight()) {
+                            WorkspaceTopbar(
+                                activity.destination,
+                                server,
+                                if (wide) ({}) else workspaceActions,
+                            )
+                            if (!wide)
+                                WorkspaceNavigation(onActivity, activity.destination, activity.hidden)
+                            WorkspaceStatus(activity, onActivity, server, onServer)
+                            Box(Modifier.weight(1f)) {
+                                when (activity.destination) {
+                                    WorkspaceDestination.TODAY ->
+                                        TodayScreen(board, activity, onBoard, onActivity)
+                                    WorkspaceDestination.SETTINGS ->
+                                        WorkspaceSettingsScreen(activity, server, onActivity, terminals, onTerminals)
+                                    WorkspaceDestination.TASKS ->
+                                        TaskBoardScreen(
+                                            board,
+                                            TaskBoardActions(
+                                                startTimer = {
+                                                    onActivity(
+                                                        ActivityIntent.Start(it.id, it.draft.title)
+                                                    )
+                                                },
+                                                reminder = {
+                                                    onActivity(ActivityIntent.NewReminder(it))
+                                                },
+                                                ownsNavigation = true,
+                                                enabled = !activity.loading && !activity.busy,
+                                                runningTaskId = activity.time.running?.taskId,
+                                            ),
+                                            onBoard,
+                                        )
+                                    WorkspaceDestination.TIME ->
+                                        TimeScreen(activity, onActivity, server, onServer)
+                                    WorkspaceDestination.REMINDERS ->
+                                        RemindersScreen(activity, onActivity)
+                                    WorkspaceDestination.SERVER -> ServerScreen(server, onServer)
+                                    WorkspaceDestination.FOCUS -> FocusScreen(focus, onFocus)
+                                    WorkspaceDestination.INBOX ->
+                                        InboxScreen(
+                                            inbox,
+                                            onInbox,
+                                            files,
+                                            onFiles,
+                                            filePickerBusy,
+                                            chooseFile,
+                                            saveFile,
+                                        )
+                                    WorkspaceDestination.TERMINALS ->
+                                        TerminalsScreen(
+                                            terminals,
+                                            onTerminals,
+                                            terminalSurface,
+                                            remoteTerminalSurface,
+                                        )
+                                }
+                            }
+                            Box(
+                                Modifier.fillMaxWidth()
+                                    .padding(
+                                        horizontal = if (wide) 36.dp else 12.dp,
+                                        vertical = 18.dp,
+                                    )
+                            ) {
+                                PersistentTimer(activity, onActivity)
+                            }
+                        }
+                    }
+                }
+            if (!locked)
+                activity.reminderEditor?.let {
+                    ReminderDialog(it, activity, onActivity, server, onServer)
+                }
+            if (!locked)
+                activity.completionPrompt?.let { running ->
+                    AlertDialog(
+                        onDismissRequest = { onActivity(ActivityIntent.KeepTimer) },
+                        title = { Text("Task completed") },
+                        text = {
+                            Column {
+                                Text(
+                                    "The timer for ${running.activity} is still running. Stop it or keep tracking?"
+                                )
+                                activity.error?.let {
+                                    Text(it, color = MaterialTheme.colorScheme.error)
+                                }
+                            }
+                        },
+                        confirmButton = {
+                            AppButton(
+                                onClick = { onActivity(ActivityIntent.StopCompletedTimer) },
+                                enabled = !activity.busy,
+                            ) {
+                                Text("Stop timer")
+                            }
+                        },
+                        dismissButton = {
+                            TextButton(
+                                onClick = { onActivity(ActivityIntent.KeepTimer) },
+                                enabled = !activity.busy,
+                            ) {
+                                Text("Keep tracking")
+                            }
+                        },
+                    )
+                }
+        }
+    }
+}
+
+internal fun WorkspaceDestination.label() =
+    when (this) {
+        WorkspaceDestination.TODAY -> "Today"
+        WorkspaceDestination.SETTINGS -> "Settings"
+        WorkspaceDestination.TASKS -> "Tasks"
+        WorkspaceDestination.TIME -> "Time"
+        WorkspaceDestination.REMINDERS -> "Reminders"
+        WorkspaceDestination.SERVER -> "Devices"
+        WorkspaceDestination.FOCUS -> "Focus"
+        WorkspaceDestination.INBOX -> "Shared inbox"
+        WorkspaceDestination.TERMINALS -> "Terminals"
+    }
+
+@Composable
+private fun WorkspaceTopbar(
+    destination: WorkspaceDestination,
+    server: ServerState,
+    actions: @Composable () -> Unit,
+) {
+    BoxWithConstraints {
+        val showStatus = maxWidth >= 650.dp
+        Surface(color = Color.White.copy(alpha = .8f)) {
+            Column {
+                Row(
+                    Modifier.fillMaxWidth()
+                        .heightIn(min = 66.dp)
+                        .padding(horizontal = 28.dp, vertical = 8.dp),
+                    verticalAlignment = androidx.compose.ui.Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                ) {
+                    Row(Modifier.weight(1f), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                        Text(
+                            "Workspace",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = WorkspaceStyle.muted,
+                        )
+                        Text(
+                            "/",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = WorkspaceStyle.muted,
+                        )
+                        Text(destination.label(), style = MaterialTheme.typography.labelMedium)
+                    }
+                    if (showStatus)
+                        Text(
+                            if (server.status.connected) "Connected" else "Local-first workspace",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = WorkspaceStyle.muted,
+                        )
+                    actions()
+                }
+                HorizontalDivider(color = WorkspaceStyle.line)
+            }
+        }
+    }
+}

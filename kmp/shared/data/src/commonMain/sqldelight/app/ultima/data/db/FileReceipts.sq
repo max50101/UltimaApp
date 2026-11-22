@@ -1,0 +1,21 @@
+receipt:
+SELECT * FROM file_receipt WHERE owner_id=? AND file_id=?;
+watch:
+INSERT OR IGNORE INTO file_receipt(owner_id,file_id) VALUES(?,?);
+queue:
+UPDATE file_receipt SET pending=1,next_attempt=0,error=NULL WHERE owner_id=? AND file_id=? AND saved_at IS NULL;
+confirmed:
+UPDATE file_receipt SET saved_at=COALESCE(saved_at,?),pending=0,error=NULL WHERE owner_id=? AND file_id=?;
+waitForRetry:
+UPDATE file_receipt SET next_attempt=?,error=? WHERE owner_id=? AND file_id=?;
+pending:
+SELECT r.file_id,j.sha256,s.grant_id AS shared_grant FROM file_receipt r JOIN file_job j ON j.owner_id=r.owner_id AND j.id=r.file_id LEFT JOIN shared_download s ON s.owner_id=r.owner_id AND s.grant_id=r.file_id
+ WHERE r.owner_id=? AND r.pending=1 AND r.next_attempt<=? ORDER BY r.next_attempt,r.file_id LIMIT 1;
+watched:
+SELECT r.file_id FROM file_receipt r JOIN file_job j ON j.owner_id=r.owner_id AND j.id=r.file_id
+ WHERE r.owner_id=? AND r.pending=0 AND r.saved_at IS NULL AND r.next_attempt<=? AND j.direction='OUTGOING'
+ AND j.id IN (SELECT id FROM file_job WHERE owner_id=? ORDER BY created_at DESC,id LIMIT 200)
+ ORDER BY r.next_attempt,r.file_id LIMIT 100;
+
+refresh:
+UPDATE file_receipt SET next_attempt=0 WHERE owner_id=?;

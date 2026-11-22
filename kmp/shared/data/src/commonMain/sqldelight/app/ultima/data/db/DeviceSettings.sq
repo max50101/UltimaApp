@@ -1,0 +1,5 @@
+all:
+SELECT name, value FROM device_setting;
+
+put:
+INSERT OR REPLACE INTO device_setting(name, value) VALUES (?, ?);

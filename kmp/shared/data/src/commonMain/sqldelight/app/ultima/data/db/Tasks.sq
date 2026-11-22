@@ -1,0 +1,25 @@
+identity:
+SELECT owner_id FROM local_identity WHERE singleton = 1;
+
+insertIdentity:
+INSERT OR IGNORE INTO local_identity(singleton, owner_id) VALUES (1, ?);
+
+allTasks:
+SELECT * FROM task WHERE owner_id = ? AND deleted = 0 ORDER BY sort_order, id;
+
+findTask:
+SELECT * FROM task WHERE owner_id = ? AND id = ?;
+
+insertTask:
+INSERT INTO task(id, owner_id, title, notes, status, sort_order, area, planned_date, estimate_minutes, revision, deleted)
+VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+
+updateTask:
+UPDATE task SET title = ?, notes = ?, status = ?, sort_order = ?, area = ?, planned_date = ?, estimate_minutes = ?, revision = ?, deleted = ?
+WHERE owner_id = ? AND id = ? AND revision = ?;
+
+changedRows:
+SELECT changes();
+
+pendingOperations:
+SELECT * FROM outbox WHERE owner_id = ? AND entity_type = 'task' AND state = 'pending' ORDER BY rowid;

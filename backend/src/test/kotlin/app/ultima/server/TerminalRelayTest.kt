@@ -1,0 +1,209 @@
+package app.ultima.server
+
+import app.ultima.protocol.*
+import app.ultima.protocol.TerminalFrame.*
+import java.util.Base64
+import java.util.UUID
+import kotlin.test.*
+import kotlinx.coroutines.runBlocking
+
+/** Relay rules with an in-memory device list; needs no database. */
+class TerminalRelayTest {
+    private val devices = mutableMapOf<Principal, String>()
+    private val relay =
+        TerminalRelay { caller ->
+            if (caller !in devices) throw ApiFailure(401, "device_revoked", "revoked")
+            devices
+                .filterKeys { it.accountId == caller.accountId }
+                .entries
+                .associate { it.key.deviceId.toString() to it.value }
+        }
+
+    private fun device(account: UUID, name: String) =
+        Principal(account, UUID.randomUUID(), name).also { devices[it] = name }
+
+    private val Principal.id
+        get() = deviceId.toString()
+
+    private fun TerminalConnection.frames(): List<TerminalFrame> =
+        generateSequence { outbound.tryReceive().getOrNull() }.toList()
+
+    private fun data(bytes: Int) = Base64.getEncoder().encodeToString(ByteArray(bytes) { 'x'.code.toByte() })
+
+    @Test
+    fun onlyNamedRecipientsOfTheSameAccountSeeAndAttach() = runBlocking {
+        val account = UUID.randomUUID()
+        val source = device(account, "Desktop")
+        val laptop = device(account, "Laptop")
+        val tablet = device(account, "Tablet")
+        val stranger = device(UUID.randomUUID(), "Other")
+        val s = relay.connect(source)
+        val l = relay.connect(laptop)
+        val t = relay.connect(tablet)
+        val x = relay.connect(stranger)
+        assertEquals(listOf(Hello(TERMINAL_PROTOCOL), Directory(emptyList())), l.frames())
+        listOf(s, t, x).forEach { it.frames() }
+
+        // Self, a device of another account and an unknown device are not valid recipients.
+        for (bad in listOf(source.id, stranger.id, UUID.randomUUID().toString())) {
+            relay.handle(s, Publish("one", "Terminal 1", 80, 24, listOf(laptop.id, bad)))
+            assertEquals(listOf<TerminalFrame>(Failure("forbidden")), s.frames())
+        }
+        relay.handle(s, Publish("one", "Terminal 1", 80, 24, listOf(laptop.id)))
+        val listed = TerminalSource(source.id, "Desktop", "one", "Terminal 1", 80, 24)
+        assertEquals(listOf<TerminalFrame>(Directory(listOf(listed))), l.frames())
+        assertEquals(listOf<TerminalFrame>(Directory(emptyList())), t.frames())
+        assertTrue(x.frames().isEmpty())
+
+        relay.handle(t, Attach(source.id, "one"))
+        relay.handle(x, Attach(source.id, "one"))
+        assertEquals(listOf<TerminalFrame>(Failure("forbidden")), t.frames())
+        assertEquals(listOf<TerminalFrame>(Failure("forbidden")), x.frames())
+
+        relay.handle(l, Attach(source.id, "one"))
+        assertEquals(
+            listOf(Directory(emptyList()), ViewerAttached("one", laptop.id)),
+            s.frames(),
+        )
+        relay.handle(s, Snapshot("one", laptop.id, 0, 80, 24, data(10)))
+        relay.handle(s, Snapshot("one", tablet.id, 0, 80, 24, data(10)))
+        relay.handle(s, Output("one", 10, data(3)))
+        relay.handle(s, Resized("one", 100, 30))
+        assertEquals(
+            listOf(
+                Snapshot("one", laptop.id, 0, 80, 24, data(10), source.id),
+                Output("one", 10, data(3), source.id),
+                Resized("one", 100, 30, source.id),
+            ),
+            l.frames(),
+        )
+        assertTrue(t.frames().isEmpty() && x.frames().isEmpty())
+        // A viewer can only attach and detach; anything else it sends is refused.
+        relay.handle(l, Output("one", 0, data(1)))
+        relay.handle(l, ViewerAttached("one", laptop.id))
+        assertEquals(listOf<TerminalFrame>(Failure("invalid_frame")), l.frames())
+        assertTrue(s.frames().isEmpty())
+    }
+
+    @Test
+    fun limitsRejectOneRequestWithoutDisturbingOtherSessions() = runBlocking {
+        val account = UUID.randomUUID()
+        val source = device(account, "Desktop")
+        val viewers = List(TERMINAL_MAX_VIEWERS + 1) { device(account, "Viewer $it") }
+        val s = relay.connect(source)
+        val v = viewers.map { relay.connect(it) }
+        repeat(TERMINAL_MAX_PUBLISHED) {
+            relay.handle(s, Publish("s$it", "Terminal $it", 80, 24, viewers.map { d -> d.id }))
+        }
+        s.frames()
+        relay.handle(s, Publish("extra", "Terminal 7", 80, 24, listOf(viewers[0].id)))
+        relay.handle(s, Publish("s0", "", 80, 24, listOf(viewers[0].id)))
+        relay.handle(s, Publish("s0", "Terminal 0", 0, 24, listOf(viewers[0].id)))
+        relay.handle(s, Output("s0", 0, data(TERMINAL_OUTPUT_MAX_BYTES + 1)))
+        relay.handle(s, Snapshot("s0", viewers[0].id, 0, 80, 24, data(TERMINAL_SNAPSHOT_MAX_BYTES + 3)))
+        assertEquals(
+            listOf("limit_exceeded", "invalid_frame", "invalid_frame", "limit_exceeded", "limit_exceeded"),
+            s.frames().map { (it as Failure).code },
+        )
+        v.forEach { it.frames() }
+        v.forEach { relay.handle(it, Attach(source.id, "s0")) }
+        assertEquals(listOf<TerminalFrame>(Failure("limit_exceeded")), v.last().frames())
+        assertEquals(TERMINAL_MAX_VIEWERS, s.frames().count { it is ViewerAttached })
+        // The existing sessions and viewers still work.
+        relay.handle(s, Output("s0", 0, data(TERMINAL_OUTPUT_MAX_BYTES)))
+        assertEquals(1, v.first().frames().size)
+        assertTrue(v.last().frames().isEmpty())
+    }
+
+    @Test
+    fun aViewerThatStopsReadingIsCutOffWhileAnotherKeepsReceivingInOrder() = runBlocking {
+        val account = UUID.randomUUID()
+        val source = device(account, "Desktop")
+        val slow = device(account, "Slow")
+        val fast = device(account, "Fast")
+        val s = relay.connect(source)
+        val a = relay.connect(slow)
+        val b = relay.connect(fast)
+        relay.handle(s, Publish("one", "Terminal 1", 80, 24, listOf(slow.id, fast.id)))
+        relay.handle(a, Attach(source.id, "one"))
+        relay.handle(b, Attach(source.id, "one"))
+        listOf(s, a, b).forEach { it.frames() }
+        val received = mutableListOf<Long>()
+        repeat(200) { index ->
+            relay.handle(s, Output("one", index.toLong(), data(1)))
+            received += b.frames().map { (it as Output).seq }
+        }
+        assertEquals(List(200) { it.toLong() }, received)
+        assertEquals(listOf<TerminalFrame>(Resync(source.id, "one")), a.frames())
+        assertEquals(listOf<TerminalFrame>(ViewerDetached("one", slow.id)), s.frames())
+        // After attaching again the slow viewer is served again.
+        relay.handle(a, Attach(source.id, "one"))
+        relay.handle(s, Output("one", 200, data(1)))
+        assertEquals(listOf<TerminalFrame>(Output("one", 200, data(1), source.id)), a.frames())
+    }
+
+    @Test
+    fun revocationUnpublishAndDisconnectEndViewingAtOnce() = runBlocking {
+        val account = UUID.randomUUID()
+        val source = device(account, "Desktop")
+        val laptop = device(account, "Laptop")
+        var s = relay.connect(source)
+        var l = relay.connect(laptop)
+        suspend fun share(id: String) {
+            relay.handle(s, Publish(id, "Terminal", 80, 24, listOf(laptop.id)))
+            relay.handle(l, Attach(source.id, id))
+            s.frames()
+            l.frames()
+        }
+        share("one")
+        relay.handle(s, Unpublish("one"))
+        assertEquals(
+            listOf(Closed(source.id, "one", "unpublished"), Directory(emptyList())),
+            l.frames(),
+        )
+
+        // Narrowing the recipients removes a viewer that is no longer named.
+        val tablet = device(account, "Tablet")
+        share("two")
+        relay.handle(s, Publish("two", "Terminal", 80, 24, listOf(tablet.id)))
+        assertEquals(
+            listOf(Closed(source.id, "two", "access_removed"), Directory(emptyList())),
+            l.frames(),
+        )
+        relay.handle(l, Attach(source.id, "two"))
+        assertEquals(listOf<TerminalFrame>(Failure("forbidden")), l.frames())
+
+        // The revoked viewer's stream ends and the source is told.
+        share("three")
+        devices.remove(laptop)
+        relay.drop(laptop.id)
+        assertTrue(l.outbound.isClosedForSend)
+        assertContains(s.frames(), ViewerDetached("three", laptop.id))
+        relay.handle(s, Publish("three", "Terminal", 80, 24, listOf(laptop.id)))
+        assertEquals(listOf<TerminalFrame>(Failure("forbidden")), s.frames())
+
+        // The source going away, by disconnect or by the periodic revalidation, closes its sessions.
+        val viewer = device(account, "Viewer")
+        l = relay.connect(viewer)
+        relay.handle(s, Publish("four", "Terminal", 80, 24, listOf(viewer.id)))
+        relay.handle(l, Attach(source.id, "four"))
+        l.frames()
+        devices.remove(source)
+        relay.revalidate()
+        assertTrue(s.outbound.isClosedForSend)
+        assertEquals(
+            listOf(Closed(source.id, "four", "source_offline"), Directory(emptyList())),
+            l.frames(),
+        )
+        assertEquals(401, assertFailsWith<ApiFailure> { relay.connect(source) }.status)
+
+        // A second stream from one device replaces the first without disturbing the new one.
+        val again = device(account, "Desktop again")
+        s = relay.connect(again)
+        val replacement = relay.connect(again)
+        assertTrue(s.outbound.isClosedForSend)
+        relay.disconnect(s)
+        relay.handle(replacement, Publish("five", "Terminal", 80, 24, listOf(viewer.id)))
+        assertEquals(1, l.frames().filterIsInstance<Directory>().last().sources.size)
+    }
+}

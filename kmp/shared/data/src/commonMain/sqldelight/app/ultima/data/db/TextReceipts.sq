@@ -1,0 +1,15 @@
+receipt:
+SELECT * FROM text_receipt WHERE owner_id=? AND id=?;
+watch:
+INSERT OR IGNORE INTO text_receipt(owner_id,id,pending) VALUES(?,?,?);
+pending:
+SELECT id FROM text_receipt WHERE owner_id=? AND pending=1 AND next_attempt<=? ORDER BY next_attempt,id LIMIT 100;
+watched:
+SELECT id FROM text_receipt WHERE owner_id=? AND pending=0 AND received_at IS NULL AND next_attempt<=?
+ AND id IN (SELECT id FROM inbox_local WHERE owner_id=? ORDER BY created_at DESC,id LIMIT 200) ORDER BY next_attempt,id LIMIT 100;
+waitForRetry:
+UPDATE text_receipt SET next_attempt=?,notice=? WHERE owner_id=? AND id=?;
+confirmed:
+UPDATE text_receipt SET received_at=COALESCE(received_at,?),pending=0,notice=NULL WHERE owner_id=? AND id=?;
+refresh:
+UPDATE text_receipt SET next_attempt=0 WHERE owner_id=?;

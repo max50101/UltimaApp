@@ -1,0 +1,2 @@
+-- Disconnect must remain effective even if the OS keyring is temporarily locked.
+ALTER TABLE sync_binding ADD COLUMN auto_connect INTEGER NOT NULL DEFAULT 1;
