@@ -16,7 +16,8 @@ Found on 2026-11-22: the tokens, typography, shapes, sidebar and the shared scre
 | Time | Done 2026-11-23: "Current session" panel with a state badge, the large clock and **Pause / Resume timer** and **Stop timer**; session history as one panel with a table (activity, started, duration, status badge) that stacks in a narrow window; counters with the soft shadow |
 | Focus | Done 2026-11-23: state badges on the rule and protection panels; the grey summary box that states the rule in one sentence; explanations in the quieter note style; the "runs on this device" limit as an amber callout |
 | Shared inbox | Done 2026-11-23: **Send something** in the page head; each file, shared file and text entry starts with the icon tile, name, one line of detail and a state badge; received text in a grey box; the empty state as the blue note; quieter explanations in the composer |
-| Reminders, Devices, Terminals | Use the shared v3 surfaces; not yet compared with the prototype screen by screen |
+| Reminders | Done 2026-11-23. The prototype has no Reminders screen, so the screen uses the design's own parts: the small line above the title, a state badge on **Desktop delivery**, the amber callout when notifications are unavailable, and each reminder as a timeline row (coloured line, title, time, state badge) |
+| Devices, Terminals | Use the shared v3 surfaces; not yet compared with the prototype screen by screen |
 
 Kept from the application where the prototype has no counterpart: the completion checkbox on a task card (the prototype completes only by moving), and "No date" when a task has no planned date.
 
