@@ -191,14 +191,7 @@ private fun CurrentSession(activity: ActivityState, onActivity: (ActivityIntent)
     ) {
         val about: @Composable () -> Unit = {
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                Surface(color = WorkspaceStyle.soft, shape = RoundedCornerShape(6.dp)) {
-                    Text(
-                        "CURRENT SESSION · THIS DEVICE",
-                        Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
-                        style = MaterialTheme.typography.labelSmall,
-                        color = Color(0xFF315E9E),
-                    )
-                }
+                ScreenBadge("CURRENT SESSION · THIS DEVICE", BadgeTone.BLUE)
                 Text(
                     current?.activity ?: "Your next focused session",
                     style = MaterialTheme.typography.headlineSmall,

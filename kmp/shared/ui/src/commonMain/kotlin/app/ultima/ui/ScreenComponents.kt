@@ -2,10 +2,12 @@ package app.ultima.ui
 
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.*
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
@@ -98,7 +100,7 @@ internal fun ScreenMetrics(values: List<Pair<String, String>>) {
     ) {
         values.forEach { (label, value) ->
             Surface(
-                Modifier.weight(1f).widthIn(min = 180.dp),
+                Modifier.weight(1f).widthIn(min = 180.dp).softShadow(MaterialTheme.shapes.medium),
                 color = MaterialTheme.colorScheme.surface,
                 shape = MaterialTheme.shapes.medium,
                 border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
@@ -155,4 +157,25 @@ internal fun ScreenDashboardColumns(first: @Composable () -> Unit, second: @Comp
                 second()
             }
     }
+}
+
+/** The small rounded label of the design (`.badge`): a state in one or two words. */
+@Composable
+internal fun ScreenBadge(text: String, tone: BadgeTone = BadgeTone.GRAY) {
+    Surface(color = tone.background, shape = RoundedCornerShape(6.dp)) {
+        Text(
+            text,
+            Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+            style = MaterialTheme.typography.labelSmall,
+            color = tone.text,
+            maxLines = 1,
+        )
+    }
+}
+
+internal enum class BadgeTone(val text: Color, val background: Color) {
+    BLUE(Color(0xFF315E9E), Color(0xFFEAF2FF)),
+    GREEN(Color(0xFF23724D), Color(0xFFEAF6EF)),
+    AMBER(Color(0xFF835C19), Color(0xFFFBF1DC)),
+    GRAY(Color(0xFF656773), Color(0xFFF0F0F5)),
 }

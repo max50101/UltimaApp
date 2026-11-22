@@ -136,6 +136,36 @@ class PrototypeDesignTest {
         }
 
     @org.junit.Test(timeout = 30000)
+    fun timeShowsTheCurrentTimerWithItsControlsAndTheHistoryTable() =
+        runDesktopComposeUiTest(width = 1440, height = 1000) {
+            val events = mutableListOf<ActivityIntent>()
+            val running =
+                TrackedSession("timer", null, "Deep work", 0, TimerStatus.RUNNING, 1, 65_000, false, false)
+            val done = running.copy(id = "done", status = TimerStatus.STOPPED, estimated = true)
+            setContent {
+                DesktopWorkspaceScreen(
+                    TaskBoardState(loading = false),
+                    ActivityState(
+                        time = TimeOverview(listOf(running), 65_000),
+                        history = listOf(SessionRow(done, "17 Nov, 12:00")),
+                        loading = false,
+                        destination = WorkspaceDestination.TIME,
+                    ),
+                    {},
+                    events::add,
+                )
+            }
+            onNodeWithText("Pause timer").performClick()
+            onNodeWithText("Stop timer").performClick()
+            assertEquals(
+                listOf<ActivityIntent>(ActivityIntent.Pause("timer"), ActivityIntent.Stop("timer")),
+                events,
+            )
+            onNodeWithText("Estimated").performScrollTo().assertIsDisplayed()
+            onNodeWithText("17 Nov, 12:00").assertIsDisplayed()
+        }
+
+    @org.junit.Test(timeout = 30000)
     fun narrowLargeTextRetainsNavigationDockAndSettingsActions() =
         runDesktopComposeUiTest(width = 480, height = 1000) {
             var destination by mutableStateOf(WorkspaceDestination.SETTINGS)
