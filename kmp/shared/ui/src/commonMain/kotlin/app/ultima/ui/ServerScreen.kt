@@ -1,5 +1,6 @@
 package app.ultima.ui
 
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
@@ -12,6 +13,7 @@ import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.*
 import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import app.ultima.presentation.*
 
@@ -39,6 +41,18 @@ fun ServerScreen(state: ServerState, onIntent: (ServerIntent) -> Unit) {
                 ScreenHeading(
                     "Server & devices",
                     "Connect your workspace. Keep your devices in step.",
+                    eyebrow = "CONTINUE ANYWHERE",
+                    actions =
+                        if (state.status.connected) {
+                            {
+                                AppButton(
+                                    onClick = { onIntent(ServerIntent.CreateCode) },
+                                    enabled = !state.busy,
+                                ) {
+                                    Text("Add a device")
+                                }
+                            }
+                        } else null,
                 )
             }
             item {
@@ -51,9 +65,19 @@ fun ServerScreen(state: ServerState, onIntent: (ServerIntent) -> Unit) {
                 )
             }
             item {
-                ScreenSection("Connection status") {
+                ScreenSection(
+                    "Connection status",
+                    action = {
+                        when {
+                            state.status.connected -> ScreenBadge("Online", BadgeTone.GREEN)
+                            state.status.locked -> ScreenBadge("Access closed", BadgeTone.AMBER)
+                            linked != null -> ScreenBadge("Offline", BadgeTone.AMBER)
+                            else -> ScreenBadge("Local only")
+                        }
+                    },
+                ) {
                     Text(state.status.message)
-                    Text(state.lastSyncLabel)
+                    ScreenNote(state.lastSyncLabel)
                     if (state.busy) LinearProgressIndicator(Modifier.fillMaxWidth())
                     state.error?.let {
                         Text(
@@ -63,21 +87,29 @@ fun ServerScreen(state: ServerState, onIntent: (ServerIntent) -> Unit) {
                         )
                     }
                     linked?.let {
-                        Text("Account: ${it.accountName} · This device: ${it.deviceName}")
-                        SelectionContainer { Text(it.connection.endpoint) }
+                        ScreenNote("Account: ${it.accountName} · This device: ${it.deviceName}")
+                        SelectionContainer {
+                            Text(
+                                it.connection.endpoint,
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = WorkspaceStyle.muted,
+                            )
+                        }
                     }
                 }
             }
             if (state.status.locked && linked != null)
                 item {
-                    SelectionContainer { Text("Account ID: ${linked.accountId}") }
-                    Text(
-                        "Pair again using another paired device. If none remains, the server operator can run recover-pairing with this account ID on the server."
-                    )
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        SelectionContainer { Text("Account ID: ${linked.accountId}") }
+                        ScreenCallout(
+                            "Pair again using another paired device. If none remains, the server operator can run recover-pairing with this account ID on the server."
+                        )
+                    }
                 }
             if (state.status.recovering)
                 item {
-                    Text(
+                    ScreenCallout(
                         "Snapshot recovery is in progress. Local drafts and history are retained; Sync now continues interrupted downloads."
                     )
                 }
@@ -110,12 +142,6 @@ fun ServerScreen(state: ServerState, onIntent: (ServerIntent) -> Unit) {
                             ) {
                                 Text("Refresh devices & requests")
                             }
-                            AppOutlinedButton(
-                                onClick = { onIntent(ServerIntent.CreateCode) },
-                                enabled = !state.busy,
-                            ) {
-                                Text("Add a device")
-                            }
                             AppOutlinedButton(onClick = { recover = true }, enabled = !state.busy) {
                                 Text("Recover server snapshot")
                             }
@@ -129,50 +155,81 @@ fun ServerScreen(state: ServerState, onIntent: (ServerIntent) -> Unit) {
                         Text(
                             "Disconnect disables automatic reconnect and attempts to remove the saved credential. This account’s local workspace stays on this PC. Use Open workspace or New local workspace to keep accounts in separate directories.",
                             style = MaterialTheme.typography.bodySmall,
+                            color = WorkspaceStyle.muted,
                         )
                     }
                 }
             state.pairingLink?.let { link -> item { AddDeviceCard(link, state, onIntent) } }
             val listedRequests = if (state.pairingLink == null) state.status.requests else emptyList()
             if (listedRequests.isNotEmpty())
-                item { Text("Pairing requests", style = MaterialTheme.typography.titleLarge) }
-            items(listedRequests, key = { "request-${it.id}" }) { request ->
-                OutlinedCard(Modifier.fillMaxWidth()) {
-                    Row(
-                        Modifier.padding(16.dp),
-                        horizontalArrangement = Arrangement.spacedBy(16.dp),
+                item {
+                    ScreenSection(
+                        "Pairing requests",
+                        action = { ScreenBadge("${listedRequests.size} waiting", BadgeTone.AMBER) },
                     ) {
-                        Text("Pairing request: ${request.deviceName}", Modifier.weight(1f))
-                        AppButton(
-                            onClick = { onIntent(ServerIntent.Confirm(request.id)) },
-                            enabled = !state.busy,
-                        ) {
-                            Text("Approve device")
+                        Column {
+                            listedRequests.forEachIndexed { index, request ->
+                                if (index > 0) HorizontalDivider(color = WorkspaceStyle.line)
+                                Row(
+                                    Modifier.fillMaxWidth().padding(vertical = 10.dp),
+                                    horizontalArrangement = Arrangement.spacedBy(16.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                ) {
+                                    Text(
+                                        "Pairing request: ${request.deviceName}",
+                                        Modifier.weight(1f),
+                                        style = MaterialTheme.typography.titleSmall,
+                                    )
+                                    AppButton(
+                                        onClick = { onIntent(ServerIntent.Confirm(request.id)) },
+                                        enabled = !state.busy,
+                                    ) {
+                                        Text("Approve device")
+                                    }
+                                }
+                            }
                         }
                     }
                 }
-            }
             if (state.status.devices.isNotEmpty())
-                item { Text("Your devices", style = MaterialTheme.typography.titleLarge) }
-            items(state.status.devices, key = { "device-${it.id}" }) { device ->
-                OutlinedCard(Modifier.fillMaxWidth()) {
-                    Row(
-                        Modifier.padding(16.dp),
-                        horizontalArrangement = Arrangement.spacedBy(16.dp),
+                item {
+                    // The design's device table, without the columns the application has no data for.
+                    ScreenSection(
+                        "Your devices",
+                        action = {
+                            ScreenBadge("${state.status.devices.count { !it.revoked }} paired")
+                        },
                     ) {
-                        Text(
-                            "${device.name}${if (device.id == linked?.deviceId) " (this device)" else ""}${if (device.revoked) " · Revoked" else ""}",
-                            Modifier.weight(1f),
-                        )
-                        TextButton(
-                            onClick = { revokeId = device.id },
-                            enabled = !device.revoked && !state.busy,
-                        ) {
-                            Text("Revoke")
+                        Column {
+                            state.status.devices.forEachIndexed { index, device ->
+                                if (index > 0) HorizontalDivider(color = WorkspaceStyle.line)
+                                Row(
+                                    Modifier.fillMaxWidth().padding(vertical = 10.dp),
+                                    horizontalArrangement = Arrangement.spacedBy(16.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                ) {
+                                    Column(Modifier.weight(1f)) {
+                                        Text(device.name, style = MaterialTheme.typography.titleSmall)
+                                        Text(
+                                            if (device.id == linked?.deviceId) "This device"
+                                            else "Paired device",
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = WorkspaceStyle.muted,
+                                        )
+                                    }
+                                    if (device.revoked) ScreenBadge("Revoked")
+                                    else ScreenBadge("Has access", BadgeTone.GREEN)
+                                    TextButton(
+                                        onClick = { revokeId = device.id },
+                                        enabled = !device.revoked && !state.busy,
+                                    ) {
+                                        Text("Revoke")
+                                    }
+                                }
+                            }
                         }
                     }
                 }
-            }
         }
         if (recover)
             AlertDialog(
@@ -228,10 +285,19 @@ fun ServerScreen(state: ServerState, onIntent: (ServerIntent) -> Unit) {
 private fun AddDeviceCard(link: String, state: ServerState, onIntent: (ServerIntent) -> Unit) {
     @Suppress("DEPRECATION") val clipboard = LocalClipboardManager.current
     var copied by remember(link) { mutableStateOf(false) }
-    OutlinedCard(Modifier.fillMaxWidth().testTag("add-device")) {
-        Column(Modifier.padding(20.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-            Text("Add a device", style = MaterialTheme.typography.titleLarge)
+    Surface(
+        Modifier.fillMaxWidth().softShadow(MaterialTheme.shapes.large).testTag("add-device"),
+        color = MaterialTheme.colorScheme.surface,
+        shape = MaterialTheme.shapes.large,
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+    ) {
+        Column(Modifier.padding(24.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
             Text(
+                "Add a device",
+                style = MaterialTheme.typography.titleMedium,
+                fontWeight = FontWeight.SemiBold,
+            )
+            ScreenNote(
                 "Copy the link and paste it into Ultima on the new device. It works once. Send it privately: anyone who has it can ask to join, and you still decide here."
             )
             Row(

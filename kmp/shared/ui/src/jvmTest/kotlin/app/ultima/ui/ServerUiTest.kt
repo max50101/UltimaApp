@@ -43,6 +43,23 @@ class ServerUiTest {
         assertTrue(events.contains(ServerIntent.Resolve("task", true)))
         File("build/reports/m4-server-conflict.png").apply { parentFile.mkdirs(); writeBytes(Image.makeFromBitmap(onRoot().captureToImage().asSkiaBitmap()).encodeToData()!!.bytes) }
     }
+    @org.junit.Test(timeout = 30000) fun connectedScreenListsDevicesWithTheirStateAndRequests() = runDesktopComposeUiTest(width = 1100, height = 1100) {
+        val events = mutableListOf<ServerIntent>()
+        val account = LinkedAccount(ServerConnection("https://server.example"), "a", "Personal", "desktop", "Desktop")
+        val devices = listOf(PairedDevice("desktop", "Desktop", false), PairedDevice("laptop", "Laptop", false), PairedDevice("old", "Old laptop", true))
+        val state = ServerState(ServerStatus(account, connected = true, devices = devices, requests = listOf(PairRequest("r", "Tablet"))))
+        setContent { MaterialTheme { ServerScreen(state, events::add) } }
+        onNodeWithText("Online").assertExists()
+        onNodeWithText("2 paired").performScrollTo().assertIsDisplayed()
+        onNodeWithText("This device").assertIsDisplayed()
+        onNodeWithText("Revoked").assertIsDisplayed()
+        onAllNodesWithText("Revoke")[2].assertIsNotEnabled()
+        onNodeWithText("1 waiting").performScrollTo().assertIsDisplayed()
+        onNodeWithText("Approve device").performClick()
+        onNodeWithText("Add a device").performScrollTo().performClick()
+        assertEquals(listOf<ServerIntent>(ServerIntent.Confirm("r"), ServerIntent.CreateCode), events)
+        File("build/reports/screens-devices-connected.png").apply { parentFile.mkdirs(); writeBytes(Image.makeFromBitmap(onRoot().captureToImage().asSkiaBitmap()).encodeToData()!!.bytes) }
+    }
     @org.junit.Test(timeout = 30000) fun deviceRevocationRequiresConfirmation() = runDesktopComposeUiTest(width = 1100, height = 900) {
         val events = mutableListOf<ServerIntent>()
         val account = LinkedAccount(ServerConnection("https://server.example"), "a", "Personal", "desktop", "Desktop")

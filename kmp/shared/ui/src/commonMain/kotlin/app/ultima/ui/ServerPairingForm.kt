@@ -1,5 +1,6 @@
 package app.ultima.ui
 
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.selection.toggleable
 import androidx.compose.material3.*
@@ -8,6 +9,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.semantics.*
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import app.ultima.domain.ServerConnection
@@ -20,13 +22,19 @@ internal fun ServerPairingForm(
     onIntent: (ServerIntent) -> Unit,
 ) {
     val linked = state.status.account
-    OutlinedCard(Modifier.fillMaxWidth()) {
+    Surface(
+        Modifier.fillMaxWidth().softShadow(MaterialTheme.shapes.large),
+        color = MaterialTheme.colorScheme.surface,
+        shape = MaterialTheme.shapes.large,
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+    ) {
         Column(Modifier.padding(24.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
             Text(
                 if (linked == null) "Connect this workspace" else "Reconnect this workspace",
-                style = MaterialTheme.typography.titleLarge,
+                style = MaterialTheme.typography.titleMedium,
+                fontWeight = FontWeight.SemiBold,
             )
-            Text(
+            ScreenNote(
                 "On a device that is already connected choose Add a device, copy the link and paste it here. For the very first device use what the server command prints."
             )
             OutlinedTextField(

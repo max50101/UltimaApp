@@ -17,7 +17,8 @@ Found on 2026-11-22: the tokens, typography, shapes, sidebar and the shared scre
 | Focus | Done 2026-11-23: state badges on the rule and protection panels; the grey summary box that states the rule in one sentence; explanations in the quieter note style; the "runs on this device" limit as an amber callout |
 | Shared inbox | Done 2026-11-23: **Send something** in the page head; each file, shared file and text entry starts with the icon tile, name, one line of detail and a state badge; received text in a grey box; the empty state as the blue note; quieter explanations in the composer |
 | Reminders | Done 2026-11-23. The prototype has no Reminders screen, so the screen uses the design's own parts: the small line above the title, a state badge on **Desktop delivery**, the amber callout when notifications are unavailable, and each reminder as a timeline row (coloured line, title, time, state badge) |
-| Devices, Terminals | Use the shared v3 surfaces; not yet compared with the prototype screen by screen |
+| Devices | Done 2026-11-23: **Add a device** in the page head; a state badge on **Connection status**; **Your devices** and **Pairing requests** as one panel each with rows, a state badge per device and the count in the panel head; the pairing form and the Add-a-device card as design panels; recovery and re-pairing notices as amber callouts |
+| Terminals | Use the shared v3 surfaces; not yet compared with the prototype screen by screen |
 
 Kept from the application where the prototype has no counterpart: the completion checkbox on a task card (the prototype completes only by moving), and "No date" when a task has no planned date.
 
@@ -28,6 +29,8 @@ Time differs in the same way: the counters and the chart show what this device r
 Focus keeps its own structure: the rule is edited in place on the page (the prototype shows a read-only rule with an "Edit rule" dialog), there is one rule, and protection is shown for this device only, with its real state instead of a sample device list.
 
 Shared inbox keeps one panel per entry instead of one "Ready to pick up" panel, because an entry carries its own notes and actions (save, retry, revoke) and the list can be long. The prototype's "Send to" and "A clear delivery trail" panels are not added: the composer already chooses the recipient and explains delivery.
+
+Devices keeps the title "Server & devices" and the three counters, because this screen is also where the server connection is managed. The device table has no Connection, Last sync and Capabilities columns: the server reports only a device's name and whether it is revoked. The "Personal server" and "Beyond your home network" panels are not added.
 
 ## Open the design
 
