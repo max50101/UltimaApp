@@ -2,6 +2,7 @@ package app.ultima.ui
 
 import androidx.compose.material3.Text
 import androidx.compose.runtime.*
+import androidx.compose.ui.graphics.asSkiaBitmap
 import androidx.compose.ui.test.*
 import app.ultima.domain.*
 import app.ultima.presentation.*
@@ -39,11 +40,23 @@ class TerminalsScreenTest {
             onNodeWithTag("navigation-TERMINALS").performClick()
             onNodeWithTag("terminals-screen").assertExists()
             onNodeWithText("surface t1").assertExists()
+            onNodeWithText("Private").assertExists()
+            java.io.File("build/reports/screens-terminals.png").apply {
+                parentFile.mkdirs()
+                writeBytes(
+                    org.jetbrains.skia.Image.makeFromBitmap(
+                            onRoot().captureToImage().asSkiaBitmap()
+                        )
+                        .encodeToData()!!
+                        .bytes
+                )
+            }
 
             onNodeWithText("Terminal 2 (ended)").performClick()
             onNodeWithText("surface t2").assertExists()
             onNodeWithText("surface t1").assertDoesNotExist()
             onNodeWithText("The shell has ended.").assertExists()
+            onNodeWithText("Ended").assertExists()
             onNodeWithContentDescription("Close Terminal 2").performClick()
             onNodeWithText("New terminal").performClick()
             assertEquals(

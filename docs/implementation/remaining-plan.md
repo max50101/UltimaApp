@@ -93,6 +93,8 @@ Pin minimum distribution and session versions. Assess Wayland and Snap for the n
 
 Tokens into `WorkspaceTheme.kt`; sidebar tiles and selected state in `WorkspaceNavigation.kt`; grouped surfaces in `ScreenComponents.kt`; then screen by screen. Presentation contracts do not change. Existing UI tests are updated, not deleted. Dark theme stays out.
 
+Status 2026-11-23: done for every desktop screen. What each screen took from the prototype and where it deliberately differs is recorded in `docs/design/DESIGN.md`. Not checked in the running application yet; only in test screenshots.
+
 ### C3. Settings redesign with per-device feature visibility
 
 - Sections as in the prototype; real settings only (no demo switches).

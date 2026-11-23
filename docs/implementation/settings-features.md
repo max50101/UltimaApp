@@ -1,6 +1,6 @@
 # Settings redesign with per-device feature visibility
 
-2026-11-21. Implements C3 of [remaining-plan.md](remaining-plan.md) on desktop, in the current visual style (the v3 Compose port, C2, has not been done).
+2026-11-21. Implements C3 of [remaining-plan.md](remaining-plan.md) on desktop, in the visual style of that date (the v3 Compose port, C2, was done later, on 2026-11-23).
 
 ## What it does
 

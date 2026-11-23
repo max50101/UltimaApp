@@ -3,6 +3,7 @@ package app.ultima.ui
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.*
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardActions
@@ -125,13 +126,21 @@ fun TerminalsScreen(
                             modifier = Modifier.semantics { role = Role.Tab },
                         )
                     }
-                    AppOutlinedButton(
+                    AppButton(
                         onClick = { onIntent(TerminalsIntent.New) },
                         enabled = !state.busy && state.canStart,
                         contentPadding = PaddingValues(horizontal = 12.dp, vertical = 5.dp),
                     ) {
                         Text("New terminal")
                     }
+                }
+                // The design's state label of a session tile, kept in the one row of controls.
+                when {
+                    viewing != null -> ScreenBadge("View only")
+                    current == null -> Unit
+                    !current.running -> ScreenBadge("Ended")
+                    current.id in state.sharing.shares -> ScreenBadge("Shared", BadgeTone.GREEN)
+                    else -> ScreenBadge("Private")
                 }
                 if (current != null) {
                     if (current.running) {
@@ -235,12 +244,17 @@ private fun TerminalNameField(title: String, done: (String?) -> Unit) {
 
 @Composable
 private fun ColumnScope.TerminalFrame(content: @Composable () -> Unit) {
+    // The design's session tile: a white rounded card around the dark screen. The terminal is a
+    // native rectangle, so the margin is what keeps its corners inside the rounded card.
+    val shape = RoundedCornerShape(14.dp)
     Surface(
-        Modifier.fillMaxWidth().weight(1f),
-        shape = MaterialTheme.shapes.small,
+        Modifier.fillMaxWidth().weight(1f).softShadow(shape),
+        color = MaterialTheme.colorScheme.surface,
+        shape = shape,
         border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
-        content = content,
-    )
+    ) {
+        Box(Modifier.padding(6.dp)) { content() }
+    }
 }
 
 /** Two stroke icons: a screen sending out (share) and a cross (close). Names come from the button. */
