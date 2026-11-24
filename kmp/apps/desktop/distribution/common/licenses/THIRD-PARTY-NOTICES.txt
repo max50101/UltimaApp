@@ -1,0 +1,80 @@
+Ultima — third-party software notices
+=====================================
+
+The Ultima desktop application is distributed together with the software
+listed below. Each component stays under its own licence. The full licence
+texts are the other files in this directory.
+
+This list covers the libraries on the application's run-time class path.
+The bundled Java runtime carries its own notices in its "legal" directory.
+
+
+Components under copyleft licences
+----------------------------------
+
+JediTerm 3.76 (jediterm-ui, jediterm-core)
+  Terminal emulator used by the Terminals screen.
+  Copyright JetBrains s.r.o. and contributors.
+  Licence: GNU Lesser General Public License, version 3.0
+           (LGPL-3.0.txt, which adds to GPL-3.0.txt).
+  Source:  https://github.com/JetBrains/jediterm
+  Ultima uses this library unmodified. It is shipped as separate jar files
+  (jediterm-ui-3.76.jar, jediterm-core-3.76.jar) in the application's
+  library directory, so it can be replaced with a compatible version
+  without rebuilding Ultima.
+
+pty4j 0.14.0
+  Pseudo-terminal support used to run shell sessions.
+  Copyright JetBrains s.r.o. and contributors.
+  Licence: Eclipse Public License, version 1.0 (EPL-1.0.txt).
+  Source:  https://github.com/JetBrains/pty4j
+  Ultima uses this library unmodified.
+
+
+Components offered under a choice of licences
+---------------------------------------------
+
+Java Native Access (jna, jna-platform) 5.19.1
+  Offered under the Apache License 2.0 or the LGPL 2.1 or later.
+  Ultima uses it under the Apache License 2.0 (Apache-2.0.txt).
+  Source:  https://github.com/java-native-access/jna
+
+
+Components under the Apache License 2.0 (Apache-2.0.txt)
+--------------------------------------------------------
+
+Kotlin standard library                     JetBrains s.r.o. and contributors
+kotlinx.coroutines, kotlinx.serialization,
+  kotlinx-datetime, kotlinx-io, atomicfu    JetBrains s.r.o. and contributors
+Compose Multiplatform (runtime, ui,
+  foundation, animation, material,
+  material3, desktop)                       JetBrains s.r.o. and
+                                            The Android Open Source Project
+AndroidX libraries (annotation, collection,
+  lifecycle, savedstate, navigationevent,
+  arch core)                                The Android Open Source Project
+Skiko                                       JetBrains s.r.o. and contributors
+JetBrains Runtime API (jbr-api)             JetBrains s.r.o.
+JetBrains annotations                       JetBrains s.r.o.
+JSpecify annotations                        The JSpecify Authors
+Ktor (client, HTTP, WebSockets, utilities)  JetBrains s.r.o. and contributors
+SQLDelight (runtime, SQLite driver)         Square, Inc.
+SQLite JDBC driver (sqlite-jdbc)            Taro L. Saito and contributors
+
+
+Components under other permissive licences
+------------------------------------------
+
+SQLite JDBC driver — parts by David Crawshaw
+  BSD-style licence (BSD-sqlite-jdbc-zentus.txt).
+
+SQLite (the database engine inside sqlite-jdbc)
+  Public domain. https://www.sqlite.org/copyright.html
+
+SLF4J API
+  Copyright QOS.ch. MIT licence (MIT-slf4j.txt).
+
+Skia (the graphics library inside Skiko's native runtime)
+  Copyright Google LLC and contributors. BSD 3-Clause licence.
+  https://skia.org — Skia in turn includes further third-party code,
+  listed in its own source distribution.

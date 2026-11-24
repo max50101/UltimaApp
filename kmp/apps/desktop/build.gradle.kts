@@ -40,6 +40,9 @@ compose.desktop {
             // The whole runtime is bundled: TLS with EC certificates, JDBC and the HTTP client
             // live in separate JDK modules, and a missing one only fails at run time.
             includeAllModules = true
+            // Third-party licence texts (LGPL, EPL and the others) travel with every package:
+            // distribution/common/** is installed as the application's resources directory.
+            appResourcesRootDir.set(project.layout.projectDirectory.dir("distribution"))
             linux {
                 packageName = "ultima"
                 iconFile.set(project.file("src/jvmMain/resources/ultima.png"))
@@ -103,5 +106,6 @@ tasks.register<Zip>("macBundle") {
         }
         from(file("src/mac/ultima.command")) { filePermissions { unix("rwxr-xr-x") } }
         from(file("src/mac/README.txt"))
+        from(file("distribution/common"))
     }
 }

@@ -19,4 +19,6 @@ What does not: focus blocking, reminder notifications, saving the sign-in in
 the keychain (choose "this session only" when pairing; you pair again after a
 restart), and open at login. These are Linux-only and show as unavailable.
 
+Third-party software and its licences are listed in licenses/THIRD-PARTY-NOTICES.txt.
+
 This bundle has not been run on a Mac by its author.

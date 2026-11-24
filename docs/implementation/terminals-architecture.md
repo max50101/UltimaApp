@@ -261,7 +261,7 @@ Implemented: `RemoteTerminal` and `TerminalSharing.view` in `:shared:domain`; di
 Step 7 (acceptance with two running applications, then two PCs) is not done.
 
 ### Still open after the spike
-- Shipping the LGPL and EPL licence texts inside the package (required before a release).
+- Shipping the LGPL and EPL licence texts inside the package (required before a release). 2026-11-24: the texts and a notices file are in `kmp/apps/desktop/distribution/common/licenses/` and wired into the deb package and the Mac bundle; no package has been built with them yet, so their presence in a built package is not verified.
 
 - Wayland session (owner login needed).
 - pty4j native library extraction inside the installed deb package.
