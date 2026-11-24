@@ -106,7 +106,7 @@ class PgStore(
         }
     }
 
-    override fun rateLimit(scope: String, now: Long) = transaction { connection ->
+    override fun rateLimit(scope: String, now: Long, perMinute: Int) = transaction { connection ->
         connection.execute("DELETE FROM request_limit WHERE started_at < ?", now - 3600_000)
         val count = connection.rows("SELECT count(*) FROM request_limit") { it.getInt(1) }.single()
         if (count > 10000) throw ApiFailure(429, "rate_limited", "Try pairing again later.")
@@ -129,7 +129,7 @@ class PgStore(
                     it.getInt(1)
                 }
                 .single()
-        if (attempts > 20) {
+        if (attempts > perMinute) {
             throw ApiFailure(
                 429,
                 "rate_limited",

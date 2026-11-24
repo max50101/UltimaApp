@@ -229,15 +229,17 @@ class AccountSyncTest {
     }
     @Test fun everyMigrationStepKeepsExistingAccountsCredentialsAndTasks() {
         // V2 introduces accounts; each later step must upgrade a database that already has data.
-        for (step in 2..9) {
+        for (step in 2..10) {
             val schema = "step_" + id().replace("-", "")
             val old = database(step.toString(), schema)
-            val (owner, token) = IdentityService(old).bootstrapDevice()
+            val (owner, token) = old.legacyDevice()
             val kept = task(title = "Kept across V$step")
             assertTrue(SyncService(old).push(owner, PushRequest(operations = listOf(kept))).results.single().accepted, "V$step")
             val current = database(schema = schema)
             assertEquals(owner.accountId, current.authenticate(token).accountId, "V$step")
             assertEquals(listOf(kept.entityId), SyncService(current).pull(owner, 0).changes.map { it.id }, "V$step")
+            // V11 gives every existing account its number.
+            assertTrue(Regex("[0-9]{9}").matches(IdentityService(current).identity(owner).accountNumber), "V$step")
         }
     }
     @Test fun focusAuditIsImmutableAccountScopedAndSourceAuthenticated() {

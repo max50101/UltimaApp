@@ -96,7 +96,7 @@ ultima up -d
 ultima logs --tail 30 backend
 ```
 
-Database migrations run forward automatically at start; the log shows the schema version. Never remove volumes to upgrade. Update the server before or together with the desktop apps: a newer desktop may send data an older server rejects.
+Database migrations run forward automatically at start; the log shows the schema version. Upgrading to schema 11 gives every existing account a nine-digit account number for joining devices (ADR-032); nothing else changes for existing devices. Never remove volumes to upgrade. Update the server before or together with the desktop apps: a newer desktop may send data an older server rejects.
 
 ## 6. Replacing the certificate
 

@@ -1,0 +1,268 @@
+package app.ultima.server
+
+import app.ultima.domain.JoinCheck
+import app.ultima.protocol.*
+import io.ktor.client.request.*
+import io.ktor.client.statement.bodyAsText
+import io.ktor.http.*
+import io.ktor.server.testing.*
+import java.security.SecureRandom
+import java.util.UUID
+import kotlin.test.*
+import kotlinx.serialization.decodeFromString
+import org.flywaydb.core.Flyway
+
+/** ADR-032 server side. Runs only with a dedicated test database, like the other storage tests. */
+class AccountJoinServiceTest {
+    private val random = SecureRandom()
+    private val fingerprint = "a1".repeat(32)
+
+    private fun id() = UUID.randomUUID().toString()
+
+    private fun value() = ByteArray(JoinCheck.VALUE_BYTES).also(random::nextBytes)
+
+    private fun ByteArray.hex() = joinToString("") { "%02x".format(it) }
+
+    private fun String.bytes() = ByteArray(length / 2) { substring(it * 2, it * 2 + 2).toInt(16).toByte() }
+
+    private fun database(): PgStore {
+        org.junit.Assume.assumeTrue(
+            "Dedicated PostgreSQL test database required",
+            System.getenv("ULTIMA_TEST_DATABASE_URL") != null,
+        )
+        val url = requireNotNull(System.getenv("ULTIMA_TEST_DATABASE_URL"))
+        val user = requireNotNull(System.getenv("ULTIMA_TEST_DATABASE_USER"))
+        val password = requireNotNull(System.getenv("ULTIMA_TEST_DATABASE_PASSWORD"))
+        val schema = "join_" + id().replace("-", "")
+        Flyway.configure().dataSource(url, user, password).schemas(schema).defaultSchema(schema).load().migrate()
+        return PgStore(url + (if ('?' in url) "&" else "?") + "currentSchema=$schema", user, password)
+    }
+
+    private fun IdentityService.owner(name: String = "Personal"): Pair<Principal, String> {
+        val reply = join(JoinRequest(bootstrap(name).code, id(), "Desktop"))
+        val who = requireNotNull(reply.identity)
+        val token = requireNotNull(reply.credential)
+        return Principal(UUID.fromString(who.accountId), UUID.fromString(who.deviceId), sha256(token)) to token
+    }
+
+    /** The new device's side of one request. */
+    private inner class NewDevice(val joins: AccountJoinService, number: String, val deviceId: String = id()) {
+        val own = value()
+        val ticket = joins.request(AccountJoinRequest(number, deviceId, "Laptop", JoinCheck.commitment(own).hex()))
+        val poll = AccountJoinPoll(ticket.requestId, ticket.secret)
+
+        fun status() = joins.status(poll)
+
+        fun reveal(revealed: ByteArray = own) =
+            joins.reveal(AccountJoinReveal(ticket.requestId, ticket.secret, revealed.hex()))
+    }
+
+    @Test
+    fun aConnectedDeviceAllowsAfterBothSidesComputedTheSameCode() {
+        val store = database()
+        val identities = IdentityService(store)
+        val joins = AccountJoinService(store)
+        val (owner, _) = identities.owner()
+        val number = identities.identity(owner).accountNumber
+        assertTrue(Regex("[0-9]{9}").matches(number))
+
+        val laptop = NewDevice(joins, number)
+        assertEquals("WAITING_FOR_APPROVER", laptop.status().state)
+        // The reveal waits for the approving device's value, and Allow waits for the reveal.
+        assertEquals(409, assertFailsWith<ApiFailure> { laptop.reveal() }.status)
+
+        val seen = joins.pending(owner).single()
+        assertEquals(laptop.ticket.requestId, seen.requestId)
+        assertEquals("Laptop", seen.deviceName)
+        assertNull(seen.newDeviceValue)
+        val approver = value()
+        joins.challenge(owner, seen.requestId, AccountJoinChallenge(approver.hex()))
+        assertEquals(409, assertFailsWith<ApiFailure> {
+            joins.challenge(owner, seen.requestId, AccountJoinChallenge(value().hex()))
+        }.status)
+        assertEquals(409, assertFailsWith<ApiFailure> { joins.allow(owner, seen.requestId) }.status)
+
+        val waiting = laptop.status()
+        assertEquals("WAITING_FOR_REVEAL", waiting.state)
+        assertEquals(approver.hex(), waiting.approverValue)
+        assertEquals("READY_TO_COMPARE", laptop.reveal().state)
+
+        // Each side computes the code itself: the laptop from the certificate it was shown,
+        // the connected device from the one it pins. Here both saw the same server.
+        val ready = joins.pending(owner).single()
+        val revealed = requireNotNull(ready.newDeviceValue).bytes()
+        assertTrue(JoinCheck.matches(ready.commitment.bytes(), revealed))
+        assertEquals(
+            JoinCheck.code(fingerprint, laptop.ticket.requestId, laptop.own, approver),
+            JoinCheck.code(fingerprint, ready.requestId, revealed, requireNotNull(waiting.approverValue).bytes()),
+        )
+        joins.allow(owner, ready.requestId)
+
+        val joined = laptop.status()
+        assertEquals("ALLOWED", joined.state)
+        val credential = requireNotNull(joined.credential)
+        val identity = requireNotNull(joined.identity)
+        assertEquals(number, identity.accountNumber)
+        assertEquals(laptop.deviceId, identity.deviceId)
+        assertEquals(owner.accountId, store.authenticate(credential).accountId)
+        // The credential is handed out once; a replayed poll gets no second one.
+        val again = laptop.status()
+        assertEquals("ALLOWED", again.state)
+        assertNull(again.credential)
+        assertTrue(joins.pending(owner).isEmpty())
+        assertEquals(409, assertFailsWith<ApiFailure> { laptop.reveal() }.status)
+    }
+
+    @Test
+    fun aNumberWithoutAnAccountIsAnsweredLikeOneWithAnAccount() {
+        var now = 1_000L
+        val store = database()
+        val identities = IdentityService(store) { now }
+        val joins = AccountJoinService(store) { now }
+        val (owner, _) = identities.owner()
+        val known = identities.identity(owner).accountNumber
+        val unknown = (0..999_999_999).asSequence().map { it.toString().padStart(9, '0') }.first { it != known }
+
+        for (number in listOf(known, unknown)) {
+            val first = NewDevice(joins, number)
+            assertEquals(64, first.ticket.secret.length)
+            assertEquals(now + AccountJoinService.LIFETIME_MILLIS, first.ticket.expiresAt)
+            assertEquals(AccountJoinStatus("WAITING_FOR_APPROVER", first.ticket.expiresAt), first.status())
+            repeat(2) { NewDevice(joins, number) }
+            // The same limit, with the same answer, whether or not the number has an account.
+            val refused = assertFailsWith<ApiFailure> { NewDevice(joins, number) }
+            assertEquals(429 to "join_busy", refused.status to refused.code, number)
+        }
+        now += AccountJoinService.LIFETIME_MILLIS
+        for (number in listOf(known, unknown)) NewDevice(joins, number)
+        assertEquals(1, joins.pending(owner).size)
+    }
+
+    @Test
+    fun theNewDevicesCallsNeedItsSecretAndOtherAccountsSeeNothing() {
+        val store = database()
+        val identities = IdentityService(store)
+        val joins = AccountJoinService(store)
+        val (owner, _) = identities.owner()
+        val (stranger, _) = identities.owner("Other")
+        val laptop = NewDevice(joins, identities.identity(owner).accountNumber)
+
+        for (secret in listOf(opaqueSecret(), "not hex", ""))
+            assertEquals(404, assertFailsWith<ApiFailure> { joins.status(AccountJoinPoll(laptop.ticket.requestId, secret)) }.status)
+        assertEquals(404, assertFailsWith<ApiFailure> { joins.status(AccountJoinPoll(id(), laptop.ticket.secret)) }.status)
+
+        assertTrue(joins.pending(stranger).isEmpty())
+        for (call in listOf<() -> Unit>(
+            { joins.challenge(stranger, laptop.ticket.requestId, AccountJoinChallenge(value().hex())) },
+            { joins.allow(stranger, laptop.ticket.requestId) },
+            { joins.decline(stranger, laptop.ticket.requestId) },
+        ))
+            assertEquals(404, assertFailsWith<ApiFailure> { call() }.status)
+        assertEquals("WAITING_FOR_APPROVER", laptop.status().state)
+    }
+
+    @Test
+    fun aRevealThatDoesNotMatchTheCommitmentEndsTheRequest() {
+        val store = database()
+        val identities = IdentityService(store)
+        val joins = AccountJoinService(store)
+        val (owner, _) = identities.owner()
+        val laptop = NewDevice(joins, identities.identity(owner).accountNumber)
+        joins.challenge(owner, laptop.ticket.requestId, AccountJoinChallenge(value().hex()))
+        // A value chosen after seeing the approver's would let a false server steer the code.
+        assertEquals("DECLINED", laptop.reveal(value()).state)
+        assertEquals("DECLINED", laptop.status().state)
+        assertEquals(409, assertFailsWith<ApiFailure> { laptop.reveal() }.status)
+        assertEquals(409, assertFailsWith<ApiFailure> { joins.allow(owner, laptop.ticket.requestId) }.status)
+    }
+
+    @Test
+    fun declineAndExpiryIssueNoCredential() {
+        var now = 1_000L
+        val store = database()
+        val identities = IdentityService(store) { now }
+        val joins = AccountJoinService(store) { now }
+        val (owner, _) = identities.owner()
+        val number = identities.identity(owner).accountNumber
+
+        val declined = NewDevice(joins, number)
+        joins.decline(owner, declined.ticket.requestId)
+        assertEquals(AccountJoinStatus("DECLINED", declined.ticket.expiresAt), declined.status())
+
+        val late = NewDevice(joins, number)
+        val approver = value()
+        joins.challenge(owner, late.ticket.requestId, AccountJoinChallenge(approver.hex()))
+        late.reveal()
+        now += AccountJoinService.LIFETIME_MILLIS
+        assertEquals(410, assertFailsWith<ApiFailure> { joins.allow(owner, late.ticket.requestId) }.status)
+        assertEquals("EXPIRED", late.status().state)
+        assertNull(late.status().credential)
+    }
+
+    @Test
+    fun aDeviceOfAnotherAccountCannotMoveByJoining() {
+        val store = database()
+        val identities = IdentityService(store)
+        val joins = AccountJoinService(store)
+        val (owner, _) = identities.owner()
+        val (stranger, _) = identities.owner("Other")
+        val moved = NewDevice(joins, identities.identity(owner).accountNumber, stranger.deviceId.toString())
+        joins.challenge(owner, moved.ticket.requestId, AccountJoinChallenge(value().hex()))
+        moved.reveal()
+        joins.allow(owner, moved.ticket.requestId)
+        assertEquals(409, assertFailsWith<ApiFailure> { moved.status() }.status)
+        assertEquals(stranger.accountId, identities.identity(stranger).let { UUID.fromString(it.accountId) })
+    }
+
+    @Test
+    fun malformedRequestsAreRefusedBeforeAnythingIsStored() {
+        val store = database()
+        val joins = AccountJoinService(store)
+        val good = AccountJoinRequest("123456789", id(), "Laptop", JoinCheck.commitment(value()).hex())
+        for (bad in listOf(
+            good.copy(accountNumber = "12345678"),
+            good.copy(accountNumber = "123 456 789"),
+            good.copy(accountNumber = "12345678a"),
+            good.copy(commitment = "AB".repeat(32)),
+            good.copy(commitment = "ab".repeat(31)),
+            good.copy(deviceId = "laptop"),
+            good.copy(deviceName = " "),
+        ))
+            assertEquals(400, assertFailsWith<ApiFailure> { joins.request(bad) }.status, bad.toString())
+    }
+
+    @Test
+    fun theRoutesCarryTheExchangeAndLimitStartsPerAddress() = testApplication {
+        val store = database()
+        application { foundation(store) }
+        val (_, token) = IdentityService(store).owner()
+        val number = syncJson.decodeFromString<DeviceIdentity>(client.get("/v1/me") { bearerAuth(token) }.bodyAsText()).accountNumber
+        val own = value()
+        suspend fun post(path: String, body: String, bearer: String? = null) =
+            client.post("/v1$path") {
+                contentType(ContentType.Application.Json)
+                bearer?.let(::bearerAuth)
+                setBody(body)
+            }
+
+        val ticket = syncJson.decodeFromString<AccountJoinTicket>(
+            post("/join/request", """{"accountNumber":"$number","deviceId":"${id()}","deviceName":"Laptop","commitment":"${JoinCheck.commitment(own).hex()}"}""").bodyAsText(),
+        )
+        val pending = syncJson.decodeFromString<List<AccountJoinPending>>(client.get("/v1/join/pending") { bearerAuth(token) }.bodyAsText())
+        assertEquals(ticket.requestId, pending.single().requestId)
+        assertEquals(HttpStatusCode.Unauthorized, client.get("/v1/join/pending").status)
+        assertEquals(HttpStatusCode.Unauthorized, post("/join/${ticket.requestId}/allow", "").status)
+        assertEquals(HttpStatusCode.NoContent, post("/join/${ticket.requestId}/challenge", """{"value":"${value().hex()}"}""", token).status)
+        assertEquals(HttpStatusCode.OK, post("/join/reveal", """{"requestId":"${ticket.requestId}","secret":"${ticket.secret}","value":"${own.hex()}"}""").status)
+        assertEquals(HttpStatusCode.NoContent, post("/join/${ticket.requestId}/allow", "", token).status)
+        val joined = syncJson.decodeFromString<AccountJoinStatus>(
+            post("/join/status", """{"requestId":"${ticket.requestId}","secret":"${ticket.secret}"}""").bodyAsText(),
+        )
+        assertEquals("ALLOWED", joined.state)
+        assertEquals(HttpStatusCode.OK, client.get("/v1/me") { bearerAuth(requireNotNull(joined.credential)) }.status)
+
+        // Starting requests is limited per address like pairing; malformed ones count too.
+        val statuses = (1..25).map { post("/join/request", """{"accountNumber":"1"}""").status }
+        assertTrue(HttpStatusCode.TooManyRequests in statuses)
+    }
+}

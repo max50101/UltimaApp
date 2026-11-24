@@ -4,17 +4,51 @@ import app.ultima.protocol.*
 import app.ultima.server.persistence.IdentityRepository
 import app.ultima.server.persistence.PairingRecord
 import app.ultima.server.persistence.ServerDatabase
+import app.ultima.domain.AccountId
+import java.security.SecureRandom
 import java.util.UUID
+
+/**
+ * Creates the device record and its credential once a device is allowed into [accountId], by a
+ * pairing code or by an account-number join. The caller holds the account lock.
+ */
+internal fun admitDevice(
+    repository: IdentityRepository,
+    accountId: UUID,
+    deviceId: UUID,
+    deviceName: String,
+): Pair<DeviceIdentity, String> {
+    val existingAccount = repository.deviceAccount(deviceId)
+    if (existingAccount != null && existingAccount != accountId) {
+        throw ApiFailure(409, "device_account_mismatch", "Pair this workspace with its original account or use a different workspace.")
+    }
+    val credential = opaqueSecret()
+    if (!repository.pairDevice(deviceId, accountId, deviceName, sha256(credential))) {
+        throw ApiFailure(409, "device_account_mismatch", "Device belongs to another account.")
+    }
+    val identity =
+        DeviceIdentity(
+            accountId.toString(),
+            repository.accountName(accountId),
+            deviceId.toString(),
+            deviceName,
+            repository.accountNumber(accountId),
+        )
+    return identity to credential
+}
 
 /** Account and pairing rules. Persistence and HTTP transport are separate adapters. */
 class IdentityService(
     private val database: ServerDatabase,
+    private val random: SecureRandom = SecureRandom(),
     private val now: () -> Long = System::currentTimeMillis,
 ) {
     /** Local CLI only; administrative operations are never registered as HTTP routes. */
     fun bootstrap(name: String): PairingTicket = database.readWrite { session ->
         val accountId = UUID.randomUUID()
-        session.identities.createAccount(accountId, validName(name))
+        val accountName = validName(name)
+        // A taken number is retried; with a billion numbers a second try is already rare.
+        while (!session.identities.createAccount(accountId, accountName, newAccountNumber())) Unit
         ticket(session.identities, accountId, approved = true)
     }
 
@@ -72,21 +106,13 @@ class IdentityService(
         if (!pairing.approved) return@readWrite JoinReply("pending_confirmation")
 
         repository.lockAccount(pairing.accountId)
-        val existingAccount = repository.deviceAccount(deviceId)
-        if (existingAccount != null && existingAccount != pairing.accountId) {
-            throw ApiFailure(409, "device_account_mismatch", "Pair this workspace with its original account or use a different workspace.")
-        }
-        val credential = opaqueSecret()
-        if (!repository.pairDevice(deviceId, pairing.accountId, deviceName, sha256(credential))) {
-            throw ApiFailure(409, "device_account_mismatch", "Device belongs to another account.")
-        }
+        val (identity, credential) = admitDevice(repository, pairing.accountId, deviceId, deviceName)
         repository.consumePairing(pairing.id)
-        JoinReply(
-            "paired",
-            DeviceIdentity(pairing.accountId.toString(), repository.accountName(pairing.accountId), request.deviceId, deviceName),
-            credential,
-        )
+        JoinReply("paired", identity, credential)
     }
+
+    private fun newAccountNumber(): String =
+        random.nextInt(1_000_000_000).toString().padStart(AccountId.LENGTH, '0')
 
     private fun ticket(repository: IdentityRepository, accountId: UUID, approved: Boolean): PairingTicket {
         val id = UUID.randomUUID()

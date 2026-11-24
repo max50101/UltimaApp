@@ -16,5 +16,6 @@ interface DeviceAuthenticator {
 }
 
 interface PairingRateLimiter {
-    fun rateLimit(scope: String, now: Long)
+    /** Throws a 429 [ApiFailure] after [perMinute] attempts within a minute for one [scope]. */
+    fun rateLimit(scope: String, now: Long, perMinute: Int = 20)
 }

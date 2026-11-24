@@ -158,7 +158,7 @@ class TimeServiceTest {
     }
 
     @Test fun migrationRecognizesPriorAuthorityWithoutRewritingEvidence() {
-        val store=store("3");val owner=IdentityService(store).account()
+        val store=store("3");val owner=store.legacyDevice().first
         val active=id();val paused=id();val unclaimed=id()
         val schema=store.transaction(owner) { c ->
             listOf(active,paused,unclaimed).forEach { session ->

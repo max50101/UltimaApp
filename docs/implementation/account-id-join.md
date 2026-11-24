@@ -98,7 +98,7 @@ Rules that must not be relaxed:
 
 ## Implementation status
 
-2026-11-24: step 1 (domain) is implemented. Steps 2 to 8 are not started.
+2026-11-24: step 1 (domain) and step 2 (server) are implemented. Steps 3 to 8 are not started.
 
 Done, in `:shared:domain`:
 
@@ -118,3 +118,34 @@ Deviations from this plan, each with its reason:
 - **SHA-256 is written in Kotlin instead of taken from the platform.** The domain module has no crypto dependency and is meant to be reused by the iOS client; a platform binding would need separate code per platform. It is checked against the FIPS 180-4 test vectors, including the million-character one. It hashes a few hundred bytes per join, so speed does not matter.
 
 Tests: `AccountJoinTest` (standard SHA-256 vectors; check-code vectors computed independently with Python's `hashlib`; leading zeros; a different certificate gives a different code; every input changes the code; commitment and reveal; malformed fingerprint, request ID and values; account ID parsing and display).
+
+### Step 2, server (2026-11-24)
+
+- Migration `V11__account_join.sql`: `account.number`, nine digits, unique, filled for existing accounts; table `account_join`. New accounts get their number from `SecureRandom` in `IdentityService.bootstrap`.
+- `GET /v1/me` and the pairing reply now include `accountNumber` in `DeviceIdentity` (an optional field; older clients ignore it).
+- `AccountJoinService` with `AccountJoinRoutes`:
+
+| Call | Who | Does |
+|---|---|---|
+| `POST /v1/join/request` | new device, no credential, 20 per minute per address | account number, device ID and name, commitment; returns request ID, request secret, expiry |
+| `POST /v1/join/status` | new device with the request secret, 60 per minute per address | state, the approver's value once sent, and on the first call after Allow the identity and credential |
+| `POST /v1/join/reveal` | new device with the request secret, same limit | its value; accepted only after the approver's value |
+| `GET /v1/join/pending` | connected device | live requests of its account with commitment and both values |
+| `POST /v1/join/{id}/challenge` | connected device | its value; once, before the reveal |
+| `POST /v1/join/{id}/allow` | connected device | only after the reveal |
+| `POST /v1/join/{id}/decline` | connected device | ends the request; a real server call now |
+
+- The device record and credential come from the same function as link pairing (`admitDevice`), with the same refusal for a device of another account.
+- The request secret is stored as its SHA-256 and is sent only in bodies. Nothing of the exchange is logged; the restore rehearsal's log scan passes.
+
+Deviations from this plan, each with its reason:
+
+- **Requests are kept by account number, not by account, and the limit of three live requests counts per number.** Counting only real accounts would let anyone find a real number by starting four requests and seeing the fourth refused. The cost: someone who knows a number can occupy its three places for five minutes and make the connected devices show strangers' requests. Decline frees a place.
+- **The server also checks the reveal against the commitment** and ends the request on a mismatch. The approving device must still check it itself; the server check only stops a broken request early.
+- **Separate `GET /v1/join/pending`** instead of extending `/pair/pending`: the two lists carry different fields and the link pairing list stays unchanged for current clients.
+- **The status check is limited to 60 calls a minute per address,** not 20 like `/pair/join`: the new device checks every two seconds, and these calls need the 256-bit request secret, so the limit only protects resources.
+- **Migration tests on older schemas** now create their account directly in SQL (`LegacyFixtures.kt`), because the current `bootstrap` writes the number column that older schemas do not have.
+
+Tests: `AccountJoinServiceTest` (full exchange with both sides computing the same code; one credential only; a number without an account answered exactly like a real one, including the limit and expiry; wrong or missing secret; another account sees and changes nothing; a reveal that does not match ends the request; decline and expiry issue nothing; a device of another account cannot move; malformed input refused; the routes over HTTP, including the per-address limit). The migration test now upgrades every schema from V2 to V10 and checks the account got a number. `./release-checks.sh backend`: 52 server tests and 73 client storage tests, none skipped, and the restore rehearsal pass.
+
+Not done in this step: the false-server test (step 4) needs the client side of step 3.

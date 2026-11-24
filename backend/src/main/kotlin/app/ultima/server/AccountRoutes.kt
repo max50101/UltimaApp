@@ -2,6 +2,7 @@ package app.ultima.server
 
 import app.ultima.server.files.BlobStore
 import app.ultima.server.http.RequestContext
+import app.ultima.server.http.accountJoinRoutes
 import app.ultima.server.http.fileRoutes
 import app.ultima.server.http.fileSharingRoutes
 import app.ultima.server.http.identityRoutes
@@ -37,6 +38,7 @@ fun Application.accountRoutes(store: PgStore, blobs: BlobStore? = null) {
     routing {
         route("/v1") {
             identityRoutes(context, identities, store, terminals::drop)
+            accountJoinRoutes(context, AccountJoinService(store), store)
             terminalRoutes(context, terminals)
             syncRoutes(context, sync)
             timeRoutes(context, time)

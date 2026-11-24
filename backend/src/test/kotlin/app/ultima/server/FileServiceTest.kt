@@ -626,9 +626,8 @@ class FileServiceTest {
     @Test
     fun receiptMigrationPreservesLegacyFilesAndOnlyTrustsPreviouslyReadyRows() {
         val db = database("8")
-        val identity = IdentityService(db)
-        val sender = device(identity)
-        val target = paired(identity, sender)
+        val sender = db.legacyDevice().first
+        val target = db.legacyDevice(sender.accountId, "Laptop").first
         val readyId = id()
         val cancelledId = id()
         val hash = hash(byteArrayOf(1, 2, 3))

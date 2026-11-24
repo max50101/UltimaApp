@@ -10,9 +10,9 @@ import java.sql.Connection
 import java.util.UUID
 
 internal class PgIdentityRepository(private val connection: Connection) : IdentityRepository {
-    override fun createAccount(id: UUID, name: String) {
-        connection.execute("INSERT INTO account(id, name) VALUES (?, ?)", id, name)
-    }
+    override fun createAccount(id: UUID, name: String, number: String): Boolean = connection.execute(
+        "INSERT INTO account(id, name, number) VALUES (?, ?, ?) ON CONFLICT (number) DO NOTHING", id, name, number,
+    ) == 1
 
     override fun lockAccount(id: UUID): Boolean = connection.rows(
         "SELECT id FROM account WHERE id = ? FOR UPDATE", id,
@@ -22,16 +22,24 @@ internal class PgIdentityRepository(private val connection: Connection) : Identi
         "SELECT name FROM account WHERE id = ?", id,
     ) { it.getString(1) }.single()
 
+    override fun accountNumber(id: UUID): String = connection.rows(
+        "SELECT number FROM account WHERE id = ?", id,
+    ) { it.getString(1) }.single()
+
+    override fun accountByNumber(number: String): UUID? = connection.rows(
+        "SELECT id FROM account WHERE number = ?", number,
+    ) { it.getObject(1, UUID::class.java) }.singleOrNull()
+
     override fun identity(principal: Principal): DeviceIdentity = connection.rows(
         """
-        SELECT a.name AS account_name, d.name AS device_name
+        SELECT a.name AS account_name, d.name AS device_name, a.number AS account_number
         FROM account a JOIN device d ON d.account_id = a.id
         WHERE a.id = ? AND d.id = ?
         """.trimIndent(),
         principal.accountId, principal.deviceId,
     ) {
         DeviceIdentity(principal.accountId.toString(), it.getString("account_name"),
-            principal.deviceId.toString(), it.getString("device_name"))
+            principal.deviceId.toString(), it.getString("device_name"), it.getString("account_number"))
     }.single()
 
     override fun devices(accountId: UUID): List<DeviceInfo> = connection.rows(

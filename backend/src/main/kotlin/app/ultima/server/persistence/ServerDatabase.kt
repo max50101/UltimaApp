@@ -19,6 +19,7 @@ interface ServerDatabase {
 
 interface RepositorySession {
     val identities: IdentityRepository
+    val joins: AccountJoinRepository
     val sync: SyncRepository
     val sharing: FileSharingRepository
     val files: FileRepository
