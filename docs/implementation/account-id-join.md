@@ -98,7 +98,7 @@ Rules that must not be relaxed:
 
 ## Implementation status
 
-2026-11-24: step 1 (domain) and step 2 (server) are implemented. 2026-11-25: step 3 (client exchange) and step 4 (false-server test) are implemented. Steps 5 to 8 are not started.
+2026-11-24: step 1 (domain) and step 2 (server) are implemented. 2026-11-25: step 3 (client exchange) and step 4 (false-server test) are implemented, and step 5 (discovery). Steps 6 to 8 are not started.
 
 Done, in `:shared:domain`:
 
@@ -183,4 +183,30 @@ The test is shown to catch the fault it is meant for: with the false server give
 What the tests do not cover, by the nature of the exchange: a user who presses Allow although the codes differ lets the false server in. The prompt (step 6) must make the comparison hard to skip. Equal codes by chance happen once in a million attempts.
 
 Tests: `python3 backend/scripts/test-postgres.py --clients`: 52 server tests and 76 client storage tests, none skipped.
+
+### Step 5, discovery on the desktop (2026-11-25)
+
+Decision: **JmDNS 3.6.4** (`org.jmdns:jmdns`, Apache License 2.0), not the system's command-line tools.
+
+- The system tools are not there to call. On the development machine (Ubuntu) the Avahi daemon runs, but `avahi-browse` and `avahi-publish` are not installed: they come in a separate package. macOS has no Avahi; it has `dns-sd`, whose output is a different text format. Two parsers for two text formats would break silently with a tool update.
+- An announcement must live as long as the application announces. With the tools that is a child process per announcement; Avahi's D-Bus interface keeps a published entry only while the publishing connection stays open, which the command-line D-Bus tools do not do.
+- JmDNS is plain Java, works the same on Linux and macOS, needs no native code and brings only `slf4j-api`, which the application already ships (the resolved version stays 2.0.19). It runs next to the Avahi daemon on the same port.
+- Version 3.6.4 (October 2026) rather than 3.6.5: 3.6.5 was published four weeks ago; 3.6.4 has been out longer. The jar was checked against the SHA-1 Maven Central publishes; it has no NOTICE file, so `THIRD-PARTY-NOTICES.txt` lists it with the Apache 2.0 text already shipped.
+- No other library in the project does DNS-SD.
+
+What is implemented:
+
+- `:shared:domain`, `ServerDiscovery.kt`: the port `ServerDiscovery` (`announce` until cancelled, `browse` for a time) and `ServerAnnouncement`, the shared format: type `_ultima._tcp.local.`, instance `Ultima`, TXT `v=1` and `url=<server address>`. `ServerAnnouncement.accept` is the check every announced address passes: `https://` with a port and no path, on an IPv4 address in 10/8, 172.16/12, 192.168/16 or 169.254/16, or an IPv6 unique local address (fc00::/7); at most 64 characters; returned in one normal form. Host names are refused: whether they stay on the local network cannot be checked.
+- `:platform:desktop`, `LanServerDiscovery`: one JmDNS responder per private IPv4 address of interfaces that are up (not loopback, not VPN point-to-point), opened only while announcing or browsing. Announcing follows address changes (checked every 30 seconds) and withdraws the announcement when it ends. Browsing collects from all addresses in parallel, drops announcements of another format version and returns the distinct accepted addresses.
+- `SqlServerSync.announce(discovery)`: announces while the workspace is connected and unlocked, only an address a new device would accept and only with a pinned certificate, which the approving side needs (step 3). A network failure is retried after a minute and never ends the workspace session. `DesktopSession` runs it next to the other workers.
+
+Deviations from this plan, each with its reason:
+
+- **Only IP addresses are announced.** A workspace connected through a host name (for example `https://server.local:8443`) is not announced; joining from a new device then needs the connection link. The plan asked to accept only private or link-local ranges, which a host name cannot show without resolving it.
+- **IPv6 link-local addresses (fe80::/10) are refused:** they need the name of the local interface, which differs between the two computers.
+- **Browsing is not wired into a screen yet.** The new device's search comes with the screens of step 6, on top of `ServerDiscovery.browse` and `AccountJoining.startJoin`.
+
+Tests: `ServerAnnouncementTest` (accepted private addresses and their normal form; refused: HTTP, missing port, path, query, user, public, loopback and out-of-range addresses, leading zeros, ports 0 and 65536, host names, global, link-local and malformed IPv6, overlong text). `LanServerDiscoveryTest` (on this computer's network through real multicast: an announced server is found once, and forged announcements with a public address, a host name or another format version are dropped; an address a new device would refuse is never announced; skipped on a machine without a private IPv4 address). `./release-checks.sh clients` passes, with the discovery test run, not skipped; `python3 backend/scripts/test-postgres.py --clients`: 52 server and 76 client storage tests, none skipped.
+
+Not verified: discovery between two computers, through a router with client isolation and on macOS (step 8).
 

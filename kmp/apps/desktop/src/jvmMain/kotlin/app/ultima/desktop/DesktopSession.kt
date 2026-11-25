@@ -20,6 +20,8 @@ internal class DesktopSession(
     private val terminalHost: TerminalHost,
     private val terminalSharing: TerminalSharing,
     override val initiallyLocked: Boolean,
+    /** Announces the server on the local network while connected (ADR-032); runs until cancelled. */
+    private val announce: suspend () -> Unit,
 ) : WorkspaceSession {
     override val directory
         get() = resources.directory
@@ -65,6 +67,7 @@ internal class DesktopSession(
                         launch { inbox.run() }
                         launch { files.run() }
                         launch { terminals.run() }
+                        launch { announce() }
                     }
                 }
                 awaitCancellation()

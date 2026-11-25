@@ -4,8 +4,12 @@ import app.cash.sqldelight.db.SqlDriver
 import app.ultima.data.db.UltimaDatabase
 import app.ultima.domain.*
 import app.ultima.protocol.*
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.sync.Mutex
@@ -91,6 +95,31 @@ class SqlServerSync(
         currentToken.map { secret ->
             if (secret == null) null else transferAccount()?.let { it to secret }
         }
+
+    /**
+     * Announces the server address on the local network while this workspace is connected, so a
+     * new device can find it and join by account ID (ADR-032). Only an address a new device would
+     * accept, and only with a pinned certificate, which the approval needs. A failure of the
+     * network is retried and never ends the workspace session.
+     */
+    suspend fun announce(discovery: ServerDiscovery) {
+        terminalAccess
+            .map { access ->
+                access?.first?.connection?.takeIf { it.certificatePin.isNotEmpty() }?.endpoint?.let(ServerAnnouncement::accept)
+            }
+            .distinctUntilChanged()
+            .collectLatest { endpoint ->
+                while (endpoint != null) {
+                    try {
+                        discovery.announce(endpoint)
+                    } catch (cancelled: CancellationException) {
+                        throw cancelled
+                    } catch (_: Exception) {
+                        delay(ANNOUNCE_RETRY_MILLIS)
+                    }
+                }
+            }
+    }
 
     internal suspend fun pairedDevices(): List<PairedDevice> = inbox.devices(transferAccount())
 
@@ -593,4 +622,8 @@ class SqlServerSync(
 
     private fun samePin(first: ServerConnection, second: ServerConnection) =
         first.certificatePin.replace(":", "").lowercase() == second.certificatePin.replace(":", "").lowercase()
+
+    private companion object {
+        const val ANNOUNCE_RETRY_MILLIS = 60_000L
+    }
 }

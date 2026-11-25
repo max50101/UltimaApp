@@ -13,6 +13,7 @@ flyway = "12.0.3"
 postgres = "42.7.10"
 jediterm = "3.76"
 pty4j = "0.14.0"
+jmdns = "3.6.4"
 [plugins]
 kmp = { id = "org.jetbrains.kotlin.multiplatform", version.ref = "kotlin" }
 jvm = { id = "org.jetbrains.kotlin.jvm", version.ref = "kotlin" }
@@ -51,3 +52,5 @@ ktor-client-websockets = { module = "io.ktor:ktor-client-websockets", version.re
 jediterm-core = { module = "org.jetbrains.jediterm:jediterm-core", version.ref = "jediterm" }
 jediterm-ui = { module = "org.jetbrains.jediterm:jediterm-ui", version.ref = "jediterm" }
 pty4j = { module = "org.jetbrains.pty4j:pty4j", version.ref = "pty4j" }
+# Finding the server on the local network (ADR-032): DNS-SD on Linux and macOS without system tools.
+jmdns = { module = "org.jmdns:jmdns", version.ref = "jmdns" }

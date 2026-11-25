@@ -60,6 +60,7 @@ JSpecify annotations                        The JSpecify Authors
 Ktor (client, HTTP, WebSockets, utilities)  JetBrains s.r.o. and contributors
 SQLDelight (runtime, SQLite driver)         Square, Inc.
 SQLite JDBC driver (sqlite-jdbc)            Taro L. Saito and contributors
+JmDNS 3.6.4 (server discovery)             The JmDNS authors and contributors
 
 
 Components under other permissive licences

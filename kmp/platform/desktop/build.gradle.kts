@@ -4,6 +4,8 @@ dependencies {
     implementation(project(":shared:domain")); implementation(libs.coroutines); testImplementation(kotlin("test"))
     // Terminals (ADR-026): PTY sessions and the Swing terminal widget stay inside this module.
     implementation(libs.pty4j); implementation(libs.jediterm.core); implementation(libs.jediterm.ui)
+    // Server discovery (ADR-032).
+    implementation(libs.jmdns)
 }
 
 tasks.withType<org.gradle.api.tasks.testing.Test>().configureEach {

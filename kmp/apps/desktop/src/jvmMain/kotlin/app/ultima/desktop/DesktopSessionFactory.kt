@@ -105,6 +105,7 @@ internal class DesktopSessionFactory : WorkspaceSessionFactory {
             terminalHost,
             terminalSharing,
             locked,
+            { sync.announce(LanServerDiscovery()) },
         )
     }
 }
