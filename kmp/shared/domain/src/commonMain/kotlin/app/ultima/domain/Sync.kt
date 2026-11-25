@@ -9,7 +9,9 @@ data class PairRequest(val id: String, val deviceName: String)
 data class ServerStatus(val account: LinkedAccount? = null, val connected: Boolean = false, val pending: Int = 0,
     val conflicts: List<TaskSyncConflict> = emptyList(), val lastSync: Long? = null,
     val devices: List<PairedDevice> = emptyList(), val requests: List<PairRequest> = emptyList(),
-    val locked: Boolean = false, val recovering: Boolean = false, val reminderNotices: List<String> = emptyList(), val workspaceVersion: Long = 0, val time: SyncedTime? = null, val message: String = "Tasks are saved locally. Connect a server to synchronize them.")
+    val locked: Boolean = false, val recovering: Boolean = false, val reminderNotices: List<String> = emptyList(), val workspaceVersion: Long = 0, val time: SyncedTime? = null, val message: String = "Tasks are saved locally. Connect a server to synchronize them.",
+    /** The account's number for joining by account ID (ADR-032); null when not connected or from an older server. */
+    val accountNumber: AccountId? = null)
 class SyncFailure(message: String) : Exception(message)
 interface CredentialStore {
     suspend fun read(key: String): String?

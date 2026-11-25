@@ -173,4 +173,137 @@ class ServerPresenterTest {
         until("expires") { presenter.state.value.pairingLink == null }
         loop.cancelAndJoin()
     }
+
+    private class Joining : AccountJoining {
+        val started = mutableListOf<Pair<String, AccountId>>()
+        var progress = JoinProgress(JoinRequestState.WAITING_FOR_APPROVER, Long.MAX_VALUE)
+        var failure: Exception? = null
+        var cancelled = 0
+        var requests = emptyList<JoinApproval>()
+        val allowed = mutableListOf<String>()
+        val declined = mutableListOf<String>()
+
+        override suspend fun startJoin(
+            endpoint: String,
+            accountId: AccountId,
+            deviceName: String,
+            linkGuest: Boolean,
+            sessionOnly: Boolean,
+        ): JoinProgress {
+            started += endpoint to accountId
+            return JoinProgress(JoinRequestState.WAITING_FOR_APPROVER, Long.MAX_VALUE)
+        }
+
+        override suspend fun advanceJoin(): JoinProgress {
+            failure?.let { throw it }
+            return progress
+        }
+
+        override suspend fun cancelJoin() {
+            cancelled++
+        }
+
+        override suspend fun joinRequests() = requests
+
+        override suspend fun allowJoin(id: String) {
+            allowed += id
+            requests = emptyList()
+        }
+
+        override suspend fun declineJoin(id: String) {
+            declined += id
+            requests = emptyList()
+        }
+    }
+
+    private class Discovery(var found: List<String>) : ServerDiscovery {
+        override suspend fun announce(endpoint: String) = awaitCancellation()
+
+        override suspend fun browse(millis: Long) = found
+    }
+
+    @Test
+    fun aNewDeviceFindsTheServerJoinsByAccountIdAndShowsTheCodeUntilAllowed() = runBlocking {
+        val sync = Sync()
+        val joining = Joining()
+        val discovery = Discovery(listOf("https://192.168.0.100:8443"))
+        val presenter = ServerPresenter(sync, {}, { 0 }, joining = joining, discovery = discovery)
+        assertTrue(presenter.state.value.joinAvailable)
+        assertFalse(ServerPresenter(sync, {}, { 0 }).state.value.joinAvailable)
+        val loop = launch(Dispatchers.Default) { presenter.run() }
+
+        presenter.handle(ServerIntent.FindServers)
+        assertEquals(JoinView(JoinStage.ENTER, listOf("https://192.168.0.100:8443")), presenter.state.value.join)
+
+        // A mistyped ID never reaches the server.
+        presenter.handle(ServerIntent.StartJoin("https://192.168.0.100:8443", "48211903", "Mac", true, false))
+        assertContains(presenter.state.value.error.orEmpty(), "nine digits")
+        assertTrue(joining.started.isEmpty())
+        assertEquals(JoinStage.ENTER, presenter.state.value.join?.stage)
+
+        presenter.handle(ServerIntent.StartJoin("https://192.168.0.100:8443", "482 119-034", "Mac", true, false))
+        assertEquals("https://192.168.0.100:8443" to AccountId("482119034"), joining.started.single())
+        assertEquals(JoinStage.WAITING, presenter.state.value.join?.stage)
+        assertNull(presenter.state.value.error)
+
+        joining.progress = JoinProgress(JoinRequestState.READY_TO_COMPARE, Long.MAX_VALUE, "048213")
+        until("shows the code by itself") { presenter.state.value.join?.code == "048213" }
+        assertEquals(JoinStage.COMPARE, presenter.state.value.join?.stage)
+
+        joining.progress = JoinProgress(JoinRequestState.ALLOWED, Long.MAX_VALUE, "048213")
+        until("joins by itself") { presenter.state.value.join == null }
+        assertNull(presenter.state.value.error)
+
+        // Declined on the other device: the code is gone and the user can try again.
+        presenter.handle(ServerIntent.FindServers)
+        presenter.handle(ServerIntent.StartJoin("https://192.168.0.100:8443", "482119034", "Mac", true, false))
+        joining.progress = JoinProgress(JoinRequestState.DECLINED, Long.MAX_VALUE)
+        until("ends declined") { presenter.state.value.join?.stage == JoinStage.DECLINED }
+        assertNull(presenter.state.value.join?.code)
+
+        // A failure of the exchange itself ends it with its reason.
+        presenter.handle(ServerIntent.FindServers)
+        presenter.handle(ServerIntent.StartJoin("https://192.168.0.100:8443", "482119034", "Mac", true, false))
+        joining.failure = SyncFailure("The answer of the other device changed. Start joining again.")
+        until("ends failed") { presenter.state.value.join?.stage == JoinStage.FAILED }
+        assertContains(presenter.state.value.error.orEmpty(), "changed")
+
+        // Nothing found on the network: the form opens without servers, for a typed address.
+        discovery.found = emptyList()
+        presenter.handle(ServerIntent.FindServers)
+        assertEquals(JoinView(JoinStage.ENTER), presenter.state.value.join)
+        presenter.handle(ServerIntent.CancelJoin)
+        assertNull(presenter.state.value.join)
+        assertEquals(1, joining.cancelled)
+        loop.cancelAndJoin()
+    }
+
+    @Test
+    fun aConnectedDeviceSeesJoinRequestsByItselfAndAllowsOrDeclinesThem() = runBlocking {
+        val connection = ServerConnection("https://192.168.0.100:8443", "cd".repeat(32))
+        val sync = Sync().apply { account = LinkedAccount(connection, "a", "Personal", "d", "Desktop") }
+        val joining = Joining()
+        val presenter = ServerPresenter(sync, {}, { 0 }, joining = joining)
+        val loop = launch(Dispatchers.Default) { presenter.run() }
+        until("connected") { presenter.state.value.status.connected }
+
+        joining.requests =
+            listOf(
+                JoinApproval("j1", "Mac", JoinRequestState.READY_TO_COMPARE, Long.MAX_VALUE, "048213"),
+                JoinApproval("j0", "Old", JoinRequestState.EXPIRED, 0),
+            )
+        until("request appears by itself") { presenter.state.value.joinApprovals.isNotEmpty() }
+        // Finished requests are not offered.
+        assertEquals(listOf("j1"), presenter.state.value.joinApprovals.map { it.id })
+        presenter.handle(ServerIntent.AllowJoin("j1"))
+        assertEquals(listOf("j1"), joining.allowed)
+        assertTrue(presenter.state.value.joinApprovals.isEmpty())
+
+        joining.requests = listOf(JoinApproval("j2", "Stranger", JoinRequestState.WAITING_FOR_REVEAL, Long.MAX_VALUE))
+        until("second request appears") { presenter.state.value.joinApprovals.isNotEmpty() }
+        presenter.handle(ServerIntent.DeclineJoin("j2"))
+        assertEquals(listOf("j2"), joining.declined)
+        assertTrue(presenter.state.value.joinApprovals.isEmpty())
+        loop.cancelAndJoin()
+    }
 }

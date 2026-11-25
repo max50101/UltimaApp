@@ -32,6 +32,52 @@ class ServerUiTest {
         assertTrue(intent.sessionOnly)
         assertEquals("private-code", intent.code)
     }
+    @org.junit.Test(timeout = 30000) fun aNewDeviceJoinsByAccountIdOnTheServerItFound() = runDesktopComposeUiTest(width = 1100, height = 1300) {
+        val events = mutableListOf<ServerIntent>()
+        var state by mutableStateOf(ServerState(joinAvailable = true, defaultDeviceName = "Mac"))
+        setContent { MaterialTheme { ServerScreen(state, events::add) } }
+        // The search starts by itself; the link form stays as the alternative.
+        assertEquals(listOf<ServerIntent>(ServerIntent.FindServers), events)
+        onNodeWithText("Or connect with a link").performScrollTo().assertIsDisplayed()
+        state = state.copy(join = JoinView(JoinStage.ENTER, listOf("https://192.168.0.100:8443")))
+        onNodeWithText("Server found: https://192.168.0.100:8443").performScrollTo().assertIsDisplayed()
+        onNodeWithTag("account-id").performTextInput("482 119 034")
+        // Linking the local records stays an explicit choice.
+        onNodeWithText("Join").performScrollTo().assertIsNotEnabled()
+        onNode(hasText("Link this workspace and its existing local records to this account") and hasAnyAncestor(hasTestTag("account-join"))).performScrollTo().performClick()
+        onNodeWithText("Join").performScrollTo().performClick()
+        assertEquals(
+            ServerIntent.StartJoin("https://192.168.0.100:8443", "482 119 034", "Mac", true, false),
+            events.filterIsInstance<ServerIntent.StartJoin>().single(),
+        )
+        state = state.copy(join = JoinView(JoinStage.COMPARE, code = "048213"))
+        onNodeWithTag("join-code").performScrollTo().assertTextEquals("048 213")
+        File("build/reports/screens-account-join.png").apply { parentFile.mkdirs(); writeBytes(Image.makeFromBitmap(onRoot().captureToImage().asSkiaBitmap()).encodeToData()!!.bytes) }
+    }
+    @org.junit.Test(timeout = 30000) fun allowNeedsTheCodeAndTheUsersComparison() = runDesktopComposeUiTest(width = 1100, height = 900) {
+        val events = mutableListOf<ServerIntent>()
+        var request by mutableStateOf(JoinApproval("j1", "Mac", JoinRequestState.WAITING_FOR_REVEAL, Long.MAX_VALUE))
+        setContent { MaterialTheme { JoinApprovalDialog(request, ServerState(), events::add) } }
+        onNodeWithText("Allow Mac to join?").assertIsDisplayed()
+        onNodeWithText("Allow").assertIsNotEnabled()
+        request = request.copy(state = JoinRequestState.READY_TO_COMPARE, code = "048213")
+        onNodeWithTag("approval-code").assertTextEquals("048 213")
+        onNodeWithText("Allow").assertIsNotEnabled()
+        onNodeWithText("Mac shows the same code").performClick()
+        onNodeWithText("Allow").performClick()
+        onNodeWithText("Decline").performClick()
+        assertEquals(listOf(ServerIntent.AllowJoin("j1"), ServerIntent.DeclineJoin("j1")), events)
+        File("build/reports/screens-join-approval.png").apply { parentFile.mkdirs(); writeBytes(Image.makeFromBitmap(onNodeWithTag("join-approval").captureToImage().asSkiaBitmap()).encodeToData()!!.bytes) }
+    }
+    @org.junit.Test(timeout = 30000) fun aConnectedDeviceShowsItsAccountId() = runDesktopComposeUiTest(width = 1100, height = 900) {
+        val account = LinkedAccount(ServerConnection("https://192.168.0.100:8443"), "a", "Personal", "desktop", "Desktop")
+        val state = ServerState(ServerStatus(account, connected = true, accountNumber = AccountId("482119034")), joinAvailable = true)
+        setContent { MaterialTheme { ServerScreen(state) {} } }
+        onNodeWithText("482 119 034").assertIsDisplayed()
+        onNodeWithText("Copy").assertIsDisplayed()
+        // A connected workspace offers no join form.
+        onNodeWithTag("account-join").assertDoesNotExist()
+    }
     @org.junit.Test(timeout = 30000) fun conflictsExposeFullDraftAndDeletionRequiresCopy() = runDesktopComposeUiTest(width = 1200, height = 900) {
         val events = mutableListOf<ServerIntent>()
         val conflict = TaskSyncConflict("task", "Local", "Remote", true, "This task changed on another device. Your draft is preserved.", TaskDraft("Local", "Unsynced notes"), TaskDraft("Remote", "Server notes"))

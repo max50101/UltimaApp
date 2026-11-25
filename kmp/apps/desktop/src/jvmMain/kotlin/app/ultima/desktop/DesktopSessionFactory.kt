@@ -69,6 +69,7 @@ internal class DesktopSessionFactory : WorkspaceSessionFactory {
                 clock,
                 joinRandom = { size -> ByteArray(size).also(java.security.SecureRandom()::nextBytes) },
             )
+        val discovery = LanServerDiscovery()
         val server =
             ServerPresenter(
                 sync,
@@ -80,6 +81,8 @@ internal class DesktopSessionFactory : WorkspaceSessionFactory {
                 System::currentTimeMillis,
                 calendar::display,
                 hostName(),
+                joining = sync,
+                discovery = discovery,
             )
         val locked = queries.locked().executeAsOne() != 0L
         val terminalHost = PtyTerminalHost()
@@ -105,7 +108,7 @@ internal class DesktopSessionFactory : WorkspaceSessionFactory {
             terminalHost,
             terminalSharing,
             locked,
-            { sync.announce(LanServerDiscovery()) },
+            { sync.announce(discovery) },
         )
     }
 }

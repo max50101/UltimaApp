@@ -141,6 +141,8 @@ fun DesktopWorkspaceScreen(
                     }
                 }
             if (!locked)
+                server.joinApprovals.firstOrNull()?.let { JoinApprovalDialog(it, server, onServer) }
+            if (!locked)
                 activity.reminderEditor?.let {
                     ReminderDialog(it, activity, onActivity, server, onServer)
                 }

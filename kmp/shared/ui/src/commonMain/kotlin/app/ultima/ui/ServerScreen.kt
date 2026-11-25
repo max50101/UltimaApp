@@ -86,6 +86,7 @@ fun ServerScreen(state: ServerState, onIntent: (ServerIntent) -> Unit) {
                             modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite },
                         )
                     }
+                    state.status.accountNumber?.let { number -> AccountNumberRow(number.display) }
                     linked?.let {
                         ScreenNote("Account: ${it.accountName} · This device: ${it.deviceName}")
                         SelectionContainer {
@@ -101,7 +102,7 @@ fun ServerScreen(state: ServerState, onIntent: (ServerIntent) -> Unit) {
             if (state.status.locked && linked != null)
                 item {
                     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                        SelectionContainer { Text("Account ID: ${linked.accountId}") }
+                        SelectionContainer { Text("Account UUID: ${linked.accountId}") }
                         ScreenCallout(
                             "Pair again using another paired device. If none remains, the server operator can run recover-pairing with this account ID on the server."
                         )
@@ -122,6 +123,8 @@ fun ServerScreen(state: ServerState, onIntent: (ServerIntent) -> Unit) {
                 TaskConflictCard(conflict, state.busy, onIntent)
             }
             if (state.status.time != null) item { AccountTimePanel(state, onIntent) }
+            if (!state.status.connected && linked == null && state.joinAvailable)
+                item { AccountJoinCard(state, onIntent) }
             if (!state.status.connected) item { ServerPairingForm(state, pairing, onIntent) }
             if (state.status.connected)
                 item {
@@ -275,6 +278,32 @@ fun ServerScreen(state: ServerState, onIntent: (ServerIntent) -> Unit) {
             )
         }
     }
+}
+
+/** The number a new device types to join this account (ADR-032); not a secret. */
+@Composable
+private fun AccountNumberRow(number: String) {
+    @Suppress("DEPRECATION") val clipboard = LocalClipboardManager.current
+    var copied by remember(number) { mutableStateOf(false) }
+    Row(
+        Modifier.testTag("account-number"),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(12.dp),
+    ) {
+        Text("Account ID", color = WorkspaceStyle.muted)
+        SelectionContainer {
+            Text(number, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
+        }
+        TextButton(
+            onClick = {
+                clipboard.setText(AnnotatedString(number))
+                copied = true
+            }
+        ) {
+            Text(if (copied) "Copied" else "Copy")
+        }
+    }
+    ScreenNote("To add a device, choose Join my account on it and type this ID. You then compare a code on both devices.")
 }
 
 /**
