@@ -25,6 +25,10 @@ import kotlinx.coroutines.launch
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 
+/** SHA-256 of a certificate as 64 lowercase hexadecimal digits, the form pins are kept in. */
+private fun fingerprint(certificate: X509Certificate) =
+    MessageDigest.getInstance("SHA-256").digest(certificate.encoded).joinToString("") { "%02x".format(it) }
+
 /** Pinning is explicit trust of the leaf certificate, with expiry and hostname checks retained. */
 class DesktopSyncTransport(
     /** Terminal stream keep-alive; a peer silent for twice this long counts as lost. */
@@ -36,7 +40,8 @@ class DesktopSyncTransport(
     }
     private val clients = mutableMapOf<ServerConnection, HttpClient>()
 
-    private fun client(connection: ServerConnection): Pair<String, HttpClient> {
+    /** Checks [connection] and returns its origin without a trailing slash. */
+    private fun origin(connection: ServerConnection): String {
         val uri =
             try {
                 URI(connection.endpoint)
@@ -59,37 +64,49 @@ class DesktopSyncTransport(
             throw SyncFailure(
                 "HTTPS is required. HTTP development mode permits only literal loopback addresses."
             )
-        val pin = connection.certificatePin.replace(":", "").lowercase()
+        val pin = pin(connection)
         if (pin.isNotEmpty() && !Regex("[0-9a-f]{64}").matches(pin))
             throw SyncFailure("Certificate fingerprint must be 64 hexadecimal SHA-256 characters.")
+        return connection.endpoint.trimEnd('/')
+    }
+
+    private fun pin(connection: ServerConnection) =
+        connection.certificatePin.replace(":", "").lowercase()
+
+    private fun client(connection: ServerConnection): Pair<String, HttpClient> {
+        val origin = origin(connection)
+        val pin = pin(connection)
         val client =
             clients.getOrPut(connection) {
-                HttpClient(Java) {
-                    followRedirects = false
-                    install(HttpTimeout) {
-                        requestTimeoutMillis = 15_000
-                        connectTimeoutMillis = 5_000
-                    }
-                    // Terminal stream only; measured not to be cut by the request timeout.
-                    // The ping lets this side notice a dead network (sleep, Wi-Fi drop) by itself.
-                    install(WebSockets) { pingIntervalMillis = pingMillis }
-                    engine {
-                        config {
-                            sslParameters(
-                                SSLParameters().apply { endpointIdentificationAlgorithm = "HTTPS" }
-                            )
-                            if (pin.isNotEmpty())
-                                sslContext(
-                                    SSLContext.getInstance("TLS").apply {
-                                        init(null, arrayOf(pinnedTrust(pin)), null)
-                                    }
-                                )
-                        }
-                    }
+                newClient(if (pin.isEmpty()) null else pinnedTrust(pin))
+            }
+        return origin to client
+    }
+
+    private fun newClient(trust: X509TrustManager?): HttpClient =
+        HttpClient(Java) {
+            followRedirects = false
+            install(HttpTimeout) {
+                requestTimeoutMillis = 15_000
+                connectTimeoutMillis = 5_000
+            }
+            // Terminal stream only; measured not to be cut by the request timeout.
+            // The ping lets this side notice a dead network (sleep, Wi-Fi drop) by itself.
+            install(WebSockets) { pingIntervalMillis = pingMillis }
+            engine {
+                config {
+                    sslParameters(
+                        SSLParameters().apply { endpointIdentificationAlgorithm = "HTTPS" }
+                    )
+                    if (trust != null)
+                        sslContext(
+                            SSLContext.getInstance("TLS").apply {
+                                init(null, arrayOf(trust), null)
+                            }
+                        )
                 }
             }
-        return connection.endpoint.trimEnd('/') to client
-    }
+        }
 
     private fun pinnedTrust(pin: String): X509TrustManager =
         object : X509TrustManager {
@@ -102,13 +119,33 @@ class DesktopSyncTransport(
             override fun checkServerTrusted(chain: Array<X509Certificate>, authType: String) {
                 val leaf = chain.firstOrNull() ?: throw CertificateException("Missing certificate")
                 leaf.checkValidity()
-                val actual =
-                    MessageDigest.getInstance("SHA-256").digest(leaf.encoded).joinToString("") {
-                        "%02x".format(it)
-                    }
-                if (actual != pin) throw CertificateException("Certificate fingerprint mismatch")
+                if (fingerprint(leaf) != pin) throw CertificateException("Certificate fingerprint mismatch")
             }
         }
+
+    /**
+     * Accepts any unexpired leaf certificate and remembers its fingerprint (ADR-032). Hostname
+     * checks stay on, as with pinning. Used only for the one join request, on its own client.
+     */
+    private class RecordingTrust : X509TrustManager {
+        @Volatile var fingerprint: String? = null
+
+        override fun getAcceptedIssuers(): Array<X509Certificate> = emptyArray()
+
+        override fun checkClientTrusted(chain: Array<X509Certificate>, authType: String) {
+            throw CertificateException("Client certificates unsupported")
+        }
+
+        override fun checkServerTrusted(chain: Array<X509Certificate>, authType: String) {
+            val leaf = chain.firstOrNull() ?: throw CertificateException("Missing certificate")
+            leaf.checkValidity()
+            val seen = fingerprint(leaf)
+            val earlier = fingerprint
+            if (earlier != null && earlier != seen)
+                throw CertificateException("Certificate changed during the join request")
+            fingerprint = seen
+        }
+    }
 
     private suspend inline fun <reified T> request(
         c: ServerConnection,
@@ -117,8 +154,17 @@ class DesktopSyncTransport(
         body: String? = null,
     ): T {
         val (origin, client) = client(c)
+        return send(client, origin + path, token, body)
+    }
+
+    private suspend inline fun <reified T> send(
+        client: HttpClient,
+        url: String,
+        token: String?,
+        body: String?,
+    ): T {
         return client
-            .prepareRequest(origin + path) {
+            .prepareRequest(url) {
                 method = if (body == null) HttpMethod.Get else HttpMethod.Post
                 if (token != null) bearerAuth(token)
                 if (body != null) {
@@ -388,6 +434,45 @@ class DesktopSyncTransport(
 
     override suspend fun revoke(connection: ServerConnection, token: String, id: String) =
         request<Unit>(connection, token, "/v1/devices/${safeId(id)}/revoke", "{}")
+
+    override suspend fun requestAccountJoin(endpoint: String, request: AccountJoinRequest): RecordedJoin {
+        val connection = ServerConnection(endpoint)
+        val origin = origin(connection)
+        if (!origin.startsWith("https://"))
+            throw SyncFailure("Joining by account ID needs an HTTPS server address.")
+        val trust = RecordingTrust()
+        val client = newClient(trust)
+        try {
+            val ticket =
+                send<AccountJoinTicket>(client, "$origin/v1/join/request", null, json.encodeToString(request))
+            val seen = trust.fingerprint ?: throw SyncFailure("The server presented no certificate.")
+            return RecordedJoin(seen, ticket)
+        } finally {
+            client.close()
+        }
+    }
+
+    override suspend fun accountJoinStatus(connection: ServerConnection, poll: AccountJoinPoll) =
+        request<AccountJoinStatus>(connection, null, "/v1/join/status", json.encodeToString(poll))
+
+    override suspend fun revealAccountJoin(connection: ServerConnection, reveal: AccountJoinReveal) =
+        request<AccountJoinStatus>(connection, null, "/v1/join/reveal", json.encodeToString(reveal))
+
+    override suspend fun accountJoinPending(connection: ServerConnection, token: String) =
+        request<List<AccountJoinPending>>(connection, token, "/v1/join/pending")
+
+    override suspend fun challengeAccountJoin(
+        connection: ServerConnection,
+        token: String,
+        id: String,
+        challenge: AccountJoinChallenge,
+    ) = request<Unit>(connection, token, "/v1/join/${safeId(id)}/challenge", json.encodeToString(challenge))
+
+    override suspend fun allowAccountJoin(connection: ServerConnection, token: String, id: String) =
+        request<Unit>(connection, token, "/v1/join/${safeId(id)}/allow", "{}")
+
+    override suspend fun declineAccountJoin(connection: ServerConnection, token: String, id: String) =
+        request<Unit>(connection, token, "/v1/join/${safeId(id)}/decline", "{}")
 
     private fun safeId(value: String): String = java.util.UUID.fromString(value).toString()
 

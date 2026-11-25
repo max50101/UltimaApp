@@ -67,6 +67,7 @@ internal class DesktopSessionFactory : WorkspaceSessionFactory {
                 LinuxCredentials(),
                 System::currentTimeMillis,
                 clock,
+                joinRandom = { size -> ByteArray(size).also(java.security.SecureRandom()::nextBytes) },
             )
         val server =
             ServerPresenter(

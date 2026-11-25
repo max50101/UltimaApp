@@ -98,7 +98,7 @@ Rules that must not be relaxed:
 
 ## Implementation status
 
-2026-11-24: step 1 (domain) and step 2 (server) are implemented. Steps 3 to 8 are not started.
+2026-11-24: step 1 (domain) and step 2 (server) are implemented. 2026-11-25: step 3 (client exchange) is implemented. Steps 4 to 8 are not started.
 
 Done, in `:shared:domain`:
 
@@ -149,3 +149,25 @@ Deviations from this plan, each with its reason:
 Tests: `AccountJoinServiceTest` (full exchange with both sides computing the same code; one credential only; a number without an account answered exactly like a real one, including the limit and expiry; wrong or missing secret; another account sees and changes nothing; a reveal that does not match ends the request; decline and expiry issue nothing; a device of another account cannot move; malformed input refused; the routes over HTTP, including the per-address limit). The migration test now upgrades every schema from V2 to V10 and checks the account got a number. `./release-checks.sh backend`: 52 server tests and 73 client storage tests, none skipped, and the restore rehearsal pass.
 
 Not done in this step: the false-server test (step 4) needs the client side of step 3.
+
+### Step 3, client exchange (2026-11-25)
+
+- `SyncTransport` has the seven join calls. `DesktopSyncTransport.requestAccountJoin` is the only call that accepts a certificate it does not trust yet: it runs on its own short-lived client, accepts any unexpired leaf certificate, keeps the hostname check and returns the SHA-256 of the certificate with the ticket. Every later call of the request pins that fingerprint, so the whole exchange runs against one certificate. Plain HTTP is refused, because there is no certificate to put into the code.
+- `AccountJoinExchange` (`:shared:data`) holds the order for both sides:
+  - new device: commitment first; reveal only after it holds the approving device's value; the code from the recorded certificate; it refuses an approving value that changes, and an identity for another device or account number;
+  - approving device: answers each new request with its own value once, keeps it in memory, checks the reveal against the commitment and its own value itself, computes the code from the certificate it pins, and refuses Allow for any request whose code it did not compute. A reveal that does not fit is declined from this device as well.
+- `SqlServerSync` implements the new domain interface `AccountJoining` (`startJoin`, `advanceJoin`, `cancelJoin`, `joinRequests`, `allowJoin`, `declineJoin`). The credential is saved and the workspace linked by the same code as link pairing (`admit`, extracted from `pair`), with the same consent to link local records. The workspace then pins the certificate the request was sent over.
+- The desktop application passes `SecureRandom` for the values (`joinRandom`).
+
+Deviations from this plan, each with its reason:
+
+- **The protocol state machine is in `:shared:data`, not `:shared:presentation`.** The order of the exchange is the security of the feature and belongs next to the transport, where it is tested against the real server. The screen states (searching, enter ID, waiting, compare, joined, failed) need discovery and the screens and come with steps 5 and 6, on top of `AccountJoining`.
+- **Random bytes are passed to `SqlServerSync`** (`joinRandom`) instead of an `expect` function: the data module has no secure random source in common code, and the optional iOS targets would need their own one now. Without it, joining by account ID says it is unavailable.
+- **The approving device needs a pinned certificate.** It has no other fingerprint to put into the code. Every workspace linked by a link or by this join has one; a later public server with a CA certificate (ADR-031) must also provide its fingerprint.
+- **With several connected devices, the first to answer is the one that shows the code.** The others list the request without a code and can only decline it. The values live only in memory: after a restart of either device the attempt must start again.
+- **A credential that could not be saved** (keyring locked) is kept in memory, as with link pairing; starting the join again with session-only credentials uses it instead of asking the server again.
+
+Tests: `AccountJoinFlowTest` (`:shared:data`, real server over TLS with a self-signed certificate for `localhost`, two and three clients): nothing is sent without consent to link local records; plain HTTP refused; no reveal before the answer; Allow refused before the approving device computed the code; both devices show the same six digits; after Allow the new device is connected, in the same account and pins the certificate; the credential is collected once; a declined request ends and issues nothing; a number without an account waits and never shows up on the connected device; cancel forgets the attempt. `python3 backend/scripts/test-postgres.py --clients`: 52 server tests and 74 client storage tests, none skipped. `./release-checks.sh clients` passes.
+
+Not done in this step: the false-server test (step 4), discovery (step 5), screens (step 6).
+

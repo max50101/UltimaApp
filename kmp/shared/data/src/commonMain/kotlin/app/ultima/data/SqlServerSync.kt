@@ -25,7 +25,9 @@ class SqlServerSync(
     private val credentials: CredentialStore,
     private val now: () -> Long,
     timerClock: TimerClock? = null,
-) : ServerSync, InboxRepository {
+    /** Secure random bytes for joining by account ID; without it that join is unavailable. */
+    joinRandom: ((Int) -> ByteArray)? = null,
+) : ServerSync, InboxRepository, AccountJoining {
     private val database = UltimaDatabase(driver)
     private val inbox = SqlInbox(database, dispatcher, transport, now)
     private val q = database.syncQueries
@@ -47,6 +49,7 @@ class SqlServerSync(
     private val taskTransport = TaskSyncTransport(database, dispatcher, transport, taskSync)
     private val timeSync = timerClock?.let { SqlTimeSync(driver, dispatcher, transport, it) }
     private val gate = Mutex()
+    private val joins = joinRandom?.let { AccountJoinExchange(transport, it) }
     private val json = Json {
         encodeDefaults = true
         ignoreUnknownKeys = true
@@ -227,6 +230,20 @@ class SqlServerSync(
                 "Waiting for approval on your other device."
             return@withLock false
         }
+        admit(connection, previous, device, reply, sessionOnly)
+    }
+
+    /**
+     * Saves a credential the server issued and links the workspace to the account. Shared by link
+     * pairing and account join. Runs inside the gate.
+     */
+    private suspend fun admit(
+        connection: ServerConnection,
+        previous: LinkedAccount?,
+        device: String,
+        reply: JoinReply,
+        sessionOnly: Boolean,
+    ): Boolean {
         val identity = reply.identity ?: throw SyncFailure("Server omitted the paired identity.")
         val secret = reply.credential ?: throw SyncFailure("Server omitted the device credential.")
         if (
@@ -300,7 +317,7 @@ class SqlServerSync(
                 "Connected for this app session only. Re-pair after reopening. Account tasks, time and reminders synchronize when connected."
             else
                 "Connected using OS credential storage. Account tasks, time and reminders synchronize when connected."
-        true
+        return true
     }
 
     override suspend fun disconnect() = gate.withLock {
@@ -510,4 +527,70 @@ class SqlServerSync(
         transport.devices(a.connection, t).map { PairedDevice(it.id, it.name, it.revoked) } to
             transport.pending(a.connection, t).map { PairRequest(it.id, it.deviceName) }
     }
+
+    private fun joins() =
+        joins ?: throw SyncFailure("Joining by account ID is unavailable in this runtime.")
+
+    override suspend fun startJoin(
+        endpoint: String,
+        accountId: AccountId,
+        deviceName: String,
+        linkGuest: Boolean,
+        sessionOnly: Boolean,
+    ): JoinProgress = gate.withLock {
+        val previous = db { binding() }
+        if (previous == null && !linkGuest)
+            throw SyncFailure("Confirm linking this workspace and its local records before joining.")
+        if (previous != null && previous.connection.endpoint.trimEnd('/') != endpoint.trim().trimEnd('/'))
+            throw SyncFailure(
+                "This workspace is linked to another server configuration. Open a separate workspace for another server."
+            )
+        val device = db { database.localDevice() }
+        val pending = grant
+        if (pending != null) {
+            // The credential was issued, but saving it failed; it is issued only once, so it is
+            // used again here, like pressing Pair again after a pairing was redeemed.
+            if (pending.first.endpoint.trimEnd('/') != endpoint.trim().trimEnd('/'))
+                throw SyncFailure("Finish saving the pending pairing credential first.")
+            admit(pending.first, previous, device, pending.second, sessionOnly)
+            return@withLock JoinProgress(JoinRequestState.ALLOWED, now())
+        }
+        joins().start(endpoint, accountId, device, deviceName, sessionOnly).also {
+            message = "Waiting for a connected device of this account to answer."
+        }
+    }
+
+    override suspend fun advanceJoin(): JoinProgress = gate.withLock {
+        val (progress, admission) = joins().advance()
+        if (admission != null) {
+            val previous = db { binding() }
+            if (previous != null && !samePin(previous.connection, admission.connection))
+                throw SyncFailure(
+                    "The server presented a different certificate than the one this workspace trusts. Joining stopped."
+                )
+            val device = db { database.localDevice() }
+            admit(previous?.connection ?: admission.connection, previous, device, admission.reply, admission.sessionOnly)
+        }
+        progress
+    }
+
+    override suspend fun cancelJoin() = gate.withLock { joins().cancel() }
+
+    override suspend fun joinRequests(): List<JoinApproval> = gate.withLock {
+        val (a, t) = connected()
+        joins().requests(a, t)
+    }
+
+    override suspend fun allowJoin(id: String) = gate.withLock {
+        val (a, t) = connected()
+        joins().allow(a, t, id)
+    }
+
+    override suspend fun declineJoin(id: String) = gate.withLock {
+        val (a, t) = connected()
+        joins().decline(a, t, id)
+    }
+
+    private fun samePin(first: ServerConnection, second: ServerConnection) =
+        first.certificatePin.replace(":", "").lowercase() == second.certificatePin.replace(":", "").lowercase()
 }

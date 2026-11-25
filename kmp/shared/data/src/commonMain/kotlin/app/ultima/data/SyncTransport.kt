@@ -172,6 +172,36 @@ interface SyncTransport {
     suspend fun revoke(connection: ServerConnection, token: String, id: String)
 
     /**
+     * Account join (ADR-032), new device. The one call that accepts a certificate it does not trust
+     * yet: it records the SHA-256 of the leaf certificate it was shown and returns it with the
+     * ticket. Every later call of the request pins that fingerprint. HTTPS only.
+     */
+    suspend fun requestAccountJoin(endpoint: String, request: AccountJoinRequest): RecordedJoin =
+        throw TransportFailure(501, "join_unavailable")
+
+    suspend fun accountJoinStatus(connection: ServerConnection, poll: AccountJoinPoll): AccountJoinStatus =
+        throw TransportFailure(501, "join_unavailable")
+
+    suspend fun revealAccountJoin(connection: ServerConnection, reveal: AccountJoinReveal): AccountJoinStatus =
+        throw TransportFailure(501, "join_unavailable")
+
+    suspend fun accountJoinPending(connection: ServerConnection, token: String): List<AccountJoinPending> =
+        throw TransportFailure(501, "join_unavailable")
+
+    suspend fun challengeAccountJoin(
+        connection: ServerConnection,
+        token: String,
+        id: String,
+        challenge: AccountJoinChallenge,
+    ): Unit = throw TransportFailure(501, "join_unavailable")
+
+    suspend fun allowAccountJoin(connection: ServerConnection, token: String, id: String): Unit =
+        throw TransportFailure(501, "join_unavailable")
+
+    suspend fun declineAccountJoin(connection: ServerConnection, token: String, id: String): Unit =
+        throw TransportFailure(501, "join_unavailable")
+
+    /**
      * Opens the terminal stream, sends the protocol hello and runs [session] on it. Returns when
      * either side closes. Throws [TransportFailure] 404 when the server has no such endpoint and
      * 401 when it refuses the credential.
@@ -189,6 +219,9 @@ interface TerminalStream {
 
     suspend fun send(frame: TerminalFrame)
 }
+
+/** The certificate fingerprint the join request was sent over, as 64 lowercase hexadecimal digits. */
+data class RecordedJoin(val certificateFingerprint: String, val ticket: AccountJoinTicket)
 
 class TransportFailure(val status: Int, val code: String) :
     Exception("Server request failed ($status, $code).")

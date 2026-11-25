@@ -126,3 +126,54 @@ object JoinCheck {
     private fun requireValue(value: ByteArray) =
         require(value.size == VALUE_BYTES) { "A join value has $VALUE_BYTES bytes." }
 }
+
+/** Where joining stands on the new device. [code] is set once both values are known. */
+data class JoinProgress(val state: JoinRequestState, val expiresAt: Long, val code: String? = null)
+
+/**
+ * A join request as a connected device shows it. [code] is set only after this device checked the
+ * new device's revealed value against its commitment; Allow is refused without it.
+ */
+data class JoinApproval(
+    val id: String,
+    val deviceName: String,
+    val state: JoinRequestState,
+    val expiresAt: Long,
+    val code: String? = null,
+)
+
+/**
+ * Joining an account by its ID (ADR-032). The new device calls [startJoin] once and then
+ * [advanceJoin] every few seconds; a connected device calls [joinRequests] the same way and
+ * [allowJoin] or [declineJoin] after the user compared the codes.
+ */
+interface AccountJoining {
+    /**
+     * New device: sends the request to [endpoint], recording the server certificate it was shown.
+     * Linking local records and session-only credentials need the same consent as pairing.
+     */
+    suspend fun startJoin(
+        endpoint: String,
+        accountId: AccountId,
+        deviceName: String,
+        linkGuest: Boolean,
+        sessionOnly: Boolean,
+    ): JoinProgress
+
+    /**
+     * New device: checks the request, reveals this device's value once the approving device sent
+     * its own, and links the workspace when the request was allowed. Ends the attempt when it
+     * was declined or expired.
+     */
+    suspend fun advanceJoin(): JoinProgress
+
+    /** New device: forgets the attempt. The request expires on the server by itself. */
+    suspend fun cancelJoin()
+
+    /** Connected device: live requests for its account, answering new ones with its value. */
+    suspend fun joinRequests(): List<JoinApproval>
+
+    suspend fun allowJoin(id: String)
+
+    suspend fun declineJoin(id: String)
+}
