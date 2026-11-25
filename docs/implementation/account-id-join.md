@@ -98,7 +98,7 @@ Rules that must not be relaxed:
 
 ## Implementation status
 
-2026-11-24: step 1 (domain) and step 2 (server) are implemented. 2026-11-25: step 3 (client exchange) is implemented. Steps 4 to 8 are not started.
+2026-11-24: step 1 (domain) and step 2 (server) are implemented. 2026-11-25: step 3 (client exchange) and step 4 (false-server test) are implemented. Steps 5 to 8 are not started.
 
 Done, in `:shared:domain`:
 
@@ -169,5 +169,18 @@ Deviations from this plan, each with its reason:
 
 Tests: `AccountJoinFlowTest` (`:shared:data`, real server over TLS with a self-signed certificate for `localhost`, two and three clients): nothing is sent without consent to link local records; plain HTTP refused; no reveal before the answer; Allow refused before the approving device computed the code; both devices show the same six digits; after Allow the new device is connected, in the same account and pins the certificate; the credential is collected once; a declined request ends and issues nothing; a number without an account waits and never shows up on the connected device; cancel forgets the attempt. `python3 backend/scripts/test-postgres.py --clients`: 52 server tests and 74 client storage tests, none skipped. `./release-checks.sh clients` passes.
 
-Not done in this step: the false-server test (step 4), discovery (step 5), screens (step 6).
+Not done in this step: discovery (step 5), screens (step 6).
+
+### Step 4, false-server test (2026-11-25)
+
+Two tests in `AccountJoinFlowTest` put a false server between the new device and the real server. The false server has its own self-signed certificate for the same name, `localhost`, and relays to the real server; the connected device talks to the real server directly. Each test runs the exchange to the point where both devices show a code, declines on the connected device, and asserts: the codes differ, the new device ends with Declined, is not linked and not connected, no device was added to the account, and no credential passed the false server.
+
+- **Relay:** every call passes unchanged. The codes differ only because the new device puts the certificate it was shown into its code.
+- **Invented answer first:** the false server tries to learn the new device's value before the connected device answers. It shows the new device an answer it made up, keeps the reveal, passes it to the real server once the real answer exists, and keeps showing its own answer so the new device notices no change. The connected device accepts the reveal, which does fit the commitment, and still shows another code: the false server learned the value only after its answer was fixed.
+
+The test is shown to catch the fault it is meant for: with the false server given the real certificate, the relay test fails because both codes are equal.
+
+What the tests do not cover, by the nature of the exchange: a user who presses Allow although the codes differ lets the false server in. The prompt (step 6) must make the comparison hard to skip. Equal codes by chance happen once in a million attempts.
+
+Tests: `python3 backend/scripts/test-postgres.py --clients`: 52 server tests and 76 client storage tests, none skipped.
 

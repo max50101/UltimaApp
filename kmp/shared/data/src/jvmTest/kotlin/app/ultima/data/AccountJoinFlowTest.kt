@@ -2,8 +2,19 @@ package app.ultima.data
 
 import app.ultima.domain.*
 import app.ultima.server.*
+import app.ultima.protocol.AccountJoinPoll
+import app.ultima.protocol.AccountJoinStatus
+import io.ktor.http.*
+import io.ktor.server.application.*
 import io.ktor.server.engine.*
 import io.ktor.server.netty.*
+import io.ktor.server.request.*
+import io.ktor.server.response.*
+import io.ktor.server.routing.*
+import java.net.URI
+import java.net.http.HttpClient
+import java.net.http.HttpRequest
+import java.net.http.HttpResponse
 import java.nio.file.Files
 import java.nio.file.Path
 import java.security.KeyStore
@@ -15,6 +26,9 @@ import java.util.concurrent.TimeUnit
 import kotlin.test.*
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withContext
+import kotlinx.serialization.encodeToString
+import kotlinx.serialization.json.Json
 import org.flywaydb.core.Flyway
 
 /**
@@ -137,6 +151,175 @@ class AccountJoinFlowTest {
         } finally {
             server.stop(0, 1000)
         }
+    }
+
+    /**
+     * What a false server can do between the new device and the real server (plan step 4). The new
+     * device talks to a server with another certificate that relays every call to the real one;
+     * the connected device talks to the real server. The user sees different codes and declines.
+     */
+    private enum class Attack {
+        /** Relays every call unchanged. */
+        RELAY,
+
+        /**
+         * Tries to learn the new device's value before the connected device answers: it invents
+         * an answer of its own, takes the reveal, and passes it on only once the real answer exists.
+         * It always shows the new device its invented answer.
+         */
+        EARLY_ANSWER,
+    }
+
+    @Test
+    fun aFalseServerThatRelaysEverythingGetsDifferentCodesAndNoCredential() = falseServer(Attack.RELAY)
+
+    @Test
+    fun aFalseServerThatInventsTheAnswerFirstGetsDifferentCodesAndNoCredential() = falseServer(Attack.EARLY_ANSWER)
+
+    private fun falseServer(attack: Attack) = runBlocking<Unit> {
+        org.junit.Assume.assumeTrue("Dedicated PostgreSQL required", System.getenv("ULTIMA_TEST_DATABASE_URL") != null)
+        val url = requireNotNull(System.getenv("ULTIMA_TEST_DATABASE_URL"))
+        val user = requireNotNull(System.getenv("ULTIMA_TEST_DATABASE_USER"))
+        val password = requireNotNull(System.getenv("ULTIMA_TEST_DATABASE_PASSWORD"))
+        val schema = "join_" + UUID.randomUUID().toString().replace("-", "")
+        Flyway.configure().dataSource(url, user, password).schemas(schema).defaultSchema(schema).load().migrate()
+        val store = PgStore(url + (if ('?' in url) "&" else "?") + "currentSchema=$schema", user, password)
+        val (keys, storePassword, pin) = certificate()
+        val (falseKeys, falsePassword, falsePin) = certificate()
+        assertNotEquals(pin, falsePin)
+        // The real server, with a plain loopback connector only the false server uses to relay.
+        val server =
+            embeddedServer(Netty, environment = applicationEnvironment(), configure = {
+                sslConnector(keys, "ultima", { storePassword }, { storePassword }) {
+                    host = "127.0.0.1"
+                    port = 0
+                }
+                connector {
+                    host = "127.0.0.1"
+                    port = 0
+                }
+            }) { foundation(store) }.start()
+        val connectors = server.engine.resolvedConnectors()
+        val upstream = "http://127.0.0.1:" + connectors.first { it.type == ConnectorType.HTTP }.port
+        val relay = FalseServer(upstream, attack)
+        val impostor =
+            embeddedServer(Netty, environment = applicationEnvironment(), configure = {
+                sslConnector(falseKeys, "ultima", { falsePassword }, { falsePassword }) {
+                    host = "127.0.0.1"
+                    port = 0
+                }
+            }) { routing { route("{...}") { handle { relay.handle(call) } } } }.start()
+        try {
+            val real = "https://localhost:" + connectors.first { it.type == ConnectorType.HTTPS }.port
+            val fake = "https://localhost:" + impostor.engine.resolvedConnectors().first().port
+            DesktopSyncTransport().use { transport ->
+                Client(transport).use { first ->
+                    Client(transport).use { laptop ->
+                        assertTrue(first.sync.pair(ServerConnection(real, pin), IdentityService(store).bootstrap("Personal").code, "Desktop", true, false))
+                        val number = DriverManager.getConnection(url, user, password).use { sql ->
+                            sql.createStatement().executeQuery("SELECT number FROM $schema.account").use { it.next(); it.getString(1) }
+                        }
+
+                        laptop.sync.startJoin(fake, AccountId(number), "Laptop", true, true)
+                        var shown: JoinProgress? = null
+                        var compare: JoinApproval? = null
+                        // Both sides check every few seconds in any order; a few rounds settle it.
+                        repeat(4) {
+                            shown = laptop.sync.advanceJoin()
+                            compare = first.sync.joinRequests().singleOrNull()
+                        }
+                        val laptopCode = assertNotNull(shown?.code)
+                        val approval = assertNotNull(compare)
+                        val desktopCode = assertNotNull(approval.code, "The connected device verified the reveal and shows its code")
+                        // Equal only by chance, one in a million.
+                        assertNotEquals(desktopCode, laptopCode)
+
+                        // The user sees two different codes and declines.
+                        first.sync.declineJoin(approval.id)
+                        assertEquals(JoinRequestState.DECLINED, laptop.sync.advanceJoin().state)
+                        assertFalse(laptop.sync.status().connected)
+                        assertNull(laptop.sync.status().account)
+                        assertTrue(first.sync.devices().first.none { it.name == "Laptop" })
+                        assertNull(relay.credentialSeen, "No credential passed the false server")
+                    }
+                }
+            }
+        } finally {
+            impostor.stop(0, 1000)
+            server.stop(0, 1000)
+        }
+    }
+
+    /** Relays calls to [upstream] and applies [attack] to the new device's join calls. */
+    private class FalseServer(private val upstream: String, private val attack: Attack) {
+        private val http = HttpClient.newHttpClient()
+        private val json = Json {
+            encodeDefaults = true
+            ignoreUnknownKeys = true
+        }
+        private val invented = ByteArray(JoinCheck.VALUE_BYTES).also(SecureRandom()::nextBytes).hex()
+        private var heldReveal: String? = null
+        var credentialSeen: String? = null
+
+        suspend fun handle(call: ApplicationCall) {
+            val path = call.request.uri
+            val body = call.receiveText()
+            val (status, reply) =
+                when {
+                    attack == Attack.EARLY_ANSWER && path == "/v1/join/reveal" -> {
+                        heldReveal = body
+                        200 to fake(body, JoinRequestState.READY_TO_COMPARE)
+                    }
+                    attack == Attack.EARLY_ANSWER && path == "/v1/join/status" -> earlyStatus(call, body)
+                    else -> forward(call, path, body)
+                }
+            if (path == "/v1/join/status" && status == 200)
+                json.decodeFromString<AccountJoinStatus>(reply).credential?.let { credentialSeen = it }
+            if (status == 204) call.respond(HttpStatusCode.NoContent)
+            else call.respondText(reply, ContentType.Application.Json, HttpStatusCode.fromValue(status))
+        }
+
+        private suspend fun earlyStatus(call: ApplicationCall, body: String): Pair<Int, String> {
+            var (status, reply) = forward(call, "/v1/join/status", body)
+            if (status != 200) return status to reply
+            var real = json.decodeFromString<AccountJoinStatus>(reply)
+            val held = heldReveal
+            if (held == null && real.state == JoinRequestState.WAITING_FOR_APPROVER.name)
+                return 200 to fake(body, JoinRequestState.WAITING_FOR_REVEAL)
+            if (held != null && real.state == JoinRequestState.WAITING_FOR_REVEAL.name) {
+                val revealed = forward(call, "/v1/join/reveal", held)
+                if (revealed.first != 200) return revealed
+                real = json.decodeFromString(revealed.second)
+            }
+            if (held != null && real.state == JoinRequestState.WAITING_FOR_APPROVER.name)
+                return 200 to fake(body, JoinRequestState.READY_TO_COMPARE)
+            // Keep showing the invented answer, or the new device notices the change.
+            return 200 to json.encodeToString(real.copy(approverValue = invented))
+        }
+
+        private fun fake(body: String, state: JoinRequestState): String {
+            json.decodeFromString<AccountJoinPoll>(body)
+            return json.encodeToString(
+                AccountJoinStatus(state.name, System.currentTimeMillis() + 60_000, approverValue = invented)
+            )
+        }
+
+        private suspend fun forward(call: ApplicationCall, path: String, body: String): Pair<Int, String> {
+            val request =
+                HttpRequest.newBuilder(URI(upstream + path))
+                    .method(
+                        call.request.httpMethod.value,
+                        if (call.request.httpMethod == HttpMethod.Get) HttpRequest.BodyPublishers.noBody()
+                        else HttpRequest.BodyPublishers.ofString(body),
+                    )
+                    .header("Content-Type", "application/json")
+                    .apply { call.request.headers[HttpHeaders.Authorization]?.let { header(HttpHeaders.Authorization, it) } }
+                    .build()
+            val response = withContext(Dispatchers.IO) { http.send(request, HttpResponse.BodyHandlers.ofString()) }
+            return response.statusCode() to response.body()
+        }
+
+        private fun ByteArray.hex() = joinToString("") { "%02x".format(it) }
     }
 
     /** A self-signed certificate for `localhost`, as the server's own setup makes one. */
