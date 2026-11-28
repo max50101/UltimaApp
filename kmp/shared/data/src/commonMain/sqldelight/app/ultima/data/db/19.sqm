@@ -1,0 +1,3 @@
+-- ADR-034: the account number is kept with the link, so a workspace that lost its key can ask to
+-- sign in again without the number being typed. Not a secret; empty until the server sent it.
+ALTER TABLE sync_binding ADD COLUMN account_number TEXT;

@@ -75,8 +75,10 @@ class AccountJoinService(
             return@readWrite view(record)
         }
         // Removed between Allow and now: the key is not issued, and the device stays removed.
-        if (known(session, account, record.deviceId)?.revoked == true) return@readWrite refused(session, record)
-        val (identity, credential) = admitDevice(session.identities, account, record.deviceId, record.deviceName)
+        val known = known(session, account, record.deviceId)
+        if (known?.revoked == true) return@readWrite refused(session, record)
+        // A device signing in again keeps its name on record, the one the approver was shown.
+        val (identity, credential) = admitDevice(session.identities, account, record.deviceId, known?.name ?: record.deviceName)
         session.joins.collected(record.id)
         AccountJoinStatus(JoinRequestState.ALLOWED.name, record.expiresAt, record.approverValue, identity, credential)
     }

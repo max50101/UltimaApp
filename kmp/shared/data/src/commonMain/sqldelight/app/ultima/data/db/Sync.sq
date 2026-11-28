@@ -1,6 +1,9 @@
 binding:
 SELECT * FROM sync_binding WHERE singleton = 1;
 
+setAccountNumber:
+UPDATE sync_binding SET account_number = ? WHERE singleton = 1;
+
 bindAccount:
 INSERT INTO sync_binding(singleton, endpoint, pin, account_id, account_name, device_id, device_name) VALUES (1, ?, ?, ?, ?, ?, ?);
 

@@ -46,9 +46,9 @@ class AccountJoinServiceTest {
     }
 
     /** The new device's side of one request. */
-    private inner class NewDevice(val joins: AccountJoinService, number: String, val deviceId: String = id()) {
+    private inner class NewDevice(val joins: AccountJoinService, number: String, val deviceId: String = id(), name: String = "Laptop") {
         val own = value()
-        val ticket = joins.request(AccountJoinRequest(number, deviceId, "Laptop", JoinCheck.commitment(own).hex()))
+        val ticket = joins.request(AccountJoinRequest(number, deviceId, name, JoinCheck.commitment(own).hex()))
         val poll = AccountJoinPoll(ticket.requestId, ticket.secret)
 
         fun status() = joins.status(poll)
@@ -142,7 +142,7 @@ class AccountJoinServiceTest {
 
         // Again with the same device ID and another name: the approver sees a rejoin and the
         // name on record, while the requester sees nothing different from a first request.
-        val again = NewDevice(joins, number, first.deviceId)
+        val again = NewDevice(joins, number, first.deviceId, "Another name")
         assertEquals(AccountJoinStatus("WAITING_FOR_APPROVER", again.ticket.expiresAt), again.status())
         val asRejoin = ready(joins, owner, again)
         assertTrue(asRejoin.rejoin)
@@ -154,6 +154,9 @@ class AccountJoinServiceTest {
         val joined = again.status()
         val newKey = requireNotNull(joined.credential)
         assertEquals(first.deviceId, requireNotNull(joined.identity).deviceId)
+        // The name on record stays; the one the request claimed is not taken.
+        assertEquals("Laptop", requireNotNull(joined.identity).deviceName)
+        assertEquals(listOf("Desktop", "Laptop"), identities.devices(owner).map { it.name }.sorted())
 
         // One device record, the new key works and the old one is refused at once.
         assertEquals(2, identities.devices(owner).size)

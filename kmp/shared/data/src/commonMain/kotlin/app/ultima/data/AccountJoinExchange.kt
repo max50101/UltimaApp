@@ -48,12 +48,17 @@ internal class AccountJoinExchange(
     /** Approving side: requests whose code this device computed after checking the reveal. */
     private val compared = mutableSetOf<String>()
 
+    /** Approving side: requests that must not be allowed here, with what the user is told. */
+    private val barred = mutableMapOf<String, String>()
+
     suspend fun start(
         endpoint: String,
         accountId: AccountId,
         deviceId: String,
         deviceName: String,
         sessionOnly: Boolean,
+        /** The certificate a linked workspace already trusts; another one ends the attempt. */
+        pinned: String? = null,
     ): JoinProgress {
         val name = deviceName.trim()
         if (name.isEmpty()) throw SyncFailure("Enter a name for this device.")
@@ -66,6 +71,10 @@ internal class AccountJoinExchange(
             )
         val pin = recorded.certificateFingerprint
         if (!hex64.matches(pin)) throw SyncFailure("The server certificate could not be recorded.")
+        if (pinned != null && pinned.replace(":", "").lowercase() != pin)
+            throw SyncFailure(
+                "The server presented a different certificate than the one this workspace trusts. Joining stopped."
+            )
         val ticket = recorded.ticket
         attempt =
             Attempt(
@@ -120,6 +129,10 @@ internal class AccountJoinExchange(
             JoinRequestState.DECLINED,
             JoinRequestState.EXPIRED -> {
                 attempt = null
+                if (state == JoinRequestState.DECLINED && status.reason == "device_removed")
+                    throw SyncFailure(
+                        "This device was removed from your account. Connect it with a connection link from a connected device."
+                    )
                 JoinProgress(state, status.expiresAt) to null
             }
         }
@@ -136,12 +149,30 @@ internal class AccountJoinExchange(
         val live = pending.map { it.requestId }.toSet()
         answered.keys.retainAll(live)
         compared.retainAll(live)
+        barred.keys.retainAll(live)
         return pending.mapNotNull { request ->
             val state = runCatching { JoinRequestState.valueOf(request.state) }.getOrNull() ?: return@mapNotNull null
+            // ADR-034. The name on record, not the one the request claims, for a known device.
+            val own = request.deviceId == account.deviceId
+            val kind =
+                when {
+                    own -> JoinKind.THIS_DEVICE
+                    request.removed -> JoinKind.REMOVED
+                    request.rejoin -> JoinKind.AGAIN
+                    else -> JoinKind.NEW
+                }
+            val name = request.knownName?.takeIf { kind != JoinKind.NEW } ?: request.deviceName
+            when (kind) {
+                JoinKind.THIS_DEVICE -> barred[request.requestId] = "This request uses this device's own identity. Decline it."
+                JoinKind.REMOVED -> barred[request.requestId] = "$name was removed from your account and cannot sign in with the account ID. Decline it."
+                else -> barred.remove(request.requestId)
+            }
+            fun approval(code: String? = null) =
+                JoinApproval(request.requestId, name, state, request.expiresAt, code, kind)
             when (state) {
                 JoinRequestState.WAITING_FOR_APPROVER -> {
                     answer(account, token, request.requestId)
-                    JoinApproval(request.requestId, request.deviceName, state, request.expiresAt)
+                    approval()
                 }
                 JoinRequestState.READY_TO_COMPARE -> {
                     val code = check(pin, request)
@@ -151,14 +182,15 @@ internal class AccountJoinExchange(
                         return@mapNotNull null
                     }
                     if (code != null) compared += request.requestId
-                    JoinApproval(request.requestId, request.deviceName, state, request.expiresAt, code)
+                    approval(code)
                 }
-                else -> JoinApproval(request.requestId, request.deviceName, state, request.expiresAt)
+                else -> approval()
             }
         }
     }
 
     suspend fun allow(account: LinkedAccount, token: String, id: String) {
+        barred[id]?.let { throw SyncFailure(it) }
         if (id !in compared)
             throw SyncFailure("This device cannot show the check code for that request. Decline it and start again on the new device.")
         transport.allowAccountJoin(account.connection, token, id)
@@ -170,6 +202,7 @@ internal class AccountJoinExchange(
         transport.declineAccountJoin(account.connection, token, id)
         answered.remove(id)
         compared.remove(id)
+        barred.remove(id)
     }
 
     private suspend fun answer(account: LinkedAccount, token: String, id: String) {

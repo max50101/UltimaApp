@@ -1,6 +1,6 @@
 # Joining again with the account ID
 
-2026-11-28. Plan for ADR-034. Step 1 (server) is implemented, see Done. It builds on [account-id-join.md](account-id-join.md) (ADR-032).
+2026-11-28. Plan for ADR-034. Steps 1 (server) and 2 (client) are implemented, see Done. It builds on [account-id-join.md](account-id-join.md) (ADR-032).
 
 ## What the user does
 
@@ -83,4 +83,25 @@ Tests, `AccountJoinServiceTest` on PostgreSQL:
 Checks: `python3 backend/scripts/test-postgres.py --clients`: 57 server and 79 client storage tests, none skipped (the migration test upgrades every older schema through V12). `python3 backend/scripts/test-restore.py` passes.
 
 Assumption now tested: the old key is refused immediately after a rejoin.
+
+### Step 2, client (2026-11-28)
+
+- Local migration `19.sqm`: `sync_binding.account_number`. It is written whenever the server confirms the identity (connect, pairing, join) and read for `ServerStatus.accountNumber`, which is now set for every linked workspace, also offline. An older server sends no number and nothing is stored.
+- `AccountJoinExchange`:
+  - `start` takes the certificate a linked workspace already trusts; when the server shows another one the attempt ends before anything is kept, with "The server presented a different certificate…";
+  - a request declined with `device_removed` ends as a failure that says to use a connection link;
+  - the approving side gives each request a `JoinKind`: `NEW`, `AGAIN`, `REMOVED` or `THIS_DEVICE` (its own device ID), shows a known device under its name on record, and refuses to allow `REMOVED` and `THIS_DEVICE` itself, before the server would.
+- `SqlServerSync.startJoin` passes the pinned certificate of the link. The consent to link local records was already asked only of an unlinked workspace.
+- Domain: `JoinKind` and `JoinApproval.kind`.
+- Server, a small addition to step 1: a device that signs in again keeps its name on record; the name its request claims is not taken, since the approver was shown the recorded one.
+
+Deviation from the plan: the plan said a linked workspace joins "over its pinned certificate, not the record-only mode". The first call still records the certificate, and it is compared with the pinned one at once; every later call uses the pinned connection as before. The effect is the same, and the transport keeps one way of starting a join. The request itself (account number, device ID, name, commitment) reaches a false server before the comparison; none of it is secret.
+
+Not done from the plan's test list: "terminal shares with chosen devices keep reaching it" is not tested with a terminal; the test checks what that depends on, the unchanged device ID and the single device record.
+
+Tests:
+- `AccountJoinFlowTest.aLinkedWorkspaceThatLostItsKeySignsInAgainAsTheSameDevice`, real clients and server over TLS on PostgreSQL: a laptop joins keeping its key only for the session; started again on the same workspace file it is linked, offline and knows the account number; it joins again without the link consent, the approver sees `AGAIN` and the recorded name, the device ID is unchanged and the account has one laptop under its name; a request with the approver's own device ID is `THIS_DEVICE` and cannot be allowed; after removal the laptop's request is `REMOVED`, the approver refuses, an Allow sent past the client is refused by the server and the laptop is told to use a link; with another certificate on the same address the linked workspace stops at once.
+- `AccountJoinServiceTest`: the rejoin test now asks with another name and checks the recorded one stays.
+
+Checks: `./release-checks.sh clients` passes; `python3 backend/scripts/test-postgres.py --clients`: 57 server and 80 client storage tests, none skipped (`DatabaseTest` upgrades every older local version to 19).
 

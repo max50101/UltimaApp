@@ -49,14 +49,19 @@ class AccountJoinFlowTest {
         override suspend fun remove(key: String) = values.remove(key) != null
     }
 
-    private class Client(transport: SyncTransport) : AutoCloseable {
-        val driver = openDesktopDatabase(Files.createTempDirectory("ultima-join-").resolve("ultima.db"))
+    private class Client(
+        transport: SyncTransport,
+        /** The same file again plays the application starting again on that workspace. */
+        val file: Path = Files.createTempDirectory("ultima-join-").resolve("ultima.db"),
+    ) : AutoCloseable {
+        val driver = openDesktopDatabase(file)
+        val vault = Vault()
         val sync =
             SqlServerSync(
                 driver,
                 Dispatchers.IO.limitedParallelism(1),
                 transport,
-                Vault(),
+                vault,
                 System::currentTimeMillis,
                 joinRandom = { size -> ByteArray(size).also(SecureRandom()::nextBytes) },
             )
@@ -148,6 +153,126 @@ class AccountJoinFlowTest {
                             stranger.sync.cancelJoin()
                             assertFailsWith<SyncFailure> { stranger.sync.advanceJoin() }
                         }
+                    }
+                }
+            }
+        } finally {
+            server.stop(0, 1000)
+        }
+    }
+
+    /** Brings one request to the compared code and allows it on [approver]. */
+    private suspend fun approve(approver: Client, joining: Client): JoinApproval {
+        approver.sync.joinRequests()
+        val code = assertNotNull(joining.sync.advanceJoin().code)
+        val request = approver.sync.joinRequests().single()
+        assertEquals(code, request.code)
+        approver.sync.allowJoin(request.id)
+        return request
+    }
+
+    @Test
+    fun aLinkedWorkspaceThatLostItsKeySignsInAgainAsTheSameDevice() = runBlocking<Unit> {
+        org.junit.Assume.assumeTrue("Dedicated PostgreSQL required", System.getenv("ULTIMA_TEST_DATABASE_URL") != null)
+        val url = requireNotNull(System.getenv("ULTIMA_TEST_DATABASE_URL"))
+        val user = requireNotNull(System.getenv("ULTIMA_TEST_DATABASE_USER"))
+        val password = requireNotNull(System.getenv("ULTIMA_TEST_DATABASE_PASSWORD"))
+        val schema = "join_" + UUID.randomUUID().toString().replace("-", "")
+        Flyway.configure().dataSource(url, user, password).schemas(schema).defaultSchema(schema).load().migrate()
+        val store = PgStore(url + (if ('?' in url) "&" else "?") + "currentSchema=$schema", user, password)
+        fun serve(keys: KeyStore, storePassword: CharArray, at: Int) =
+            embeddedServer(Netty, environment = applicationEnvironment(), configure = {
+                sslConnector(keys, "ultima", { storePassword }, { storePassword }) {
+                    host = "127.0.0.1"
+                    port = at
+                }
+            }) { foundation(store) }.start()
+        val (keys, storePassword, pin) = certificate()
+        var server = serve(keys, storePassword, 0)
+        try {
+            val port = server.engine.resolvedConnectors().first().port
+            val endpoint = "https://localhost:$port"
+            DesktopSyncTransport().use { transport ->
+                Client(transport).use { first ->
+                    assertTrue(first.sync.pair(ServerConnection(endpoint, pin), IdentityService(store).bootstrap("Personal").code, "Desktop", true, false))
+                    val accountId = assertNotNull(first.sync.status().accountNumber)
+                    val desktop = assertNotNull(first.sync.status().account)
+                    val key = assertNotNull(first.vault.values.values.singleOrNull())
+
+                    // The laptop joins for the first time, keeping its key only until it closes.
+                    val file = Files.createTempDirectory("ultima-rejoin-").resolve("ultima.db")
+                    val laptopId =
+                        Client(transport, file).use { laptop ->
+                            laptop.sync.startJoin(endpoint, accountId, "Laptop", true, true)
+                            assertEquals(JoinKind.NEW, approve(first, laptop).kind)
+                            assertEquals(JoinRequestState.ALLOWED, laptop.sync.advanceJoin().state)
+                            assertNotNull(laptop.sync.status().account).deviceId
+                        }
+
+                    // Started again: linked, without a key, and it still knows the account number.
+                    Client(transport, file).use { laptop ->
+                        laptop.sync.reconnect()
+                        val offline = laptop.sync.status()
+                        assertFalse(offline.connected)
+                        assertEquals(laptopId, assertNotNull(offline.account).deviceId)
+                        assertEquals(accountId, offline.accountNumber)
+
+                        // No consent to link again; another name is asked for and not taken.
+                        laptop.sync.startJoin(endpoint, accountId, "Renamed", false, true)
+                        val request = approve(first, laptop)
+                        assertEquals(JoinKind.AGAIN, request.kind)
+                        assertEquals("Laptop", request.deviceName)
+                        assertEquals(JoinRequestState.ALLOWED, laptop.sync.advanceJoin().state)
+                        val again = laptop.sync.status()
+                        assertTrue(again.connected)
+                        assertEquals(laptopId, assertNotNull(again.account).deviceId)
+                        // Still one laptop in the account, under its name.
+                        assertEquals(listOf(laptopId to "Laptop"), first.sync.devices().first.filter { it.id != desktop.deviceId }.map { it.id to it.name })
+                    }
+
+                    // A request that claims to be the approving device cannot be allowed there.
+                    transport.requestAccountJoin(
+                        endpoint,
+                        app.ultima.protocol.AccountJoinRequest(
+                            accountId.digits,
+                            desktop.deviceId,
+                            "Desktop",
+                            JoinCheck.commitment(ByteArray(JoinCheck.VALUE_BYTES)).joinToString("") { "%02x".format(it) },
+                        ),
+                    )
+                    val own = first.sync.joinRequests().single()
+                    assertEquals(JoinKind.THIS_DEVICE, own.kind)
+                    assertContains(assertFailsWith<SyncFailure> { first.sync.allowJoin(own.id) }.message.orEmpty(), "own identity")
+                    first.sync.declineJoin(own.id)
+                    assertTrue(first.sync.status().connected)
+
+                    // Removed from the account, the laptop cannot come back with the account ID:
+                    // the connected device refuses to allow it, and so does the server.
+                    first.sync.revokeDevice(laptopId)
+                    Client(transport, file).use { laptop ->
+                        laptop.sync.startJoin(endpoint, accountId, "Laptop", false, true)
+                        first.sync.joinRequests()
+                        assertNotNull(laptop.sync.advanceJoin().code)
+                        val removed = first.sync.joinRequests().single()
+                        assertEquals(JoinKind.REMOVED to "Laptop", removed.kind to removed.deviceName)
+                        assertContains(assertFailsWith<SyncFailure> { first.sync.allowJoin(removed.id) }.message.orEmpty(), "removed from your account")
+                        // Even an Allow sent past this client's own check gives no key.
+                        transport.allowAccountJoin(desktop.connection, key, removed.id)
+                        assertContains(assertFailsWith<SyncFailure> { laptop.sync.advanceJoin() }.message.orEmpty(), "removed from your account")
+                        assertFalse(laptop.sync.status().connected)
+                        assertTrue(first.sync.joinRequests().isEmpty())
+                    }
+
+                    // The server comes back with another certificate: a linked workspace does not
+                    // sign in again there.
+                    server.stop(0, 1000)
+                    val (otherKeys, otherPassword, otherPin) = certificate()
+                    assertNotEquals(pin, otherPin)
+                    server = serve(otherKeys, otherPassword, port)
+                    Client(transport, file).use { laptop ->
+                        val refused = assertFailsWith<SyncFailure> { laptop.sync.startJoin(endpoint, accountId, "Laptop", false, true) }
+                        assertContains(refused.message.orEmpty(), "different certificate")
+                        assertFailsWith<SyncFailure> { laptop.sync.advanceJoin() }
                     }
                 }
             }

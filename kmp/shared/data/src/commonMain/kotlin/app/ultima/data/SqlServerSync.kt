@@ -190,7 +190,8 @@ class SqlServerSync(
                 workspaceVersion = workspaceVersion,
                 time = binding?.let { timeSync?.cached(it.deviceId) },
                 message = message,
-                accountNumber = if (token != null) accountNumber else null,
+                // Kept with the link, so an offline workspace can ask to sign in again (ADR-034).
+                accountNumber = q.binding().executeAsOneOrNull()?.account_number?.let(::number),
             )
         }
     }
@@ -211,7 +212,14 @@ class SqlServerSync(
             throw SyncFailure(
                 "Server identity differs from this workspace. Use its original server/account."
             )
-        accountNumber = number(identity.accountNumber)
+        remember(identity.accountNumber)
+    }
+
+    /** Keeps the account number with the link; an older server sends none and changes nothing. */
+    private suspend fun remember(digits: String) {
+        val known = number(digits) ?: return
+        accountNumber = known
+        db { q.setAccountNumber(known.digits) }
     }
 
     override suspend fun pair(
@@ -345,7 +353,7 @@ class SqlServerSync(
         }
         token = secret
         grant = null
-        accountNumber = number(identity.accountNumber)
+        remember(identity.accountNumber)
         message =
             if (sessionOnly)
                 "Connected for this app session only. Re-pair after reopening. Account tasks, time and reminders synchronize when connected."
@@ -589,7 +597,9 @@ class SqlServerSync(
             admit(pending.first, previous, device, pending.second, sessionOnly)
             return@withLock JoinProgress(JoinRequestState.ALLOWED, now())
         }
-        joins().start(endpoint, accountId, device, deviceName, sessionOnly).also {
+        // A linked workspace signs in again only on the server whose certificate it already trusts.
+        val pinned = previous?.connection?.certificatePin?.takeIf { it.isNotBlank() }
+        joins().start(endpoint, accountId, device, deviceName, sessionOnly, pinned).also {
             message = "Waiting for a connected device of this account to answer."
         }
     }

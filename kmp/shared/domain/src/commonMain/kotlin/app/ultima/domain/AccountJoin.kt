@@ -130,9 +130,22 @@ object JoinCheck {
 /** Where joining stands on the new device. [code] is set once both values are known. */
 data class JoinProgress(val state: JoinRequestState, val expiresAt: Long, val code: String? = null)
 
+/** Who is asking to join, as the server knows the device ID of the request (ADR-034). */
+enum class JoinKind {
+    /** A device the account does not have yet. */
+    NEW,
+    /** A device of the account signing in again: allowing replaces its key, the old one stops working. */
+    AGAIN,
+    /** A device removed from the account. It cannot be allowed; only a connection link brings it back. */
+    REMOVED,
+    /** The request claims to be the device that shows it. It cannot be allowed. */
+    THIS_DEVICE,
+}
+
 /**
  * A join request as a connected device shows it. [code] is set only after this device checked the
- * new device's revealed value against its commitment; Allow is refused without it.
+ * new device's revealed value against its commitment; Allow is refused without it. For a device
+ * the account knows, [deviceName] is its name on record, not the one the request claims.
  */
 data class JoinApproval(
     val id: String,
@@ -140,6 +153,7 @@ data class JoinApproval(
     val state: JoinRequestState,
     val expiresAt: Long,
     val code: String? = null,
+    val kind: JoinKind = JoinKind.NEW,
 )
 
 /**
