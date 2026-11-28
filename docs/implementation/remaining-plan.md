@@ -143,6 +143,35 @@ Run the release checklist in ROADMAP.md against the declared matrix: install and
 
 ---
 
+## Phase H — owner requests of 2026-11-28
+
+Recorded at the owner's request; nothing here is designed or implemented yet. Each item gets a short architect pass (ADR where a decision is made, plan with steps) before code. Order is not fixed; H4 is a bug and follows the bugfix workflow.
+
+### H1. Shared inbox: messages and files in separate tabs
+
+- **Problem (owner):** the Shared inbox screen shows too much at once. Today it is one scrolling page: refresh buttons, the text form, recent text and the file transfer panel (`InboxScreen.kt`, `FileTransferPanel.kt`).
+- **Wanted:** tabs inside Shared inbox, **Messages** and **Files**.
+- **New:** a message can carry an attached file. The attachment is stored once and is listed twice: in the message in Messages, and in the history in Files.
+- **To decide:** whether an attachment is a normal file transfer linked from the message (likely: reuses quotas, expiry, checksums, receipts and the explicit save of ADR-006) or a new kind; what the recipient sees before the file has arrived; what expiry of the file does to the message; protocol change for the message (an optional reference, so older clients still show the text); design in `docs/design/prototype.html` first.
+
+### H2. Key store on macOS
+
+- **Problem:** the device key is kept only by `LinuxCredentials` (Secret Service through `secret-tool`). On a Mac nothing keeps it, so after every start the Mac is offline and has to join again (ADR-034 makes that possible, with an Allow each time).
+- **Wanted:** a `CredentialStore` for macOS on the Keychain, chosen at start by platform, with the same rule as on Linux: no plaintext fallback.
+- **To decide with evidence on a Mac:** how to reach the Keychain from the JVM without putting the secret on a command line (the `security` tool takes the password as an argument, visible to other processes); a small native bridge or an existing library, with the dependency justified; behaviour when the Keychain is locked or access is denied; how the unsigned test bundle is treated by Keychain access prompts.
+
+### H3. Focus on macOS: websites only
+
+- **Owner decision:** on the Mac, focus blocks websites by domain; closing applications (ADR-027) is not offered there.
+- **Linux today (ADR-029):** the user's system proxy is set to an auto-config script that sends the chosen domains to a dead local proxy; it covers browsers that follow the system proxy.
+- **To decide with evidence on a Mac:** whether the same approach works there (`networksetup -setautoproxyurl` per network service), whether it needs administrator rights, whether a `data:` or `file://` script is accepted, which browsers follow it; how to restore the previous setting after a crash; what the Focus screen shows on a Mac instead of the application list.
+
+### H4. Task board: drag and drop does not work (bug)
+
+- **Report (owner):** dragging tasks on the board does not work.
+- **Known from the code:** a card moves only by a press-and-hold on its drag handle (`detectDragGesturesAfterLongPress` in `TaskCard.kt`, tagged `drag-<id>`, described as "Hold to drag … Move controls are in Actions"); the UI test drives that handle. A plain mouse drag of the card or of the handle without holding does nothing.
+- **Next:** reproduce with the owner's steps (which platform, where the drag starts, hold or not), then decide whether this is a defect in the hold path or the expectation of an immediate mouse drag on desktop; regression test for the confirmed case.
+
 ## Decisions needed from the owner
 
 | # | Decision | Blocks |
