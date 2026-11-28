@@ -13,13 +13,19 @@ class ServerPresenter(
     private val now: () -> Long,
     private val formatTime: (Long) -> String = { "" },
     deviceName: String = "Desktop",
+    /** Joining by account ID (ADR-032); without it only connection links are offered. */
+    private val joining: AccountJoining? = null,
+    /** Finds servers on the local network for joining; without it the address is typed. */
+    private val discovery: ServerDiscovery? = null,
 ) {
-    private val mutable = MutableStateFlow(ServerState(defaultDeviceName = deviceName))
+    private val mutable =
+        MutableStateFlow(ServerState(defaultDeviceName = deviceName, joinAvailable = joining != null))
     val state = mutable.asStateFlow()
     private val gate = Mutex()
     private var observedVersion = -1L
     private var pendingPair: ServerIntent.Pair? = null
     private var linkExpiresAt = 0L
+    private var joinExpiresAt = 0L
     private val declined = mutableSetOf<String>()
 
     private fun List<PairRequest>.undeclined() = filterNot { it.id in declined }
@@ -69,6 +75,8 @@ class ServerPresenter(
     suspend fun run() = coroutineScope {
         launch { watchLink() }
         launch { awaitApproval() }
+        launch { followJoin() }
+        launch { watchJoinRequests() }
         gate.withLock {
             protect(userIntent = false) {
                 sync.reconnect()
@@ -160,6 +168,129 @@ class ServerPresenter(
                 }
             }
 
+    /** New device: looks for announced servers, then opens the form. Does not hold the gate. */
+    private suspend fun findServers() {
+        mutable.update { it.copy(join = JoinView(JoinStage.SEARCHING), error = null) }
+        val found =
+            try {
+                discovery?.browse(BROWSE_MILLIS).orEmpty().sorted()
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                // Nothing found is shown the same way; the address can still be typed.
+                emptyList()
+            }
+        mutable.update {
+            if (it.join?.stage == JoinStage.SEARCHING) it.copy(join = JoinView(JoinStage.ENTER, found)) else it
+        }
+    }
+
+    private suspend fun startJoin(intent: ServerIntent.StartJoin) {
+        val joining = joining ?: throw SyncFailure("Joining by account ID is unavailable here.")
+        val accountId = AccountId.parse(intent.accountId)
+        if (intent.endpoint.isBlank()) throw SyncFailure("Choose the server or enter its address.")
+        val progress =
+            joining.startJoin(intent.endpoint, accountId, intent.deviceName, intent.linkGuest, intent.sessionOnly)
+        joinExpiresAt = progress.expiresAt
+        if (progress.state == JoinRequestState.ALLOWED) {
+            // A credential issued earlier was saved now; nothing is left to compare.
+            mutable.update { it.copy(join = null) }
+            return
+        }
+        mutable.update { it.copy(join = JoinView(JoinStage.WAITING, it.join?.servers.orEmpty())) }
+    }
+
+    /** New device: checks the request every few seconds while it waits or shows the code. */
+    private suspend fun followJoin() =
+        state
+            .map { it.join?.stage == JoinStage.WAITING || it.join?.stage == JoinStage.COMPARE }
+            .distinctUntilChanged()
+            .collectLatest { active ->
+                while (active) {
+                    delay(REQUEST_POLL_MILLIS)
+                    gate.withLock { advanceJoin() }
+                }
+            }
+
+    private suspend fun advanceJoin() {
+        val joining = joining ?: return
+        val stage = state.value.join?.stage
+        if (stage != JoinStage.WAITING && stage != JoinStage.COMPARE) return
+        val progress =
+            try {
+                joining.advanceJoin()
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (failure: SyncFailure) {
+                refresh()
+                mutable.update { it.copy(join = it.join?.copy(stage = JoinStage.FAILED, code = null), error = failure.message) }
+                return
+            } catch (_: Exception) {
+                // The server is out of reach for now; the request expires there by itself.
+                if (now() > joinExpiresAt + EXPIRY_GRACE_MILLIS) {
+                    joining.cancelJoin()
+                    mutable.update { it.copy(join = it.join?.copy(stage = JoinStage.EXPIRED, code = null)) }
+                }
+                return
+            }
+        joinExpiresAt = progress.expiresAt
+        val next =
+            when (progress.state) {
+                JoinRequestState.WAITING_FOR_APPROVER,
+                JoinRequestState.WAITING_FOR_REVEAL -> JoinStage.WAITING
+                JoinRequestState.READY_TO_COMPARE -> JoinStage.COMPARE
+                JoinRequestState.ALLOWED -> null
+                JoinRequestState.DECLINED -> JoinStage.DECLINED
+                JoinRequestState.EXPIRED -> JoinStage.EXPIRED
+            }
+        if (next == null) {
+            refresh()
+            mutable.update { it.copy(join = null, error = null) }
+        } else
+            mutable.update {
+                it.copy(join = it.join?.copy(stage = next, code = progress.code.takeIf { next == JoinStage.COMPARE }))
+            }
+    }
+
+    /**
+     * Connected device: looks for join requests by account ID while connected, more often while
+     * one is open, so the prompt appears by itself.
+     */
+    private suspend fun watchJoinRequests() {
+        val joining = joining ?: return
+        state
+            .map { it.status.connected }
+            .distinctUntilChanged()
+            .collectLatest { connected ->
+                if (!connected) {
+                    mutable.update { it.copy(joinApprovals = emptyList()) }
+                    return@collectLatest
+                }
+                while (true) {
+                    val requests =
+                        gate.withLock {
+                            try {
+                                joining.joinRequests()
+                            } catch (cancelled: CancellationException) {
+                                throw cancelled
+                            } catch (_: Exception) {
+                                // An older server or a lost connection; the periodic synchronization reports it.
+                                null
+                            }
+                        }
+                    if (requests != null) mutable.update { it.copy(joinApprovals = requests.open()) }
+                    delay(if (requests.isNullOrEmpty()) JOIN_WATCH_MILLIS else REQUEST_POLL_MILLIS)
+                }
+            }
+    }
+
+    private fun List<JoinApproval>.open() =
+        filter {
+            it.state == JoinRequestState.WAITING_FOR_APPROVER ||
+                it.state == JoinRequestState.WAITING_FOR_REVEAL ||
+                it.state == JoinRequestState.READY_TO_COMPARE
+        }
+
     private suspend fun pair(attempt: ServerIntent.Pair) {
         pendingPair = null
         mutable.update { it.copy(waitingApproval = false) }
@@ -202,9 +333,30 @@ class ServerPresenter(
         }
     }
 
-    suspend fun handle(intent: ServerIntent) = gate.withLock {
+    suspend fun handle(intent: ServerIntent) {
+        if (intent == ServerIntent.FindServers) findServers() else handleLocked(intent)
+    }
+
+    private suspend fun handleLocked(intent: ServerIntent) = gate.withLock {
         protect {
             when (intent) {
+                ServerIntent.FindServers -> Unit
+                is ServerIntent.StartJoin -> startJoin(intent)
+                ServerIntent.CancelJoin -> {
+                    joining?.cancelJoin()
+                    mutable.update { it.copy(join = null) }
+                }
+                is ServerIntent.AllowJoin -> {
+                    val joining = joining ?: return@protect
+                    joining.allowJoin(intent.id)
+                    mutable.update { it.copy(joinApprovals = joining.joinRequests().open()) }
+                    loadDevices()
+                }
+                is ServerIntent.DeclineJoin -> {
+                    val joining = joining ?: return@protect
+                    joining.declineJoin(intent.id)
+                    mutable.update { it.copy(joinApprovals = joining.joinRequests().open()) }
+                }
                 is ServerIntent.Pair -> pair(intent)
                 is ServerIntent.PairWithLink -> {
                     val link = PairingLink.parse(intent.link)
@@ -283,6 +435,9 @@ class ServerPresenter(
     private companion object {
         const val LINK_LIFE_MILLIS = 300_000L
         const val REQUEST_POLL_MILLIS = 2_000L
+        const val JOIN_WATCH_MILLIS = 5_000L
+        const val BROWSE_MILLIS = 3_000L
+        const val EXPIRY_GRACE_MILLIS = 30_000L
         const val UNAVAILABLE =
             "Server unavailable or request rejected. Local work is preserved. Check the connection or re-pair if this device was revoked."
     }

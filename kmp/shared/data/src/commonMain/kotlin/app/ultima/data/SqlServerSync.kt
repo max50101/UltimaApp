@@ -67,6 +67,8 @@ class SqlServerSync(
             currentToken.value = value
         }
     private var grant: Pair<ServerConnection, JoinReply>? = null
+    /** From the server's identity answer; shown only while connected. */
+    private var accountNumber: AccountId? = null
     private var message =
         "Tasks, timer ownership and targeted reminders synchronize when connected. Local delivery requires the recipient app to remain open."
 
@@ -188,6 +190,7 @@ class SqlServerSync(
                 workspaceVersion = workspaceVersion,
                 time = binding?.let { timeSync?.cached(it.deviceId) },
                 message = message,
+                accountNumber = if (token != null) accountNumber else null,
             )
         }
     }
@@ -208,6 +211,7 @@ class SqlServerSync(
             throw SyncFailure(
                 "Server identity differs from this workspace. Use its original server/account."
             )
+        accountNumber = number(identity.accountNumber)
     }
 
     override suspend fun pair(
@@ -341,6 +345,7 @@ class SqlServerSync(
         }
         token = secret
         grant = null
+        accountNumber = number(identity.accountNumber)
         message =
             if (sessionOnly)
                 "Connected for this app session only. Re-pair after reopening. Account tasks, time and reminders synchronize when connected."
@@ -619,6 +624,9 @@ class SqlServerSync(
         val (a, t) = connected()
         joins().decline(a, t, id)
     }
+
+    /** Older servers send no number; a malformed one is not shown. */
+    private fun number(digits: String) = runCatching { AccountId(digits) }.getOrNull()
 
     private fun samePin(first: ServerConnection, second: ServerConnection) =
         first.certificatePin.replace(":", "").lowercase() == second.certificatePin.replace(":", "").lowercase()

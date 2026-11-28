@@ -210,3 +210,22 @@ Tests: `ServerAnnouncementTest` (accepted private addresses and their normal for
 
 Not verified: discovery between two computers, through a router with client isolation and on macOS (step 8).
 
+
+### Step 6, screens (2026-11-26)
+
+Built in the existing style of the Server & devices screen, without the prototype update the plan asked for first (the user chose to go ahead without it).
+
+- **Account ID on a connected device.** The server already returned the number with the identity answer (step 2); `SqlServerSync` now keeps it in memory from that answer and `ServerStatus.accountNumber` carries it while connected. The Connection status section shows it grouped in threes with Copy. The UUID shown on a locked workspace for `recover-pairing` is now labelled **Account UUID**, so the two are not confused.
+- **New device, `AccountJoinCard`.** On an unlinked, offline workspace **Join my account** comes first and the link form follows as **Or connect with a link**. The card looks for the server by itself (three seconds of `ServerDiscovery.browse`), then asks for the account ID, the device name and the same consents as pairing; linking local records must be ticked. One server found is shown; several are offered to choose from; none opens a field for the address. Then it waits, shows the check code, and ends joined, declined, expired or failed with its reason.
+- **Connected device, `JoinApprovalDialog`.** Shown over every screen of an unlocked workspace while a request is open. Allow needs the code this device computed and a ticked "<device> shows the same code"; Decline is always possible; clicking outside does nothing. A request answered by another device of the account says so and offers only Decline.
+- **`ServerPresenter`** takes `AccountJoining` and `ServerDiscovery` (optional; without them only links are offered). The new device checks its request every two seconds while waiting or comparing; a SyncFailure ends the attempt with its message, a network failure keeps waiting until thirty seconds after expiry. The connected device lists join requests every five seconds while connected, every two while one is open. Browsing does not hold the presenter's lock.
+
+Deviations from the plan:
+
+- **Several servers: the user chooses** instead of the account ID being tried against each. An unknown ID is answered like a known one, so trying all of them would leave a waiting request on every other server.
+- **No system notification** for a join request yet; the dialog appears when the application window is open.
+- **Joining is offered only on an unlinked workspace.** A locked workspace re-pairs with a link as before.
+
+Tests: `ServerPresenterTest` (found server, mistyped ID never sent, waiting, code, allowed, declined, failed, nothing found, cancel; connected side lists only open requests and allows or declines them), `ServerUiTest` (join form with the found server and the required consent, the code on the new device, Allow disabled until the code is shown and compared, Account ID with Copy), `AccountJoinFlowTest` now also asserts the account number on both devices against the real server. `./release-checks.sh clients` passes; `python3 backend/scripts/test-postgres.py --clients`: 52 server and 76 client storage tests, none skipped.
+
+Not verified: the flow between this PC and the Mac in the running application (step 8).

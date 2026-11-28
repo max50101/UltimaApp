@@ -92,6 +92,8 @@ class AccountJoinFlowTest {
                                 sql.createStatement().executeQuery("SELECT number FROM $schema.account").use { it.next(); it.getString(1) }
                             }
                             val accountId = AccountId(number)
+                            // The connected device learns the number from the server, to show it.
+                            assertEquals(accountId, first.sync.status().accountNumber)
 
                             // Without consent to link local records nothing is sent; plain HTTP is refused.
                             assertFailsWith<SyncFailure> { laptop.sync.startJoin(endpoint, accountId, "Laptop", false, true) }
@@ -126,6 +128,7 @@ class AccountJoinFlowTest {
                             assertEquals(first.sync.status().account!!.accountId, account.accountId)
                             // The workspace pins the certificate the join request was sent over.
                             assertEquals(pin, account.connection.certificatePin)
+                            assertEquals(accountId, status.accountNumber)
                             assertTrue(first.sync.devices().first.any { it.name == "Laptop" })
                             assertTrue(first.sync.joinRequests().isEmpty())
                             assertFailsWith<SyncFailure> { laptop.sync.advanceJoin() }

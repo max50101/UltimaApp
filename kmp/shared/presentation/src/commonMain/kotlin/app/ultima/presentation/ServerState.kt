@@ -15,6 +15,36 @@ data class ServerState(
     val lastSyncLabel: String = "Never synced",
     val timeReviewLabels: Map<String, String> = emptyMap(),
     val pausedLabels: Map<String, String> = emptyMap(),
+    /** Joining by account ID is possible in this runtime (ADR-032). */
+    val joinAvailable: Boolean = false,
+    /** New device: where joining by account ID stands; null when not joining. */
+    val join: JoinView? = null,
+    /** Connected device: live requests to join this account by its ID. */
+    val joinApprovals: List<JoinApproval> = emptyList(),
+)
+
+/** Where joining by account ID stands on the new device. */
+enum class JoinStage {
+    /** Looking for a server announced on the local network. */
+    SEARCHING,
+    /** The user enters the account ID and picks or types the server. */
+    ENTER,
+    /** Waiting for a connected device of the account to answer. */
+    WAITING,
+    /** Both devices show [JoinView.code]; the user compares them on the connected device. */
+    COMPARE,
+    DECLINED,
+    EXPIRED,
+    /** Ended with the message in [ServerState.error]. */
+    FAILED,
+}
+
+data class JoinView(
+    val stage: JoinStage,
+    /** Server addresses announced on the local network, in a stable order. */
+    val servers: List<String> = emptyList(),
+    /** Six digits, set in [JoinStage.COMPARE]. */
+    val code: String? = null,
 )
 
 sealed interface ServerIntent {
@@ -52,6 +82,26 @@ sealed interface ServerIntent {
         val sessionOnly: Boolean,
         val allowHttp: Boolean,
     ) : ServerIntent
+
+    /** New device: look for servers on the local network and open the join form. */
+    data object FindServers : ServerIntent
+
+    /** New device: ask to join the account [accountId] (as typed) on [endpoint]. */
+    data class StartJoin(
+        val endpoint: String,
+        val accountId: String,
+        val deviceName: String,
+        val linkGuest: Boolean,
+        val sessionOnly: Boolean,
+    ) : ServerIntent
+
+    /** New device: stop joining by account ID and close the join form. */
+    data object CancelJoin : ServerIntent
+
+    /** Connected device: allow a join request after the user compared the codes. */
+    data class AllowJoin(val id: String) : ServerIntent
+
+    data class DeclineJoin(val id: String) : ServerIntent
 
     /** Stop waiting for approval on this device. */
     data object CancelPairing : ServerIntent

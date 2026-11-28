@@ -30,7 +30,11 @@ internal fun ServerPairingForm(
     ) {
         Column(Modifier.padding(24.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
             Text(
-                if (linked == null) "Connect this workspace" else "Reconnect this workspace",
+                when {
+                    linked != null -> "Reconnect this workspace"
+                    state.joinAvailable -> "Or connect with a link"
+                    else -> "Connect this workspace"
+                },
                 style = MaterialTheme.typography.titleMedium,
                 fontWeight = FontWeight.SemiBold,
             )
@@ -173,7 +177,7 @@ internal fun ServerPairingForm(
 }
 
 @Composable
-private fun ConsentCheck(
+internal fun ConsentCheck(
     checked: Boolean,
     label: String,
     enabled: Boolean,
