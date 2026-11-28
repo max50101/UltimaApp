@@ -10,6 +10,8 @@ data class InboxState(
     val status: InboxStatus = InboxStatus(),
     val draft: String = "",
     val recipient: String? = null,
+    /** The file chosen for the message being written; nothing is queued until Send. */
+    val attachment: String? = null,
     val busy: Boolean = false,
     val error: String? = null,
 )
@@ -18,6 +20,11 @@ sealed interface InboxIntent {
     data class Draft(val text: String) : InboxIntent
 
     data class Recipient(val id: String) : InboxIntent
+
+    /** Adds the file at [source] to the draft, replacing one chosen before. */
+    data class Attach(val source: String) : InboxIntent
+
+    data object Detach : InboxIntent
 
     data object Send : InboxIntent
 
@@ -28,7 +35,10 @@ sealed interface InboxIntent {
     data class Cancel(val id: String) : InboxIntent
 }
 
-class InboxPresenter(private val repository: InboxRepository) {
+class InboxPresenter(
+    private val repository: InboxRepository,
+    private val files: FileTransfers? = null,
+) {
     private val mutable = MutableStateFlow(InboxState())
     val state = mutable.asStateFlow()
     private val gate = Mutex()
@@ -50,6 +60,14 @@ class InboxPresenter(private val repository: InboxRepository) {
                 mutable.update { it.copy(recipient = intent.id, error = null) }
                 return
             }
+            is InboxIntent.Attach -> {
+                mutable.update { it.copy(attachment = intent.source, error = null) }
+                return
+            }
+            InboxIntent.Detach -> {
+                mutable.update { it.copy(attachment = null, error = null) }
+                return
+            }
             else -> Unit
         }
         gate.withLock {
@@ -60,16 +78,39 @@ class InboxPresenter(private val repository: InboxRepository) {
                 when (intent) {
                     is InboxIntent.Draft -> Unit
                     is InboxIntent.Recipient -> Unit
+                    is InboxIntent.Attach -> Unit
+                    InboxIntent.Detach -> Unit
                     InboxIntent.Send -> {
                         val value = mutable.value
-                        repository.queueText(
-                            value.recipient ?: throw SyncFailure("Choose a recipient."),
-                            value.draft,
-                        )
+                        val recipient = value.recipient ?: throw SyncFailure("Choose a recipient.")
+                        // The file is queued first so that the message can name it; if the
+                        // message is then refused, the file does not go out alone.
+                        val file =
+                            value.attachment?.let { source ->
+                                (files ?: throw SyncFailure("Files are unavailable."))
+                                    .queueUpload(recipient, source)
+                            }
+                        try {
+                            repository.queueText(recipient, value.draft, file)
+                        } catch (failure: Exception) {
+                            if (file != null)
+                                withContext(NonCancellable) {
+                                    try {
+                                        files?.cancel(file)
+                                    } catch (_: Exception) {
+                                        // The entry stays on Files, where it can be cancelled.
+                                    }
+                                }
+                            throw failure
+                        }
                         mutable.update {
-                            if (it.draft == value.draft && it.recipient == value.recipient)
-                                it.copy(draft = "")
-                            else it
+                            it.copy(
+                                draft =
+                                    if (it.draft == value.draft && it.recipient == value.recipient) ""
+                                    else it.draft,
+                                attachment =
+                                    if (it.attachment == value.attachment) null else it.attachment,
+                            )
                         }
                     }
                     InboxIntent.Refresh -> repository.refreshInbox()

@@ -16,6 +16,7 @@ import app.ultima.platform.desktop.TerminalComponent
 import app.ultima.platform.desktop.chooseTransferFile
 import app.ultima.platform.desktop.chooseWorkspaceDirectory
 import app.ultima.presentation.FileIntent
+import app.ultima.presentation.InboxIntent
 import app.ultima.presentation.TerminalsIntent
 import app.ultima.ui.DesktopWorkspaceScreen
 import app.ultima.ui.WorkspaceMenu
@@ -95,14 +96,24 @@ internal fun DesktopApplication(controller: DesktopController, exit: () -> Unit)
         }
     }
 
-    fun pickTransfer(recipient: String? = null, id: String? = null, name: String? = null) {
+    /** With [attach], the chosen file only joins the message draft; nothing is queued yet. */
+    fun pickTransfer(
+        recipient: String? = null,
+        id: String? = null,
+        name: String? = null,
+        attach: Boolean = false,
+    ) {
         if (pickingFile) return
         val directory = state.directory ?: return
         scope.launch {
             pickingFile = true
             try {
                 val selected = chooseTransferFile(id != null, name)
-                if (selected != null)
+                if (selected != null && attach) {
+                    // The draft belongs to the workspace the picker was opened in.
+                    if (state.directory == directory)
+                        controller.sendInbox(InboxIntent.Attach(selected.toString()))
+                } else if (selected != null)
                     controller.sendFiles(
                         directory,
                         if (id != null) FileIntent.Save(id, selected.toString())
@@ -202,6 +213,7 @@ internal fun DesktopApplication(controller: DesktopController, exit: () -> Unit)
                                 filePickerBusy = pickingFile,
                                 chooseFile = { recipient -> pickTransfer(recipient = recipient) },
                                 saveFile = { id, name -> pickTransfer(id = id, name = name) },
+                                attachFile = { pickTransfer(attach = true) },
                                 workspaceActions = {
                                     WorkspaceToolbar(
                                         state,

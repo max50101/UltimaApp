@@ -103,20 +103,7 @@ internal fun FileTransferCard(
             }
         }
         Text(
-            when (item.phase) {
-                TransferPhase.PREPARING -> "Preparing private snapshot"
-                TransferPhase.QUEUED -> "Queued locally"
-                TransferPhase.UPLOADING -> "Uploading"
-                TransferPhase.UPLOADED ->
-                    if (item.shareable) "Uploaded sharing source" else "Accepted by server"
-                TransferPhase.AVAILABLE -> "Available — choose Save as to download"
-                TransferPhase.DOWNLOADING -> "Downloading and verifying"
-                TransferPhase.DOWNLOADED -> "Saved and verified"
-                TransferPhase.CANCEL_PENDING -> "Cancellation waiting for server"
-                TransferPhase.CANCELLED -> "Cancelled"
-                TransferPhase.FAILED -> "Transfer needs attention"
-                TransferPhase.EXPIRED -> "Server access ended or expired"
-            },
+            transferPhaseText(item),
             style = MaterialTheme.typography.labelLarge,
             color = WorkspaceStyle.muted,
         )
@@ -132,6 +119,12 @@ internal fun FileTransferCard(
                 color = WorkspaceStyle.muted,
             )
         }
+        if (item.attached)
+            Text(
+                "Attached to a message",
+                style = MaterialTheme.typography.bodySmall,
+                color = WorkspaceStyle.muted,
+            )
         if (item.direction == TransferDirection.INCOMING && item.receiptPending)
             Text(
                 "Saved locally · receipt waiting to send",
@@ -165,16 +158,7 @@ internal fun FileTransferCard(
             }
         item.error?.let { Text(it, color = MaterialTheme.colorScheme.error) }
         FlowRow(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-            if (
-                item.direction == TransferDirection.INCOMING &&
-                    item.phase in
-                        setOf(
-                            TransferPhase.AVAILABLE,
-                            TransferPhase.DOWNLOADED,
-                            TransferPhase.CANCELLED,
-                            TransferPhase.FAILED,
-                        )
-            ) {
+            if (item.savable) {
                 AppButton(onClick = { onSave(item.id, item.name) }, enabled = !busy && !pickerBusy) {
                     Text(
                         if (item.phase == TransferPhase.DOWNLOADED) "Save another copy"
@@ -282,7 +266,36 @@ internal fun TransferHead(
     }
 }
 
-private fun fileSize(bytes: Long) =
+/** A received file that can be saved now, also again after a save or a failed attempt. */
+internal val FileTransferItem.savable
+    get() =
+        direction == TransferDirection.INCOMING &&
+            phase in
+                setOf(
+                    TransferPhase.AVAILABLE,
+                    TransferPhase.DOWNLOADED,
+                    TransferPhase.CANCELLED,
+                    TransferPhase.FAILED,
+                )
+
+/** What a transfer is doing now, in one line. */
+internal fun transferPhaseText(item: FileTransferItem) =
+    when (item.phase) {
+        TransferPhase.PREPARING -> "Preparing private snapshot"
+        TransferPhase.QUEUED -> "Queued locally"
+        TransferPhase.UPLOADING -> "Uploading"
+        TransferPhase.UPLOADED ->
+            if (item.shareable) "Uploaded sharing source" else "Accepted by server"
+        TransferPhase.AVAILABLE -> "Available — choose Save as to download"
+        TransferPhase.DOWNLOADING -> "Downloading and verifying"
+        TransferPhase.DOWNLOADED -> "Saved and verified"
+        TransferPhase.CANCEL_PENDING -> "Cancellation waiting for server"
+        TransferPhase.CANCELLED -> "Cancelled"
+        TransferPhase.FAILED -> "Transfer needs attention"
+        TransferPhase.EXPIRED -> "Server access ended or expired"
+    }
+
+internal fun fileSize(bytes: Long) =
     when {
         bytes < 1024 -> "$bytes B"
         bytes < 1048576 -> "${bytes/1024} KiB"

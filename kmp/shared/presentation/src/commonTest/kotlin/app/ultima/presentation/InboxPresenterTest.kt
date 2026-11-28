@@ -12,6 +12,7 @@ class InboxPresenterTest {
         var pending: CompletableDeferred<Unit>? = null
         val started = CompletableDeferred<Unit>()
         val sent = mutableListOf<Pair<String, String>>()
+        val files = mutableListOf<String?>()
 
         override suspend fun inboxStatus() =
             InboxStatus(true, listOf(PairedDevice("laptop", "Laptop", false)))
@@ -21,6 +22,7 @@ class InboxPresenterTest {
             started.complete(Unit)
             pending?.await()
             sent.add(recipient to text)
+            files.add(fileId)
         }
 
         override suspend fun refreshInbox() = Unit
@@ -66,4 +68,67 @@ class InboxPresenterTest {
         assertEquals("Next text", presenter.state.value.draft)
         assertEquals(listOf("laptop" to "First text"), repository.sent)
     }
+    private class Transfers : FileTransfers {
+        val queued = mutableListOf<Pair<String, String>>()
+        val cancelled = mutableListOf<String>()
+
+        override suspend fun status() = FileTransferStatus()
+
+        override suspend fun queueUpload(recipient: String, source: String): String {
+            queued.add(recipient to source)
+            return "file-${queued.size}"
+        }
+
+        override suspend fun save(id: String, destination: String) = Unit
+
+        override suspend fun retry(id: String) = Unit
+
+        override suspend fun cancel(id: String) {
+            cancelled.add(id)
+        }
+
+        override suspend fun refresh() = Unit
+
+        override suspend fun step() = false
+    }
+
+    @Test
+    fun anAttachedFileIsQueuedOnlyOnSendAndNamedByTheMessage() = runBlocking {
+        val repository = Repository().apply { reject = false }
+        val transfers = Transfers()
+        val presenter = InboxPresenter(repository, transfers)
+        presenter.handle(InboxIntent.Recipient("laptop"))
+        presenter.handle(InboxIntent.Attach("/home/me/first.pdf"))
+        presenter.handle(InboxIntent.Attach("/home/me/plan.pdf"))
+        assertTrue(transfers.queued.isEmpty())
+        presenter.handle(InboxIntent.Send)
+        assertEquals(listOf("laptop" to "/home/me/plan.pdf"), transfers.queued)
+        assertEquals(listOf("laptop" to ""), repository.sent)
+        assertEquals(listOf<String?>("file-1"), repository.files)
+        assertNull(presenter.state.value.attachment)
+
+        // Removed before sending: the message goes without a file.
+        presenter.handle(InboxIntent.Attach("/home/me/other.pdf"))
+        presenter.handle(InboxIntent.Detach)
+        presenter.handle(InboxIntent.Draft("Only text"))
+        presenter.handle(InboxIntent.Send)
+        assertEquals(1, transfers.queued.size)
+        assertEquals(listOf<String?>("file-1", null), repository.files)
+    }
+
+    @Test
+    fun aFileDoesNotGoOutAloneWhenItsMessageIsRefused() = runBlocking {
+        val repository = Repository()
+        val transfers = Transfers()
+        val presenter = InboxPresenter(repository, transfers)
+        presenter.handle(InboxIntent.Recipient("laptop"))
+        presenter.handle(InboxIntent.Draft("With a file"))
+        presenter.handle(InboxIntent.Attach("/home/me/plan.pdf"))
+        presenter.handle(InboxIntent.Send)
+        assertEquals(listOf("file-1"), transfers.cancelled)
+        assertEquals("Local save failed", presenter.state.value.error)
+        assertEquals("With a file", presenter.state.value.draft)
+        assertEquals("/home/me/plan.pdf", presenter.state.value.attachment)
+    }
+
 }

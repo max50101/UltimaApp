@@ -29,6 +29,7 @@ fun DesktopWorkspaceScreen(
     filePickerBusy: Boolean = false,
     chooseFile: (String) -> Unit = {},
     saveFile: (String, String) -> Unit = { _, _ -> },
+    attachFile: () -> Unit = {},
     terminals: TerminalsState = TerminalsState(),
     onTerminals: (TerminalsIntent) -> Unit = {},
     terminalSurface: @Composable (TerminalSession, Modifier) -> Unit = { _, _ -> },
@@ -118,6 +119,7 @@ fun DesktopWorkspaceScreen(
                                             filePickerBusy,
                                             chooseFile,
                                             saveFile,
+                                            attachFile,
                                         )
                                     WorkspaceDestination.TERMINALS ->
                                         TerminalsScreen(

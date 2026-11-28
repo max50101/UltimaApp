@@ -8,12 +8,16 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.semantics.*
 import androidx.compose.ui.unit.dp
+import app.ultima.domain.FileTransferItem
 import app.ultima.domain.InboxDelivery
 import app.ultima.domain.PairedDevice
+import app.ultima.domain.TransferPhase
 import app.ultima.presentation.*
 
 /** The Messages tab of Shared inbox: the text composer while it is open, then the messages. */
@@ -22,6 +26,10 @@ internal fun LazyListScope.inboxMessages(
     state: InboxState,
     composer: Boolean,
     onIntent: (InboxIntent) -> Unit,
+    files: FileTransferView = FileTransferView(),
+    pickerBusy: Boolean = false,
+    attachFile: () -> Unit = {},
+    saveFile: (String, String) -> Unit = { _, _ -> },
 ) {
     state.error?.let { error ->
         item {
@@ -58,16 +66,42 @@ internal fun LazyListScope.inboxMessages(
                         )
                     },
                 )
+                val attachment = state.attachment
+                if (attachment != null)
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text(
+                            // Only the name: the folder it comes from is nobody else's business.
+                            "Attached: " + attachment.substringAfterLast('/').substringAfterLast('\\'),
+                            Modifier.testTag("inbox-attachment"),
+                            style = MaterialTheme.typography.labelLarge,
+                        )
+                        TextButton(
+                            onClick = { onIntent(InboxIntent.Detach) },
+                            enabled = !state.busy,
+                        ) {
+                            Text("Remove")
+                        }
+                    }
                 FlowRow(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                     AppButton(
                         onClick = { onIntent(InboxIntent.Send) },
                         enabled =
                             !state.busy &&
                                 state.status.devices.any { it.id == state.recipient } &&
-                                state.draft.isNotBlank(),
+                                (state.draft.isNotBlank() || attachment != null),
                     ) {
                         Text("Queue text")
                     }
+                    if (files.status.linked)
+                        AppOutlinedButton(
+                            onClick = attachFile,
+                            enabled = !state.busy && !pickerBusy,
+                        ) {
+                            Text(if (attachment == null) "Attach file" else "Choose another file")
+                        }
                     TextButton(
                         onClick = { onIntent(InboxIntent.Retry) },
                         enabled = !state.busy,
@@ -133,12 +167,21 @@ internal fun LazyListScope.inboxMessages(
             item.receiptNotice?.let {
                 Text(it, style = MaterialTheme.typography.bodySmall)
             }
-            Surface(
-                Modifier.fillMaxWidth(),
-                color = Color(0xFFF6F6F9),
-                shape = RoundedCornerShape(12.dp),
-            ) {
-                SelectionContainer { Text(item.text, Modifier.padding(14.dp)) }
+            if (item.text.isNotBlank())
+                Surface(
+                    Modifier.fillMaxWidth(),
+                    color = Color(0xFFF6F6F9),
+                    shape = RoundedCornerShape(12.dp),
+                ) {
+                    SelectionContainer { Text(item.text, Modifier.padding(14.dp)) }
+                }
+            item.fileId?.let { id ->
+                MessageFile(
+                    files.status.items.firstOrNull { it.id == id },
+                    received,
+                    files.busy || pickerBusy,
+                    saveFile,
+                )
             }
             item.error?.let { Text(it, color = MaterialTheme.colorScheme.error) }
             if (item.status in setOf(InboxDelivery.QUEUED, InboxDelivery.FAILED))
@@ -151,6 +194,44 @@ internal fun LazyListScope.inboxMessages(
         }
     }
 
+}
+
+/**
+ * The file a message carries, as one line. The file is an ordinary transfer listed on Files; it is
+ * missing here while it has not arrived, or once this device no longer lists it.
+ */
+@Composable
+private fun MessageFile(
+    file: FileTransferItem?,
+    received: Boolean,
+    busy: Boolean,
+    saveFile: (String, String) -> Unit,
+) {
+    Row(
+        Modifier.fillMaxWidth().testTag("message-file"),
+        horizontalArrangement = Arrangement.spacedBy(12.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Column(Modifier.weight(1f)) {
+            Text(
+                file?.name ?: "Attached file",
+                style = MaterialTheme.typography.titleSmall,
+            )
+            Text(
+                when {
+                    file != null -> "${fileSize(file.size)} · ${transferPhaseText(file)}"
+                    received -> "Not on this device yet. It appears when the sender's upload finishes."
+                    else -> "No longer listed on this device."
+                },
+                style = MaterialTheme.typography.bodySmall,
+                color = WorkspaceStyle.muted,
+            )
+        }
+        if (file != null && file.savable)
+            AppOutlinedButton(onClick = { saveFile(file.id, file.name) }, enabled = !busy) {
+                Text(if (file.phase == TransferPhase.DOWNLOADED) "Save another copy" else "Save as…")
+            }
+    }
 }
 
 /** One explicit choice among the account's other devices; nothing is chosen in advance. */

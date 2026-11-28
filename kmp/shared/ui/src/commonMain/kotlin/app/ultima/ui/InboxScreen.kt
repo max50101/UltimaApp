@@ -31,6 +31,7 @@ fun InboxScreen(
     pickerBusy: Boolean = false,
     chooseFile: (String) -> Unit = {},
     saveFile: (String, String) -> Unit = { _, _ -> },
+    attachFile: () -> Unit = {},
 ) {
     var tab by rememberSaveable { mutableStateOf(InboxTab.MESSAGES) }
     var composing by rememberSaveable { mutableStateOf<InboxTab?>(null) }
@@ -107,7 +108,16 @@ fun InboxScreen(
                         ScreenNote("Pair this workspace in Server to send and receive text and files.")
                     }
                 }
-            else if (onMessages) inboxMessages(state, composing == InboxTab.MESSAGES, onIntent)
+            else if (onMessages)
+                inboxMessages(
+                    state,
+                    composing == InboxTab.MESSAGES,
+                    onIntent,
+                    files,
+                    pickerBusy,
+                    attachFile,
+                    saveFile,
+                )
             else
                 inboxFiles(
                     files,

@@ -147,4 +147,98 @@ class InboxScreenTest {
             onNodeWithText("Choose file to send").assertIsEnabled().performClick()
             assertEquals(listOf("laptop"), chosen)
         }
+    @org.junit.Test(timeout = 30000)
+    fun aMessageShowsItsFileAndTheComposerAttachesOne() =
+        runDesktopComposeUiTest(width = 1440, height = 1000) {
+            fun file(id: String, name: String, direction: TransferDirection, phase: TransferPhase) =
+                FileTransferItem(id, name, "Laptop", 2048, 0, direction, phase, attached = true)
+            var state by
+                mutableStateOf(
+                    InboxState(
+                        status =
+                            InboxStatus(
+                                true,
+                                listOf(PairedDevice("laptop", "Laptop", false)),
+                                listOf(
+                                    InboxItem(
+                                        "with-file",
+                                        "Laptop",
+                                        "",
+                                        InboxDelivery.RECEIVED,
+                                        2,
+                                        fileId = "arrived",
+                                    ),
+                                    InboxItem(
+                                        "waiting",
+                                        "Laptop",
+                                        "The file follows",
+                                        InboxDelivery.RECEIVED,
+                                        1,
+                                        fileId = "missing",
+                                    ),
+                                ),
+                            ),
+                        recipient = "laptop",
+                    )
+                )
+            val saves = mutableListOf<String>()
+            var picker = 0
+            setContent {
+                DesktopWorkspaceScreen(
+                    TaskBoardState(loading = false),
+                    ActivityState(destination = WorkspaceDestination.INBOX, loading = false),
+                    {},
+                    {},
+                    inbox = state,
+                    onInbox = { intent ->
+                        state =
+                            when (intent) {
+                                is InboxIntent.Detach -> state.copy(attachment = null)
+                                else -> state
+                            }
+                    },
+                    files =
+                        FileTransferView(
+                            status =
+                                FileTransferStatus(
+                                    linked = true,
+                                    items =
+                                        listOf(
+                                            file(
+                                                "arrived",
+                                                "plan.pdf",
+                                                TransferDirection.INCOMING,
+                                                TransferPhase.AVAILABLE,
+                                            )
+                                        ),
+                                )
+                        ),
+                    saveFile = { id, _ -> saves.add(id) },
+                    attachFile = { picker++ },
+                )
+            }
+            // The file is one line in its message, saved from here as from Files.
+            onNodeWithText("plan.pdf").assertIsDisplayed()
+            onNodeWithText("Save as…").performClick()
+            assertEquals(listOf("arrived"), saves)
+            onNodeWithText("The file follows").assertIsDisplayed()
+            onNodeWithText("Not on this device yet. It appears when the sender's upload finishes.")
+                .assertIsDisplayed()
+
+            onNodeWithText("New message").performClick()
+            onNodeWithText("Queue text").assertIsNotEnabled()
+            onNodeWithText("Attach file").performClick()
+            assertEquals(1, picker)
+            state = state.copy(attachment = "/home/me/private folder/notes.zip")
+            // Only the name is shown, and a file alone is enough to send.
+            onNodeWithTag("inbox-attachment").assertTextEquals("Attached: notes.zip")
+            onNodeWithText("Queue text").assertIsEnabled()
+            onNodeWithText("Remove").performClick()
+            onNodeWithTag("inbox-attachment").assertDoesNotExist()
+            onNodeWithText("Queue text").assertIsNotEnabled()
+
+            onNodeWithTag("inbox-tab-files").performClick()
+            onNodeWithText("Attached to a message").assertIsDisplayed()
+        }
+
 }

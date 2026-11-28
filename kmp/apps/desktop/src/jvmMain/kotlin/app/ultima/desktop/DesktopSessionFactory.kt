@@ -88,6 +88,8 @@ internal class DesktopSessionFactory : WorkspaceSessionFactory {
         val terminalHost = PtyTerminalHost()
         val terminalAudit = SqlTerminalAudit(database, dispatcher)
         val terminalSharing = DesktopTerminalSharing(terminalHost, sync, resources.transport, terminalAudit)
+        val transfers =
+            DesktopFileTransfers(database, dispatcher, sync, resources.transport, resources.directory)
         return DesktopSession(
             resources,
             board,
@@ -95,16 +97,8 @@ internal class DesktopSessionFactory : WorkspaceSessionFactory {
             server,
             sync,
             focus,
-            InboxPresenter(sync),
-            FileTransferPresenter(
-                DesktopFileTransfers(
-                    database,
-                    dispatcher,
-                    sync,
-                    resources.transport,
-                    resources.directory,
-                )
-            ),
+            InboxPresenter(sync, transfers),
+            FileTransferPresenter(transfers),
             TerminalsPresenter(
                 terminalHost,
                 terminalSharing,
