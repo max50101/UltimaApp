@@ -71,7 +71,7 @@ internal class PgInboxRepository(private val connection: Connection) : InboxRepo
     ): InboxText =
         connection
             .rows(
-                "INSERT INTO inbox_text(account_id,id,sender_id,sender_name,recipient_id,body,request_hash,created_at,expires_at) VALUES(?,?,?,?,?,?,?,?,?) RETURNING *",
+                "INSERT INTO inbox_text(account_id,id,sender_id,sender_name,recipient_id,body,request_hash,created_at,expires_at,file_id) VALUES(?,?,?,?,?,?,?,?,?,?) RETURNING *",
                 principal.accountId,
                 uuid(request.id),
                 principal.deviceId,
@@ -81,6 +81,7 @@ internal class PgInboxRepository(private val connection: Connection) : InboxRepo
                 hash,
                 now,
                 expires,
+                request.fileId?.let(::uuid),
             ) {
                 it.message()
             }
@@ -107,5 +108,6 @@ internal class PgInboxRepository(private val connection: Connection) : InboxRepo
             getLong("created_at"),
             getLong("expires_at"),
             getLong("sequence"),
+            getString("file_id"),
         )
 }

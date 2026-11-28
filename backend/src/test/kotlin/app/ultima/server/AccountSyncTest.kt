@@ -319,5 +319,34 @@ class AccountSyncTest {
         now+=1001
         assertNotNull(inbox.send(sender,request.copy(id=id())))
     }
+    @Test fun aMessageNamesItsFileAndOlderRequestsKeepTheirHash() {
+        val store=database()
+        val identity=IdentityService(store)
+        val (sender,_)=identity.bootstrapDevice()
+        val ticket=identity.createPairing(sender)
+        val join=JoinRequest(ticket.code,id(),"Laptop")
+        identity.join(join);identity.confirm(sender,ticket.id)
+        val recipient=store.authenticate(requireNotNull(identity.join(join).credential))
+        val inbox=InboxService(store)
+        val file=id()
+        val attached=SendInboxText(id(),recipient.deviceId.toString(),"",file)
+        val sent=inbox.send(sender,attached)
+        assertEquals(file,sent.fileId)
+        assertEquals(sent,inbox.send(sender,attached))
+        assertEquals(listOf(sent),inbox.pull(recipient,0).messages)
+        // The file is part of what was sent: the same message cannot be repointed.
+        assertEquals(409,assertFailsWith<ApiFailure>{inbox.send(sender,attached.copy(fileId=id()))}.status)
+        assertEquals(409,assertFailsWith<ApiFailure>{inbox.send(sender,attached.copy(fileId=null,text="x"))}.status)
+        assertEquals(400,assertFailsWith<ApiFailure>{inbox.send(sender,attached.copy(id=id(),fileId="not-a-file"))}.status)
+        assertEquals(400,assertFailsWith<ApiFailure>{inbox.send(sender,attached.copy(id=id(),fileId=null))}.status)
+        // A message stored before the field existed is retried with the hash it was stored under.
+        val old=SendInboxText(id(),recipient.deviceId.toString(),"Queued before the upgrade")
+        val hash=sha256("""{"id":"${old.id}","recipientDeviceId":"${old.recipientDeviceId}","text":"${old.text}"}""")
+        store.transaction(sender) { c -> c.execute("INSERT INTO inbox_text(account_id,id,sender_id,sender_name,recipient_id,body,request_hash,created_at,expires_at) VALUES(?,?,?,'Desktop',?,?,?,?,?)",sender.accountId,java.util.UUID.fromString(old.id),sender.deviceId,recipient.deviceId,old.text,hash,System.currentTimeMillis(),System.currentTimeMillis()+100000) }
+        val again=inbox.send(sender,old)
+        assertEquals(old.text,again.text);assertNull(again.fileId)
+        assertFalse("fileId" in syncJson.encodeToString(SendInboxText.serializer(),old))
+        assertFalse("fileId" in syncJson.encodeToString(InboxText.serializer(),again))
+    }
 
 }

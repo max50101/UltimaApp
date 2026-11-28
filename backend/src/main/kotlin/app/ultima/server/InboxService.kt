@@ -16,8 +16,10 @@ class InboxService(
         database.readWrite(principal) { session ->
             uuid(request.id)
             uuid(request.recipientDeviceId)
+            // A file is only named here: the transfer has its own queue and may arrive later.
+            request.fileId?.let(::uuid)
             if (
-                request.text.isBlank() ||
+                (request.text.isBlank() && request.fileId == null) ||
                     request.text.toByteArray(Charsets.UTF_8).size > INBOX_TEXT_MAX_BYTES
             )
                 throw ApiFailure(400, "invalid_inbox_text", "Send nonempty text up to 16 KiB.")
