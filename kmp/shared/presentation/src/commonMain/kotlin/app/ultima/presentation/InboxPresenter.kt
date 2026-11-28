@@ -35,6 +35,12 @@ sealed interface InboxIntent {
     data class Cancel(val id: String) : InboxIntent
 }
 
+/** The server's limit for a message text (`INBOX_TEXT_MAX_BYTES` in the protocol). */
+private const val INBOX_TEXT_LIMIT_BYTES = 16384
+
+/** The last part of a path, for either kind of separator. */
+fun fileName(source: String) = source.substringAfterLast('/').substringAfterLast('\\')
+
 class InboxPresenter(
     private val repository: InboxRepository,
     private val files: FileTransfers? = null,
@@ -83,15 +89,24 @@ class InboxPresenter(
                     InboxIntent.Send -> {
                         val value = mutable.value
                         val recipient = value.recipient ?: throw SyncFailure("Choose a recipient.")
-                        // The file is queued first so that the message can name it; if the
-                        // message is then refused, the file does not go out alone.
+                        // Checked before the file is copied: a refused text must not cost a
+                        // snapshot of up to 64 MiB.
+                        if (value.draft.encodeToByteArray().size > INBOX_TEXT_LIMIT_BYTES)
+                            throw SyncFailure("Send nonempty text up to 16 KiB.")
+                        // A message is never sent with an empty text: a device that does not
+                        // know about files yet would refuse it and stop receiving text.
+                        val text =
+                            value.draft.ifBlank { value.attachment?.let(::fileName).orEmpty() }
+                        // The file is queued first so that the message can name it. If the
+                        // message cannot be queued here, the file is withdrawn. A message the
+                        // server refuses later stays for a retry and its file is delivered.
                         val file =
                             value.attachment?.let { source ->
                                 (files ?: throw SyncFailure("Files are unavailable."))
                                     .queueUpload(recipient, source)
                             }
                         try {
-                            repository.queueText(recipient, value.draft, file)
+                            repository.queueText(recipient, text, file)
                         } catch (failure: Exception) {
                             if (file != null)
                                 withContext(NonCancellable) {
@@ -115,7 +130,17 @@ class InboxPresenter(
                     }
                     InboxIntent.Refresh -> repository.refreshInbox()
                     InboxIntent.Retry -> repository.retryInbox()
-                    is InboxIntent.Cancel -> repository.cancelInbox(intent.id)
+                    is InboxIntent.Cancel -> {
+                        // Only a send still waiting can be cancelled; its file is withdrawn too.
+                        val waiting =
+                            repository.inboxStatus().items.firstOrNull {
+                                it.id == intent.id &&
+                                    (it.status == InboxDelivery.QUEUED ||
+                                        it.status == InboxDelivery.FAILED)
+                            }
+                        repository.cancelInbox(intent.id)
+                        waiting?.fileId?.let { files?.cancel(it) }
+                    }
                     null -> Unit
                 }
                 val status = repository.inboxStatus()

@@ -1,6 +1,6 @@
 # Shared inbox: tabs and attachments
 
-2026-11-28. Plan for item H1 of [remaining-plan.md](remaining-plan.md). Step 1 (tabs) is implemented, see Done; it changes screens only. Steps 2 to 4 (a file attached to a message) follow ADR-035, which is proposed and waits for the owner.
+2026-11-28. Plan for item H1 of [remaining-plan.md](remaining-plan.md). Steps 1 to 4 are implemented, see Done. Steps 2 to 4 (a file attached to a message) follow ADR-035; the owner said to go on with all steps on 2026-11-28. Acceptance between two computers is open.
 
 ## What the user sees
 
@@ -50,7 +50,7 @@ An attachment is a normal file transfer. The message carries its ID in a new opt
 
 - The server stores the reference and does not check that the file exists. The two are sent by separate queues, and either can arrive first.
 - The receiving device looks the ID up among the files addressed to it. Found: the message shows the file line. Not found yet: "File on its way". Expired or revoked: "File no longer on the server". The text stays in every case.
-- A message may have an empty text when it has a file.
+- A message may have an empty text when it has a file. The client does not use this: a file sent alone goes under its file name as the text (review finding 1).
 - One file per message.
 
 ### Step 2. Protocol and server
@@ -71,7 +71,7 @@ An attachment is a normal file transfer. The message carries its ID in a new opt
 
 ### Step 4. Presentation and screens
 
-- `InboxPresenter` gets the file transfers as an optional second dependency. `Attach(path)` and `Detach` keep the choice in the draft. `Send` queues the file first, then the message with its ID. If the message cannot be queued, the file still goes and the error says so.
+- `InboxPresenter` gets the file transfers as an optional second dependency. `Attach(path)` and `Detach` keep the choice in the draft. `Send` queues the file first, then the message with its ID. If the message cannot be queued, the file is withdrawn.
 - The desktop picker gets a mode that returns the chosen path instead of queueing at once.
 - `InboxMessages.kt`: **Attach file**, the chosen-file line, the compact file line in a message with **Save as…**.
 - `InboxFiles.kt`: the note "Attached to a message".
@@ -101,3 +101,41 @@ Several files per message; attachments to another account (sharing stays on File
 - "Recent text" as a title is gone; the tab is the title. Files shows a note when there is no file yet.
 - Tests: `InboxScreenTest` (2), `FileTransferUiTest` (2); `./release-checks.sh clients` passes.
 - Not checked: the real application by hand.
+
+### Step 2 (2026-11-28)
+
+- `SendInboxText.fileId` and `InboxText.fileId`, both optional and never encoded when absent (`@EncodeDefault(NEVER)`). This settles both risks named in the plan without special cases: a message without a file is the same JSON as before, so its stored hash still matches and an older server still accepts it.
+- Server: `V13__inbox_text_file.sql` (`inbox_text.file_id`), `InboxService.send` accepts a blank text only with a file ID and checks the ID is a UUID; the ID is part of the request hash, so a sent message cannot be pointed at another file.
+- Test: `AccountSyncTest.aMessageNamesItsFileAndOlderRequestsKeepTheirHash`.
+
+### Step 3 (2026-11-28)
+
+- Local migration `20.sqm` (`inbox_local.file_id`); `InboxRepository.queueText(recipient, text, fileId)`; `InboxItem.fileId`; `FileTransfers.queueUpload` returns the transfer ID; `FileTransferItem.attached`.
+- A received message is valid with an empty text only when it names a file; the ID must be a UUID.
+- Tests: `DesktopFileTransferTest.aMessageCarriesItsFileWhichStaysAnOrdinaryTransfer` (two clients and a server: the message arrives before the file, then the file arrives as a normal transfer; survives a reopen). `DatabaseTest` writes its version 15 rows as that version stored them.
+
+### Step 4 (2026-11-28)
+
+- `InboxPresenter(repository, files)`: `Attach` and `Detach` keep the choice in the draft; `Send` queues the file, then the message naming it; if the message is refused the file is cancelled, and the draft and the choice stay.
+- Desktop: the file picker has a mode that only puts the chosen path into the draft.
+- Messages: **Attach file**, the line "Attached: <name>" with **Remove** (the name only, not the folder), sending enabled by a file alone; a message shows its file as one line with size, state and **Save as…**; an empty text shows no text box. Files: the note "Attached to a message".
+- Tests: `InboxPresenterTest` (2 new), `InboxScreenTest.aMessageShowsItsFileAndTheComposerAttachesOne`.
+- Checks: `test-postgres.py --clients` (59 server tests, none skipped), `./release-checks.sh clients`, `test-restore.py` after V13: all pass.
+- Not checked: the real application between two computers. The server must be rebuilt (V13) before a client sends a message with a file.
+
+### Step 5: review (2026-11-28)
+
+Independent review of steps 1 to 4. No high finding. What was checked and found right: the request hash across the upgrade, server validation and access (the server never follows the file ID), V13 and migration 20, the wire format against an older server, cancellation during Send.
+
+| # | Finding | Fix |
+|---|---|---|
+| 1 | A message with an empty text stops the text inbox of a device not yet updated: it refuses the page and never moves on, for 7 days | The client never sends an empty text: a file alone goes under its file name. Receiving an empty text with a file stays allowed |
+| 2 | **Cancel queued send** left the file going out alone | Cancelling a waiting message withdraws its file. A message the server refuses stays for a retry, and its file is delivered; the comment now says so |
+| 3 | A failed **Save as…** from a message showed only on Files | The file error also shows on Messages when a message carries a file |
+| 4 | The file was copied before the text was checked | The text size is checked first |
+| 5 | A message's file was matched by ID among all transfers | Only a transfer in the message's direction matches |
+| 6 | "Not on this device yet" for a file that will never come | The line says the sender may have cancelled it |
+| 7 | The plan said the file still goes when the message cannot be queued; the button said "Queue text" for a file | Plan corrected; the button reads "Queue text and file" |
+
+Left as is: a new client against a server without V13 gets the message with a file refused (400) while the file is delivered; the server is updated first. A crash between queueing the file and the message sends the file alone.
+Tests added: `InboxPresenterTest.cancellingAWaitingMessageWithdrawsItsFileAndAnOversizedTextCopiesNothing`; `InboxScreenTest` covers the direction rule and the error line.

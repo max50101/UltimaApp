@@ -17,6 +17,7 @@ import androidx.compose.ui.unit.dp
 import app.ultima.domain.FileTransferItem
 import app.ultima.domain.InboxDelivery
 import app.ultima.domain.PairedDevice
+import app.ultima.domain.TransferDirection
 import app.ultima.domain.TransferPhase
 import app.ultima.presentation.*
 
@@ -40,6 +41,17 @@ internal fun LazyListScope.inboxMessages(
             )
         }
     }
+    // Saving a file from its message reports here too, not only on Files.
+    if (state.status.items.any { it.fileId != null })
+        files.error?.let { error ->
+            item {
+                Text(
+                    error,
+                    Modifier.testTag("message-file-error"),
+                    color = MaterialTheme.colorScheme.error,
+                )
+            }
+        }
     if (composer)
         item {
             ScreenSection("Send text") {
@@ -74,7 +86,7 @@ internal fun LazyListScope.inboxMessages(
                     ) {
                         Text(
                             // Only the name: the folder it comes from is nobody else's business.
-                            "Attached: " + attachment.substringAfterLast('/').substringAfterLast('\\'),
+                            "Attached: " + fileName(attachment),
                             Modifier.testTag("inbox-attachment"),
                             style = MaterialTheme.typography.labelLarge,
                         )
@@ -93,7 +105,7 @@ internal fun LazyListScope.inboxMessages(
                                 state.status.devices.any { it.id == state.recipient } &&
                                 (state.draft.isNotBlank() || attachment != null),
                     ) {
-                        Text("Queue text")
+                        Text(if (attachment == null) "Queue text" else "Queue text and file")
                     }
                     if (files.status.linked)
                         AppOutlinedButton(
@@ -177,7 +189,14 @@ internal fun LazyListScope.inboxMessages(
                 }
             item.fileId?.let { id ->
                 MessageFile(
-                    files.status.items.firstOrNull { it.id == id },
+                    // Only a transfer in the message's own direction: a message cannot point
+                    // at some other file this device happens to list.
+                    files.status.items.firstOrNull {
+                        it.id == id &&
+                            it.direction ==
+                                if (received) TransferDirection.INCOMING
+                                else TransferDirection.OUTGOING
+                    },
                     received,
                     files.busy || pickerBusy,
                     saveFile,
@@ -220,7 +239,8 @@ private fun MessageFile(
             Text(
                 when {
                     file != null -> "${fileSize(file.size)} · ${transferPhaseText(file)}"
-                    received -> "Not on this device yet. It appears when the sender's upload finishes."
+                    received ->
+                        "Not on this device. It appears after the sender's upload finishes, unless the sender cancelled it."
                     else -> "No longer listed on this device."
                 },
                 style = MaterialTheme.typography.bodySmall,

@@ -9,13 +9,15 @@ import kotlinx.coroutines.runBlocking
 class InboxPresenterTest {
     private class Repository : InboxRepository {
         var reject = true
+        var items = emptyList<InboxItem>()
+        val cancelledSends = mutableListOf<String>()
         var pending: CompletableDeferred<Unit>? = null
         val started = CompletableDeferred<Unit>()
         val sent = mutableListOf<Pair<String, String>>()
         val files = mutableListOf<String?>()
 
         override suspend fun inboxStatus() =
-            InboxStatus(true, listOf(PairedDevice("laptop", "Laptop", false)))
+            InboxStatus(true, listOf(PairedDevice("laptop", "Laptop", false)), items)
 
         override suspend fun queueText(recipient: String, text: String, fileId: String?) {
             if (reject) throw SyncFailure("Local save failed")
@@ -29,7 +31,9 @@ class InboxPresenterTest {
 
         override suspend fun retryInbox() = Unit
 
-        override suspend fun cancelInbox(id: String) = Unit
+        override suspend fun cancelInbox(id: String) {
+            cancelledSends.add(id)
+        }
     }
 
     @Test
@@ -103,7 +107,8 @@ class InboxPresenterTest {
         assertTrue(transfers.queued.isEmpty())
         presenter.handle(InboxIntent.Send)
         assertEquals(listOf("laptop" to "/home/me/plan.pdf"), transfers.queued)
-        assertEquals(listOf("laptop" to ""), repository.sent)
+        // A file alone is sent under its name, never with an empty text.
+        assertEquals(listOf("laptop" to "plan.pdf"), repository.sent)
         assertEquals(listOf<String?>("file-1"), repository.files)
         assertNull(presenter.state.value.attachment)
 
@@ -129,6 +134,33 @@ class InboxPresenterTest {
         assertEquals("Local save failed", presenter.state.value.error)
         assertEquals("With a file", presenter.state.value.draft)
         assertEquals("/home/me/plan.pdf", presenter.state.value.attachment)
+    }
+
+    @Test
+    fun cancellingAWaitingMessageWithdrawsItsFileAndAnOversizedTextCopiesNothing() = runBlocking<Unit> {
+        val repository =
+            Repository().apply {
+                reject = false
+                items =
+                    listOf(
+                        InboxItem("waiting", "Laptop", "a", InboxDelivery.QUEUED, 1, fileId = "f1"),
+                        InboxItem("sent", "Laptop", "b", InboxDelivery.SENT, 2, fileId = "f2"),
+                    )
+            }
+        val transfers = Transfers()
+        val presenter = InboxPresenter(repository, transfers)
+        presenter.handle(InboxIntent.Cancel("waiting"))
+        presenter.handle(InboxIntent.Cancel("sent"))
+        assertEquals(listOf("waiting", "sent"), repository.cancelledSends)
+        assertEquals(listOf("f1"), transfers.cancelled)
+
+        presenter.handle(InboxIntent.Recipient("laptop"))
+        presenter.handle(InboxIntent.Draft("x".repeat(16385)))
+        presenter.handle(InboxIntent.Attach("/home/me/plan.pdf"))
+        presenter.handle(InboxIntent.Send)
+        assertTrue(transfers.queued.isEmpty())
+        assertTrue(repository.sent.isEmpty())
+        assertNotNull(presenter.state.value.error)
     }
 
 }

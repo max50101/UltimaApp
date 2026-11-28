@@ -209,9 +209,17 @@ class InboxScreenTest {
                                                 "plan.pdf",
                                                 TransferDirection.INCOMING,
                                                 TransferPhase.AVAILABLE,
-                                            )
+                                            ),
+                                            // Not the message's file: it goes the other way.
+                                            file(
+                                                "missing",
+                                                "someone-elses.bin",
+                                                TransferDirection.OUTGOING,
+                                                TransferPhase.UPLOADED,
+                                            ),
                                         ),
-                                )
+                                ),
+                            error = "The file could not be saved.",
                         ),
                     saveFile = { id, _ -> saves.add(id) },
                     attachFile = { picker++ },
@@ -222,8 +230,9 @@ class InboxScreenTest {
             onNodeWithText("Save as…").performClick()
             assertEquals(listOf("arrived"), saves)
             onNodeWithText("The file follows").assertIsDisplayed()
-            onNodeWithText("Not on this device yet. It appears when the sender's upload finishes.")
-                .assertIsDisplayed()
+            onNodeWithText("someone-elses.bin").assertDoesNotExist()
+            onNodeWithTag("message-file-error").assertTextEquals("The file could not be saved.")
+            onNodeWithText("Not on this device.", substring = true).assertIsDisplayed()
 
             onNodeWithText("New message").performClick()
             onNodeWithText("Queue text").assertIsNotEnabled()
@@ -232,13 +241,13 @@ class InboxScreenTest {
             state = state.copy(attachment = "/home/me/private folder/notes.zip")
             // Only the name is shown, and a file alone is enough to send.
             onNodeWithTag("inbox-attachment").assertTextEquals("Attached: notes.zip")
-            onNodeWithText("Queue text").assertIsEnabled()
+            onNodeWithText("Queue text and file").assertIsEnabled()
             onNodeWithText("Remove").performClick()
             onNodeWithTag("inbox-attachment").assertDoesNotExist()
             onNodeWithText("Queue text").assertIsNotEnabled()
 
             onNodeWithTag("inbox-tab-files").performClick()
-            onNodeWithText("Attached to a message").assertIsDisplayed()
+            onAllNodesWithText("Attached to a message").assertCountEquals(2)
         }
 
 }
