@@ -152,6 +152,7 @@ Recorded at the owner's request; nothing here is designed or implemented yet. Ea
 - **Problem (owner):** the Shared inbox screen shows too much at once. Today it is one scrolling page: refresh buttons, the text form, recent text and the file transfer panel (`InboxScreen.kt`, `FileTransferPanel.kt`).
 - **Wanted:** tabs inside Shared inbox, **Messages** and **Files**.
 - **New:** a message can carry an attached file. The attachment is stored once and is listed twice: in the message in Messages, and in the history in Files.
+- **Plan:** [inbox-tabs.md](inbox-tabs.md) (2026-11-28): step 1 is the tabs, steps 2 to 4 the attachment (ADR-035, proposed).
 - **To decide:** whether an attachment is a normal file transfer linked from the message (likely: reuses quotas, expiry, checksums, receipts and the explicit save of ADR-006) or a new kind; what the recipient sees before the file has arrived; what expiry of the file does to the message; protocol change for the message (an optional reference, so older clients still show the text); design in `docs/design/prototype.html` first.
 
 ### H2. Key store on macOS

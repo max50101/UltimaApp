@@ -24,7 +24,9 @@ import app.ultima.presentation.*
 @Composable
 internal fun FileTransferControls(
     state: FileTransferView,
+    devices: List<PairedDevice>,
     recipient: String?,
+    onRecipient: (String) -> Unit,
     pickerBusy: Boolean,
     onIntent: (FileIntent) -> Unit,
     onChoose: (String) -> Unit,
@@ -34,15 +36,17 @@ internal fun FileTransferControls(
             "Choose a file to queue a private snapshot (up to 64 MiB). Received files download only after Save as; saved files are never opened automatically."
         )
         FlowRow(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+            RecipientPicker(devices, recipient, onRecipient)
             AppButton(
                 onClick = { recipient?.let(onChoose) },
                 enabled = recipient != null && !state.busy && !pickerBusy,
             ) {
                 Text("Choose file to send")
             }
-
         }
-        if (recipient == null) ScreenNote("Choose a recipient above before adding a file.")
+        if (devices.isEmpty())
+            ScreenNote("Refresh to load available devices. Pair another desktop if none are listed.")
+        else if (recipient == null) ScreenNote("Choose a recipient before adding a file.")
         Text(
             "Transfers resume when this workspace reopens and reconnects. Save receipts are device reports; they do not confirm a file was opened or read.",
             style = MaterialTheme.typography.bodySmall,

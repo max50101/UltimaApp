@@ -53,7 +53,7 @@ class InboxScreenTest {
                     workspaceActions = { WorkspaceMenu("Personal", true, false, {}, {}, {}) },
                 )
             }
-            onNodeWithText("Send something").performClick()
+            onNodeWithText("New message").performClick()
             onNodeWithText("Text to send").performTextInput("Send this deliberately")
             onNodeWithText("Queue text").assertIsNotEnabled()
             onNodeWithText("Choose recipient").performClick()
@@ -63,6 +63,12 @@ class InboxScreenTest {
             onNodeWithText("Close composer").performScrollTo().performClick()
             onNodeWithText("Received · select text to copy").performScrollTo().assertIsDisplayed()
             onNodeWithText("A link to keep: https://example.test").assertIsDisplayed()
+            // Files live on their own tab; nothing of them shows among the messages.
+            onNodeWithText("Choose file to send").assertDoesNotExist()
+            onNodeWithTag("inbox-tab-files").performClick()
+            onNodeWithText("A link to keep: https://example.test").assertDoesNotExist()
+            onNodeWithText("Queue text").assertDoesNotExist()
+            onNodeWithTag("inbox-tab-messages").performClick()
             File("build/reports/m6-inbox.png").apply {
                 parentFile.mkdirs()
                 writeBytes(
@@ -71,5 +77,74 @@ class InboxScreenTest {
                         .bytes
                 )
             }
+        }
+
+    @org.junit.Test(timeout = 30000)
+    fun filesHaveTheirOwnTabRecipientAndCount() =
+        runDesktopComposeUiTest(width = 1440, height = 1000) {
+            val chosen = mutableListOf<String>()
+            val refreshed = mutableListOf<Any>()
+            setContent {
+                DesktopWorkspaceScreen(
+                    TaskBoardState(loading = false),
+                    ActivityState(destination = WorkspaceDestination.INBOX, loading = false),
+                    {},
+                    {},
+                    inbox =
+                        InboxState(
+                            status =
+                                InboxStatus(
+                                    true,
+                                    listOf(PairedDevice("laptop", "Laptop", false)),
+                                    listOf(
+                                        InboxItem("queued", "Laptop", "Later", InboxDelivery.QUEUED, 1)
+                                    ),
+                                )
+                        ),
+                    onInbox = { refreshed.add(it) },
+                    files =
+                        FileTransferView(
+                            status =
+                                FileTransferStatus(
+                                    linked = true,
+                                    items =
+                                        listOf(
+                                            FileTransferItem(
+                                                "incoming",
+                                                "notes.zip",
+                                                "Laptop",
+                                                1024,
+                                                0,
+                                                TransferDirection.INCOMING,
+                                                TransferPhase.AVAILABLE,
+                                            )
+                                        ),
+                                ),
+                            error = "A transfer needs attention.",
+                        ),
+                    onFiles = { refreshed.add(it) },
+                    chooseFile = { chosen.add(it) },
+                )
+            }
+            // Each tab says how much waits on it.
+            onNodeWithTag("inbox-tab-messages").assertTextEquals("Messages · 1").assertIsSelected()
+            onNodeWithTag("inbox-tab-files").assertTextEquals("Files · 1")
+            onNodeWithText("notes.zip").assertDoesNotExist()
+            onNodeWithText("A transfer needs attention.").assertDoesNotExist()
+
+            onNodeWithTag("inbox-tab-files").performClick()
+            onNodeWithText("notes.zip").assertIsDisplayed()
+            onNodeWithText("A transfer needs attention.").assertIsDisplayed()
+            onNodeWithText("Later").assertDoesNotExist()
+            onNodeWithText("Refresh").performClick()
+            assertEquals(listOf<Any>(FileIntent.Refresh), refreshed)
+
+            // The file recipient is chosen here, not borrowed from the message composer.
+            onNodeWithText("Send a file").performClick()
+            onNodeWithText("Choose file to send").assertIsNotEnabled()
+            onNodeWithText("Choose recipient").performClick()
+            onNodeWithText("Laptop").performClick()
+            onNodeWithText("Choose file to send").assertIsEnabled().performClick()
+            assertEquals(listOf("laptop"), chosen)
         }
 }

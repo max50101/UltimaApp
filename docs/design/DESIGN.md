@@ -28,7 +28,7 @@ Time differs in the same way: the counters and the chart show what this device r
 
 Focus keeps its own structure: the rule is edited in place on the page (the prototype shows a read-only rule with an "Edit rule" dialog), there is one rule, and protection is shown for this device only, with its real state instead of a sample device list.
 
-Shared inbox keeps one panel per entry instead of one "Ready to pick up" panel, because an entry carries its own notes and actions (save, retry, revoke) and the list can be long. The prototype's "Send to" and "A clear delivery trail" panels are not added: the composer already chooses the recipient and explains delivery.
+Shared inbox keeps one panel per entry instead of one "Ready to pick up" panel, because an entry carries its own notes and actions (save, retry, revoke) and the list can be long. The prototype's "Send to" and "A clear delivery trail" panels are not added: the composer already chooses the recipient and explains delivery. Since 2026-11-28 (owner request) the screen has two tabs, **Messages** and **Files**, each with its own composer, refresh and count of what waits there; the prototype shows one page (`docs/implementation/inbox-tabs.md`).
 
 Devices keeps the title "Server & devices" and the three counters, because this screen is also where the server connection is managed. The device table has no Connection, Last sync and Capabilities columns: the server reports only a device's name and whether it is revoked. The "Personal server" and "Beyond your home network" panels are not added.
 

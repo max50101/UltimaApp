@@ -55,7 +55,9 @@ class FileTransferUiTest {
                 )
             }
             assertTrue(saves.isEmpty())
-            onNodeWithText("Send something").performClick()
+            onNodeWithText("notes.zip").assertDoesNotExist()
+            onNodeWithTag("inbox-tab-files").performClick()
+            onNodeWithText("Send a file").performClick()
             onNode(hasScrollToIndexAction()).performScrollToNode(hasText("Choose file to send"))
             onNodeWithText("Choose file to send").assertIsNotEnabled()
             onNode(hasScrollToIndexAction()).performScrollToNode(hasText("Close composer"))

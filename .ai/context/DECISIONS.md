@@ -216,3 +216,11 @@ Rejected: removing the old device and adding a new one while hiding the old entr
 Not in this work: a key store on macOS, so that the Mac keeps its key between launches.
 Plan: docs/implementation/account-rejoin.md.
 
+
+## ADR-035 — A file attached to a message is a normal file transfer the message points to
+Status: Proposed on 2026-11-28; waits for the owner. Extends ADR-006.
+Context: the owner asked for Shared inbox to be split into the tabs Messages and Files, and for a message to carry a file that is "saved separately in the history". Text and files are two separate features today, each with its own queue, table, quota and expiry.
+Decision: an attachment is an ordinary file transfer; the message carries the transfer's ID in a new optional field. The file is stored once and shown twice: as a line in its message and as an entry in the file history. The server stores the reference without checking the file; the receiving device resolves it among the files addressed to it, and the text stays readable when the file has not arrived, expired or was revoked. A message may have an empty text when it has a file. One file per message.
+Consequences: quotas, expiry, checksums, resumable upload, the explicit **Save as…** and save receipts need no second implementation. The message request gains one optional field; the server must compute the stored request hash for a message without a file in the old form, or retries of messages queued before the upgrade are refused. The server is updated before the clients, because it refuses unknown fields.
+Rejected: a second kind of file stored inside the message (a second quota, expiry and download path for the same bytes); making the server check that the file exists (the two travel in separate queues, so order would have to be forced); downloading an attachment automatically with the message (against ADR-006).
+Plan: docs/implementation/inbox-tabs.md.
