@@ -27,6 +27,37 @@ interface TerminalSettings {
     suspend fun save(preferences: TerminalPreferences)
 }
 
+enum class TerminalAuditKind {
+    /** Typing from other devices was turned on for a session. */
+    ALLOWED,
+    /** It ended: switched off, the share stopped, the session closed or the connection ended. */
+    STOPPED,
+    /** One device's typing period, from its first keystroke to its detach or the stop. */
+    TYPING,
+}
+
+/** One line of the local typing log (ADR-033). Never holds what was typed. */
+data class TerminalAuditEntry(
+    val kind: TerminalAuditKind,
+    val startedAt: Long,
+    val endedAt: Long,
+    val sessionTitle: String,
+    val deviceId: String? = null,
+    val deviceName: String? = null,
+    val bytes: Long = 0,
+)
+
+/** How many log lines are kept; older ones are deleted when a line is added. */
+const val TERMINAL_AUDIT_ROWS = 200
+
+/** Kept in the workspace's local database only: never synchronized, never in the outbox. */
+interface TerminalAudit {
+    suspend fun record(entry: TerminalAuditEntry)
+
+    /** Newest first, at most [TERMINAL_AUDIT_ROWS]. */
+    suspend fun recent(): List<TerminalAuditEntry>
+}
+
 data class TerminalSession(
     val id: String,
     val title: String,

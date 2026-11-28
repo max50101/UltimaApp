@@ -1,0 +1,9 @@
+add:
+INSERT INTO terminal_audit(kind, started_at, ended_at, session_title, device_id, device_name, bytes)
+VALUES (?, ?, ?, ?, ?, ?, ?);
+
+trim:
+DELETE FROM terminal_audit WHERE id NOT IN (SELECT id FROM terminal_audit ORDER BY id DESC LIMIT ?);
+
+recent:
+SELECT * FROM terminal_audit ORDER BY id DESC LIMIT ?;

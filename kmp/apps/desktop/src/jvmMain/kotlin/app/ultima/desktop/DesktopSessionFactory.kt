@@ -83,7 +83,7 @@ internal class DesktopSessionFactory : WorkspaceSessionFactory {
             )
         val locked = queries.locked().executeAsOne() != 0L
         val terminalHost = PtyTerminalHost()
-        val terminalSharing = DesktopTerminalSharing(terminalHost, sync, resources.transport)
+        val terminalSharing = DesktopTerminalSharing(terminalHost, sync, resources.transport, SqlTerminalAudit(database, dispatcher))
         return DesktopSession(
             resources,
             board,

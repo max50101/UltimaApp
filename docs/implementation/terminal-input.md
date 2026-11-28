@@ -1,6 +1,6 @@
 # Typing into a shared terminal from another device
 
-2026-11-26. Plan for ADR-033. Steps 1 and 2 are implemented (see Done). It builds on view-only sharing ([terminals-architecture.md](terminals-architecture.md), [terminals-comfort.md](terminals-comfort.md)).
+2026-11-26. Plan for ADR-033. Steps 1 to 3 are implemented (see Done). It builds on view-only sharing ([terminals-architecture.md](terminals-architecture.md), [terminals-comfort.md](terminals-comfort.md)).
 
 ## What the user does
 
@@ -94,3 +94,21 @@ The device setting for new terminals is left for step 4: it is a call to `allowT
 Tests: `TerminalSharingTest.aViewerTypesOnlyWhileTheSourceAllowsItAndTheSourceChecksForItself`, two clients against the real relay on PostgreSQL. View-only share: nothing typed arrives. Allowed: keys and a 10 000-byte paste arrive in order; resize does nothing. Frames a faulty relay could pass on (another typist, another source, broken and empty payloads) are dropped by the source. Turning typing off, detaching, the end of the stream, stopping the share and closing the session each stop typing. An older server: the client asks for 2, then 1, shares view-only and cannot allow typing. A mutation that removes the source-side check makes this test fail. The relay test now expects `input_refused`.
 
 Checks: `./release-checks.sh clients` passes; `python3 backend/scripts/test-postgres.py --clients`: 55 server and 77 client storage tests, none skipped.
+
+### Step 3, audit log (2026-11-28)
+
+- Migration `18.sqm`: table `terminal_audit(id, kind, started_at, ended_at, session_title, device_id, device_name, bytes)`, `kind` limited to `allowed`, `stopped`, `typing`. Queries in `TerminalAudit.sq`. Device-local like `device_setting`: never in the outbox, never synchronized.
+- Domain: `TerminalAuditKind`, `TerminalAuditEntry`, `TERMINAL_AUDIT_ROWS = 200` and the port `TerminalAudit` (`record`, `recent`, newest first), next to `TerminalSettings`.
+- `SqlTerminalAudit`: adds a line and deletes everything older than the newest 200 in one transaction.
+- `DesktopTerminalSharing` takes the log (optional) and a clock:
+  - `allowed` when typing is turned on;
+  - `typing` per device: from its first accepted keystroke to its detach, its removal from the recipients, or the end of typing; with device ID, its name at that moment and the byte count;
+  - `stopped` when typing ends for any reason: switched off, the share stopped or replaced, the session closed, the stream ended. Open periods are written first.
+  - A failed write is ignored: the log is a record, not a gate.
+- The desktop app passes `SqlTerminalAudit` on the workspace database.
+
+Deviation from the plan: one `at` column became `started_at` and `ended_at` (equal for `allowed` and `stopped`), because a typing period needs both; `device_id` and `device_name` are empty for switch lines. A device that attaches but types nothing gets no `typing` line.
+
+Tests: `TerminalAuditTest` (empty at first, newest first, every field kept, survives reopening, not in the outbox, bounded to 200 rows). `TerminalSharingTest` typing test, on the real relay: after switching off the log is `allowed`, `typing` (Laptop, 10 004 bytes), `stopped`, in time order, and no line holds typed text; a detach ends a period; the end of the stream, stopping the share and closing the session each add `stopped`. `DatabaseTest.everyHistoricalVersionUpgradesWithoutLosingRows` covers the upgrade from version 17.
+
+Checks: `./release-checks.sh clients` passes; `python3 backend/scripts/test-postgres.py --clients`: 55 server and 78 client storage tests, none skipped. `test-restore.py` was not run: the server's backup and restore are unchanged.

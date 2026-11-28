@@ -1,0 +1,48 @@
+package app.ultima.data
+
+import app.ultima.data.db.UltimaDatabase
+import app.ultima.domain.TERMINAL_AUDIT_ROWS
+import app.ultima.domain.TerminalAuditEntry
+import app.ultima.domain.TerminalAuditKind
+import java.nio.file.Files
+import kotlin.test.*
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.runBlocking
+
+class TerminalAuditTest {
+    @Test
+    fun theLogKeepsTheNewestLinesSurvivesReopeningAndNeverEntersTheOutbox() = runBlocking {
+        val path = Files.createTempDirectory("ultima-terminal-audit-").resolve("ultima.db")
+        val typed = TerminalAuditEntry(TerminalAuditKind.TYPING, 10, 20, "Terminal 1", "d2", "Mac", 42)
+        openDesktopDatabase(path).use { driver ->
+            val audit = SqlTerminalAudit(driver, Dispatchers.Unconfined)
+            assertTrue(audit.recent().isEmpty())
+            audit.record(TerminalAuditEntry(TerminalAuditKind.ALLOWED, 5, 5, "Terminal 1"))
+            audit.record(typed)
+            audit.record(TerminalAuditEntry(TerminalAuditKind.STOPPED, 30, 30, "Terminal 1"))
+            assertEquals(
+                listOf(TerminalAuditKind.STOPPED, TerminalAuditKind.TYPING, TerminalAuditKind.ALLOWED),
+                audit.recent().map { it.kind },
+            )
+            assertEquals(typed, audit.recent()[1])
+            assertEquals(0L, UltimaDatabase(driver).outboxQueries.changedRows().executeAsOne())
+        }
+        openDesktopDatabase(path).use { driver ->
+            val audit = SqlTerminalAudit(driver, Dispatchers.Unconfined)
+            assertEquals(typed, audit.recent()[1])
+            // Bounded: older lines are deleted as new ones are added.
+            repeat(TERMINAL_AUDIT_ROWS + 50) {
+                audit.record(TerminalAuditEntry(TerminalAuditKind.ALLOWED, 100L + it, 100L + it, "build"))
+            }
+            val kept = audit.recent()
+            assertEquals(TERMINAL_AUDIT_ROWS, kept.size)
+            assertEquals(100L + TERMINAL_AUDIT_ROWS + 49, kept.first().startedAt)
+            assertEquals(150L, kept.last().startedAt)
+            val stored =
+                driver.executeQuery(null, "SELECT COUNT(*) FROM terminal_audit", { c ->
+                    app.cash.sqldelight.db.QueryResult.Value(c.next().value.let { c.getLong(0)!! })
+                }, 0).value
+            assertEquals(TERMINAL_AUDIT_ROWS.toLong(), stored)
+        }
+    }
+}

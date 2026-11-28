@@ -538,7 +538,8 @@ class TerminalSharingTest {
 
                                 override suspend fun closeAll() = Unit
                             }
-                        val source = DesktopTerminalSharing(host, first.sync, line) { 20 }
+                        val audit = SqlTerminalAudit(first.driver, Dispatchers.IO)
+                        val source = DesktopTerminalSharing(host, first.sync, line, audit) { 20 }
                         val viewer = DesktopTerminalSharing(nothing, second.sync, transport) { 20 }
                         val running = listOf(launch { source.run() }, launch { viewer.run() })
                         until("both online") {
@@ -588,16 +589,32 @@ class TerminalSharingTest {
                         line.inject(Input(self, "t1", "eA==", laptop))
                         delay(300)
                         assertEquals(before + "y", host.received)
+                        // The log has the switch and the typing period with its size, never the keys.
+                        val logged = audit.recent()
+                        assertEquals(
+                            listOf(TerminalAuditKind.STOPPED, TerminalAuditKind.TYPING, TerminalAuditKind.ALLOWED),
+                            logged.map { it.kind },
+                        )
+                        assertEquals(
+                            TerminalAuditEntry(TerminalAuditKind.TYPING, logged[1].startedAt, logged[1].endedAt, "Terminal 1", laptop, "Laptop", 3L + paste.length + 1),
+                            logged[1],
+                        )
+                        assertTrue(logged[2].startedAt <= logged[1].startedAt && logged[1].endedAt <= logged[0].startedAt)
+                        assertTrue(logged.none { "ls" in it.toString() || "abc" in it.toString() })
 
-                        // Not watching: neither the viewer sends nor the source accepts.
+                        // Not watching: neither the viewer sends nor the source accepts. Detaching
+                        // ends the period of the device that typed.
                         source.allowTyping("t1", true)
                         until("allowed again") { viewer.status.value.remote.singleOrNull()?.input == true }
+                        io.input("z".toByteArray())
+                        until("typed again") { host.received == before + "yz" }
                         watching.cancelAndJoin()
                         until("detached") { source.status.value.shares.getValue("t1").viewers == 0 }
                         io.input("x".toByteArray())
                         line.inject(Input(self, "t1", "eA==", laptop))
                         delay(300)
-                        assertEquals(before + "y", host.received)
+                        assertEquals(before + "yz", host.received)
+                        assertEquals(TerminalAuditEntry(TerminalAuditKind.TYPING, audit.recent()[0].startedAt, audit.recent()[0].endedAt, "Terminal 1", laptop, "Laptop", 1), audit.recent()[0])
 
                         // The end of the stream ends typing; the next stream starts view-only.
                         line.cut()
@@ -618,7 +635,13 @@ class TerminalSharingTest {
                         until("closed") { source.status.value.shares.isEmpty() }
                         line.inject(Input(self, "t1", "eA==", laptop))
                         delay(300)
-                        assertEquals(before + "y", host.received)
+                        assertEquals(before + "yz", host.received)
+                        // Each way typing ends is logged: the end of the stream, stopping the
+                        // share, closing the session.
+                        val A = TerminalAuditKind.ALLOWED
+                        val S = TerminalAuditKind.STOPPED
+                        val T = TerminalAuditKind.TYPING
+                        assertEquals(listOf(A, T, S, A, T, S, A, S, A, S), audit.recent().map { it.kind }.reversed())
 
                         // An older server refuses protocol 2: the source connects again with 1,
                         // sharing still works and typing cannot be allowed.

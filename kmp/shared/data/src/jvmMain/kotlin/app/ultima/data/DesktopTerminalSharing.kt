@@ -28,12 +28,15 @@ import kotlinx.coroutines.sync.withLock
  *
  * Typing from a viewer (ADR-033) is off for every share. While it is on, typed bytes reach the
  * local session only from a recipient that is watching now; the relay checks the same, and this
- * side checks again, so a faulty relay cannot type into a terminal that does not allow it.
+ * side checks again, so a faulty relay cannot type into a terminal that does not allow it. Turning
+ * typing on and off and every device's typing period go to the local [audit] log, never the keys.
  */
 class DesktopTerminalSharing(
     private val host: TerminalHost,
     private val sync: SqlServerSync,
     private val transport: SyncTransport,
+    private val audit: TerminalAudit? = null,
+    private val now: () -> Long = System::currentTimeMillis,
     /** How long sessions listed before a reconnect are kept while their source may still return. */
     private val graceMillis: Long = 10_000,
     private val retryMillis: (attempt: Int) -> Long = { attempt ->
@@ -45,6 +48,8 @@ class DesktopTerminalSharing(
         val viewers = mutableSetOf<String>()
         /** Recipients may type. Cleared when the stream ends; a new stream starts view-only. */
         var typing = false
+        /** Devices that have typed since attaching, with the start of their period. */
+        val typists = HashMap<String, Typing>()
         var pump: Job? = null
         var published: TerminalSession? = null
         /** A viewer attached or asked again: start over from a new screen copy. */
@@ -54,6 +59,10 @@ class DesktopTerminalSharing(
          * above the largest snapshot, so the position before a snapshot is never negative.
          */
         var total = TERMINAL_SNAPSHOT_MAX_BYTES.toLong()
+    }
+
+    private class Typing(val since: Long) {
+        var bytes = 0L
     }
 
     /** The frames waiting for the socket of the current connection, and how many they are. */
@@ -143,6 +152,7 @@ class DesktopTerminalSharing(
                     shares.forEach { (id, share) ->
                         if (share.all && share.recipients != active) {
                             share.recipients = active
+                            share.typists.keys.filter { it !in active }.forEach { endTypist(id, share, it) }
                             running[id]?.let { publish(it, share) }
                         }
                     }
@@ -166,7 +176,10 @@ class DesktopTerminalSharing(
         if (session == null) throw SyncFailure("This terminal is no longer running.")
         if (recipientDeviceIds.isEmpty()) throw SyncFailure("Pair another device first.")
         gate.withLock {
-            shares.remove(id)?.pump?.cancel()
+            shares.remove(id)?.let {
+                endTyping(id, it)
+                it.pump?.cancel()
+            }
             val share = Share(recipientDeviceIds.distinct(), all)
             shares[id] = share
             notice = null
@@ -177,7 +190,9 @@ class DesktopTerminalSharing(
 
     override suspend fun stopSharing(id: String): Unit =
         gate.withLock {
-            val share = shares.remove(id) ?: return
+            val share = shares[id] ?: return
+            endTyping(id, share)
+            shares.remove(id)
             share.pump?.cancel()
             outbound?.offer(Unpublish(id))
             announce()
@@ -189,7 +204,11 @@ class DesktopTerminalSharing(
             if (allowed && protocol < TERMINAL_PROTOCOL_INPUT)
                 throw SyncFailure("This server does not support typing from other devices. Update it.")
             if (share.typing == allowed) return
-            share.typing = allowed
+            if (allowed) {
+                share.typing = true
+                val at = now()
+                log(TerminalAuditEntry(TerminalAuditKind.ALLOWED, at, at, title(id, share)))
+            } else endTyping(id, share)
             host.sessions.value.find { it.id == id && it.running }?.let { publish(it, share) }
             announce()
         }
@@ -414,6 +433,7 @@ class DesktopTerminalSharing(
                             gate.withLock {
                                 val share = shares[frame.sessionId] ?: return@withLock
                                 share.viewers -= frame.viewerDeviceId
+                                endTypist(frame.sessionId, share, frame.viewerDeviceId)
                                 if (share.viewers.isEmpty()) stopPump(share)
                                 announce()
                             }
@@ -457,10 +477,10 @@ class DesktopTerminalSharing(
                     // The listed sessions stay: a watched terminal must not vanish on a lost
                     // connection. The next connection replaces them (see the grace job above).
                     fresh = emptySet()
-                    shares.values.forEach {
-                        it.viewers.clear()
-                        it.typing = false
-                        stopPump(it)
+                    shares.forEach { (id, share) ->
+                        share.viewers.clear()
+                        endTyping(id, share)
+                        stopPump(share)
                     }
                     announce()
                 }
@@ -480,8 +500,42 @@ class DesktopTerminalSharing(
             if (!share.typing || frame.sourceDeviceId != self || viewer !in share.recipients || viewer !in share.viewers)
                 return@withLock
             val bytes = runCatching { Base64.getDecoder().decode(frame.data) }.getOrNull() ?: return@withLock
-            if (bytes.size in 1..TERMINAL_INPUT_MAX_BYTES) host.io(frame.sessionId)?.input(bytes)
+            if (bytes.size !in 1..TERMINAL_INPUT_MAX_BYTES) return@withLock
+            val io = host.io(frame.sessionId) ?: return@withLock
+            io.input(bytes)
+            share.typists.getOrPut(viewer) { Typing(now()) }.bytes += bytes.size
         }
+
+    private fun title(id: String, share: Share): String =
+        share.published?.title ?: host.sessions.value.find { it.id == id }?.title.orEmpty()
+
+    /** Called with the gate held. The log is a record, not a gate: a failed write never stops sharing. */
+    private suspend fun log(entry: TerminalAuditEntry) {
+        val audit = audit ?: return
+        try {
+            audit.record(entry)
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            // Nothing to do: the local database is unavailable.
+        }
+    }
+
+    /** Ends one device's typing period and logs it. Called with the gate held. */
+    private suspend fun endTypist(id: String, share: Share, viewer: String) {
+        val typing = share.typists.remove(viewer) ?: return
+        val name = devices.find { it.id == viewer }?.name
+        log(TerminalAuditEntry(TerminalAuditKind.TYPING, typing.since, now(), title(id, share), viewer, name, typing.bytes))
+    }
+
+    /** Turns typing off, ending every open period first. Called with the gate held. */
+    private suspend fun endTyping(id: String, share: Share) {
+        if (!share.typing) return
+        share.typists.keys.toList().forEach { endTypist(id, share, it) }
+        share.typing = false
+        val at = now()
+        log(TerminalAuditEntry(TerminalAuditKind.STOPPED, at, at, title(id, share)))
+    }
 
     private suspend fun watching(source: String, session: String, frame: TerminalFrame) =
         gate.withLock { watches[RemoteKey(source, session)]?.forEach { it.offer(frame) } }
@@ -513,6 +567,7 @@ class DesktopTerminalSharing(
             shares.keys
                 .filter { it !in running }
                 .forEach { id ->
+                    shares.getValue(id).let { endTyping(id, it) }
                     shares.remove(id)?.pump?.cancel()
                     outbound?.offer(Unpublish(id))
                 }
