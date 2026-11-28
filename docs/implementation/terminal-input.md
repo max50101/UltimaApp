@@ -175,3 +175,17 @@ Tests:
 
 Checks: `./release-checks.sh clients` passes; `python3 backend/scripts/test-postgres.py --clients`: 55 server and 79 client storage tests, none skipped.
 
+### Step 6, acceptance PC ↔ Mac: checklist
+
+Server: LAN profile rebuilt from `3dbc21b` on 2026-11-28; `/health` answers. Both clients must be built from this branch: an older client stays view-only.
+
+1. **Off by default.** On the PC, share a terminal. On the Mac its tab says "View only"; typing there does nothing. The PC shows "View-only for Mac".
+2. **Typing.** On the PC, turn on the keyboard button of that terminal. The Mac tab says "You can type" within a few seconds. Type `echo hello` and Enter on the Mac: it runs on the PC. The PC shows "Typing allowed for Mac · Mac typed just now", which goes after about 5 seconds of quiet.
+3. **Paste.** Paste a few lines on the Mac: they arrive in full and in order. A paste over 256 KB is refused with a note on the Mac and nothing of it arrives.
+4. **Off mid-typing.** Hold a key on the Mac and turn the button off on the PC: typing stops at once and the Mac returns to "View only".
+5. **Stop and close.** Allow typing again, then stop sharing; then share, allow and close the terminal. Each time the Mac can no longer type.
+6. **Connection.** With typing on, disconnect the PC from the network for a moment: after reconnecting the terminal is shared again but view-only.
+7. **Revoke while typing.** With typing on and the Mac typing, revoke the Mac on the PC: its typing stops at once and the terminal disappears from it.
+8. **Log.** In Settings → Features on the PC, "Typing from other devices" lists the periods with times, device and bytes; no line contains a typed command.
+9. **New terminals.** Turn on "Share new terminals" and "Also allow typing"; a new terminal is shared with typing on at once.
+
