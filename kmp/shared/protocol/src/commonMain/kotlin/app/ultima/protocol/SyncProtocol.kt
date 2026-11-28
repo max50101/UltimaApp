@@ -20,11 +20,17 @@ const val SYNC_PROTOCOL_VERSION = 1
 @Serializable data class AccountJoinPoll(val requestId: String, val secret: String)
 @Serializable data class AccountJoinReveal(val requestId: String, val secret: String, val value: String)
 /** What the new device learns. [credential] and [identity] are sent once, when the request was allowed. */
+/** [reason] is set only when the server itself ended the request: `device_removed` (ADR-034). */
 @Serializable data class AccountJoinStatus(val state: String, val expiresAt: Long, val approverValue: String? = null,
-    val identity: DeviceIdentity? = null, val credential: String? = null)
-/** A request as a connected device of the account sees it, with what it needs to check the reveal itself. */
+    val identity: DeviceIdentity? = null, val credential: String? = null, val reason: String? = null)
+/**
+ * A request as a connected device of the account sees it, with what it needs to check the reveal itself.
+ * ADR-034: [rejoin] says the device ID is an active device of this account signing in again, [removed]
+ * that it is one removed from the account, which cannot be allowed; [knownName] is its name on record.
+ */
 @Serializable data class AccountJoinPending(val requestId: String, val deviceId: String, val deviceName: String, val state: String,
-    val commitment: String, val approverValue: String? = null, val newDeviceValue: String? = null, val expiresAt: Long)
+    val commitment: String, val approverValue: String? = null, val newDeviceValue: String? = null, val expiresAt: Long,
+    val rejoin: Boolean = false, val removed: Boolean = false, val knownName: String? = null)
 @Serializable data class AccountJoinChallenge(val value: String)
 @Serializable data class EntityRecord(val kind: String, val id: String, val revision: Long, val payload: JsonElement,
     val deleted: Boolean, val deviceId: String, val operationId: String, val cursor: Long)

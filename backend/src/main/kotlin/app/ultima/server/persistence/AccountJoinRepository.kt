@@ -15,6 +15,8 @@ data class AccountJoinRecord(
     val state: JoinRequestState,
     val collected: Boolean,
     val expiresAt: Long,
+    /** Why the server ended the request itself; null when a device declined it or it is not declined. */
+    val declineReason: String? = null,
 )
 
 /**
@@ -45,5 +47,7 @@ interface AccountJoinRepository {
     fun challenge(id: UUID, value: String, approverDevice: UUID)
     fun reveal(id: UUID, value: String)
     fun state(id: UUID, state: JoinRequestState)
+    /** Ends the request as declined by the server, with the reason the new device is told. */
+    fun refuse(id: UUID, reason: String)
     fun collected(id: UUID)
 }

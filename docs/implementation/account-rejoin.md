@@ -1,6 +1,6 @@
 # Joining again with the account ID
 
-2026-11-28. Plan for ADR-034. Nothing in this file is implemented. It builds on [account-id-join.md](account-id-join.md) (ADR-032).
+2026-11-28. Plan for ADR-034. Step 1 (server) is implemented, see Done. It builds on [account-id-join.md](account-id-join.md) (ADR-032).
 
 ## What the user does
 
@@ -59,3 +59,28 @@ Each step is implemented, tested and reported before the next.
 - A device ID is not a secret: any device of the account sees the others' IDs. Someone on the network who knows the account number and a device ID can ask to join as that device; the approval with the check code is what stops it, as for a new device.
 - Allowing a rejoin signs out the old key of that device at once, even if it was still in use somewhere. The prompt says so.
 - Assumed from the code, not yet tested: the server refuses the old key immediately after the update (only its hash was stored).
+
+## Done
+
+### Step 1, server (2026-11-28)
+
+- Migration `V12__account_join_reason.sql`: `account_join.decline_reason`, empty or `device_removed`.
+- Protocol: `AccountJoinPending` gains `rejoin`, `removed` and `knownName`; `AccountJoinStatus` gains `reason`. All optional with defaults, so older clients and servers read each other's messages.
+- `AccountJoinService`:
+  - the pending list says, per request, whether its device ID is an active device of the account (`rejoin`) or a removed one (`removed`), with the name on record;
+  - `allow` answers `409 own_device` for the caller's own device ID and leaves the request as it was, to be declined;
+  - `allow` for a removed device ends the request as declined with `device_removed` instead of allowing it;
+  - collecting the key checks again: a device removed between Allow and collection gets no key and the same reason;
+  - the reason is shown to the new device only in a declined status.
+- Nothing else changed in admitting a device: a known active device keeps its record and gets a new key, which is what makes the old key invalid.
+
+Deviation from the plan: the plan had two new pending fields; `removed` is a third, so the approving device can say that the request cannot be allowed, instead of learning it only after pressing Allow. A decline reason is stored in a new column rather than derived from the device list when the status is read, so a request that a user declined by hand never tells the requester that its device ID belongs to a removed device.
+
+Tests, `AccountJoinServiceTest` on PostgreSQL:
+- `aKnownDeviceSignsInAgainAsItselfWithANewKey`: first join is reported as new; the second with the same ID as a rejoin with the name on record, and looks like a first request to the requester; the old key works until Allow; afterwards one device record, the new key works, the old one is refused.
+- `theApproverCannotAllowItsOwnIdentityAndARemovedDeviceStaysRemoved`: own ID refused with `own_device` and the approver's key keeps working; a removed device's request looks ordinary until acted on, then ends as `device_removed` with no key and the device still removed; removal between Allow and collection gives no key either; a hand-declined request carries no reason.
+
+Checks: `python3 backend/scripts/test-postgres.py --clients`: 57 server and 79 client storage tests, none skipped (the migration test upgrades every older schema through V12). `python3 backend/scripts/test-restore.py` passes.
+
+Assumption now tested: the old key is refused immediately after a rejoin.
+

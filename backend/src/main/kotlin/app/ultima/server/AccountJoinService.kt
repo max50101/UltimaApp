@@ -23,6 +23,11 @@ import java.util.UUID
  *
  * A number without an account is handled exactly like one whose devices never answer: the request
  * is stored, counts against the same limits and waits until it expires. Nothing here is logged.
+ *
+ * A request with the ID of a device the account already has signs that device in again (ADR-034):
+ * the record stays and its key is replaced, after the same approval. The approving device cannot
+ * allow its own ID, and a device removed from the account is never brought back this way. The new
+ * device learns none of this before a connected device has acted on the request.
  */
 class AccountJoinService(
     private val database: ServerDatabase,
@@ -69,6 +74,8 @@ class AccountJoinService(
         if (record.state != JoinRequestState.ALLOWED || record.collected || expired(record)) {
             return@readWrite view(record)
         }
+        // Removed between Allow and now: the key is not issued, and the device stays removed.
+        if (known(session, account, record.deviceId)?.revoked == true) return@readWrite refused(session, record)
         val (identity, credential) = admitDevice(session.identities, account, record.deviceId, record.deviceName)
         session.joins.collected(record.id)
         AccountJoinStatus(JoinRequestState.ALLOWED.name, record.expiresAt, record.approverValue, identity, credential)
@@ -95,7 +102,9 @@ class AccountJoinService(
     /** Connected device: requests for its account that are still live. */
     fun pending(principal: Principal): List<AccountJoinPending> = database.readWrite(principal) { session ->
         val number = session.identities.accountNumber(principal.accountId)
+        val devices = session.identities.devices(principal.accountId).associateBy { it.id }
         session.joins.live(number, now()).map {
+            val known = devices[it.deviceId.toString()]
             AccountJoinPending(
                 it.id.toString(),
                 it.deviceId.toString(),
@@ -105,6 +114,9 @@ class AccountJoinService(
                 it.approverValue,
                 it.newDeviceValue,
                 it.expiresAt,
+                rejoin = known?.revoked == false,
+                removed = known?.revoked == true,
+                knownName = known?.name,
             )
         }
     }
@@ -122,7 +134,24 @@ class AccountJoinService(
     fun allow(principal: Principal, id: String) = database.readWrite(principal) { session ->
         val record = accountRequest(session, principal, id)
         if (record.state != JoinRequestState.READY_TO_COMPARE) throw outOfOrder()
+        // Allowing its own ID would replace this device's key and sign it out.
+        if (record.deviceId == principal.deviceId) {
+            throw ApiFailure(409, "own_device", "This request uses this device's own identity. Decline it.")
+        }
+        if (known(session, principal.accountId, record.deviceId)?.revoked == true) {
+            refused(session, record)
+            return@readWrite
+        }
         session.joins.state(record.id, JoinRequestState.ALLOWED)
+    }
+
+    /** The device with this ID in [account], active or removed; null when the account has none. */
+    private fun known(session: RepositorySession, account: UUID, deviceId: UUID) =
+        session.identities.devices(account).find { it.id == deviceId.toString() }
+
+    private fun refused(session: RepositorySession, record: AccountJoinRecord): AccountJoinStatus {
+        session.joins.refuse(record.id, REASON_DEVICE_REMOVED)
+        return view(record.copy(state = JoinRequestState.DECLINED, declineReason = REASON_DEVICE_REMOVED))
     }
 
     /** Connected device: Decline. Ends the request on both devices; a declined request stays declined. */
@@ -151,7 +180,8 @@ class AccountJoinService(
             if (expired(record) && !(record.state == JoinRequestState.ALLOWED && record.collected))
                 JoinRequestState.EXPIRED
             else record.state
-        return AccountJoinStatus(state.name, record.expiresAt, record.approverValue)
+        val reason = record.declineReason.takeIf { state == JoinRequestState.DECLINED }
+        return AccountJoinStatus(state.name, record.expiresAt, record.approverValue, reason = reason)
     }
 
     private fun expired(record: AccountJoinRecord) = record.expiresAt <= now()
@@ -190,6 +220,7 @@ class AccountJoinService(
         const val LIFETIME_MILLIS = 300_000L
         const val MAX_LIVE_PER_ACCOUNT = 3
         const val MAX_LIVE = 1000
+        const val REASON_DEVICE_REMOVED = "device_removed"
         private const val CLEANUP_AFTER_MILLIS = 3_600_000L
         private val hex64 = Regex("[0-9a-f]{64}")
     }

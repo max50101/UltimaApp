@@ -113,6 +113,111 @@ class AccountJoinServiceTest {
         assertEquals(409, assertFailsWith<ApiFailure> { laptop.reveal() }.status)
     }
 
+    /** Runs one request up to the compared code and returns the approver's view of it. */
+    private fun ready(joins: AccountJoinService, approver: Principal, device: NewDevice): AccountJoinPending {
+        val seen = joins.pending(approver).single { it.requestId == device.ticket.requestId }
+        joins.challenge(approver, seen.requestId, AccountJoinChallenge(value().hex()))
+        assertEquals("READY_TO_COMPARE", device.reveal().state)
+        return joins.pending(approver).single { it.requestId == device.ticket.requestId }
+    }
+
+    @Test
+    fun aKnownDeviceSignsInAgainAsItselfWithANewKey() {
+        val store = database()
+        val identities = IdentityService(store)
+        val joins = AccountJoinService(store)
+        val (owner, _) = identities.owner()
+        val number = identities.identity(owner).accountNumber
+
+        // First time: a new device, and the approver is told so.
+        val first = NewDevice(joins, number)
+        val asNew = ready(joins, owner, first)
+        assertFalse(asNew.rejoin)
+        assertFalse(asNew.removed)
+        assertNull(asNew.knownName)
+        joins.allow(owner, asNew.requestId)
+        val oldKey = requireNotNull(first.status().credential)
+        val laptop = store.authenticate(oldKey)
+        assertEquals(2, identities.devices(owner).size)
+
+        // Again with the same device ID and another name: the approver sees a rejoin and the
+        // name on record, while the requester sees nothing different from a first request.
+        val again = NewDevice(joins, number, first.deviceId)
+        assertEquals(AccountJoinStatus("WAITING_FOR_APPROVER", again.ticket.expiresAt), again.status())
+        val asRejoin = ready(joins, owner, again)
+        assertTrue(asRejoin.rejoin)
+        assertFalse(asRejoin.removed)
+        assertEquals("Laptop", asRejoin.knownName)
+        // Before Allow the old key still works.
+        assertEquals(laptop.deviceId, store.authenticate(oldKey).deviceId)
+        joins.allow(owner, asRejoin.requestId)
+        val joined = again.status()
+        val newKey = requireNotNull(joined.credential)
+        assertEquals(first.deviceId, requireNotNull(joined.identity).deviceId)
+
+        // One device record, the new key works and the old one is refused at once.
+        assertEquals(2, identities.devices(owner).size)
+        assertEquals(laptop.deviceId, store.authenticate(newKey).deviceId)
+        assertNotEquals(oldKey, newKey)
+        assertEquals(401, assertFailsWith<ApiFailure> { store.authenticate(oldKey) }.status)
+    }
+
+    @Test
+    fun theApproverCannotAllowItsOwnIdentityAndARemovedDeviceStaysRemoved() {
+        val store = database()
+        val identities = IdentityService(store)
+        val joins = AccountJoinService(store)
+        val (owner, ownerKey) = identities.owner()
+        val number = identities.identity(owner).accountNumber
+
+        // Someone asks to join as the approving device itself.
+        val impostor = NewDevice(joins, number, owner.deviceId.toString())
+        val own = ready(joins, owner, impostor)
+        assertTrue(own.rejoin)
+        val refusal = assertFailsWith<ApiFailure> { joins.allow(owner, own.requestId) }
+        assertEquals(409 to "own_device", refusal.status to refusal.code)
+        assertEquals("READY_TO_COMPARE", impostor.status().state)
+        assertEquals(owner.deviceId, store.authenticate(ownerKey).deviceId)
+        joins.decline(owner, own.requestId)
+        assertNull(impostor.status().reason)
+
+        // A second device joins and is then removed from the account.
+        val laptop = NewDevice(joins, number)
+        joins.allow(owner, ready(joins, owner, laptop).requestId)
+        val laptopKey = requireNotNull(laptop.status().credential)
+        identities.revoke(owner, laptop.deviceId)
+        assertEquals(401, assertFailsWith<ApiFailure> { store.authenticate(laptopKey) }.status)
+
+        // It asks again: until a connected device acts, the request looks like any other.
+        val back = NewDevice(joins, number, laptop.deviceId)
+        assertEquals("WAITING_FOR_APPROVER", back.status().state)
+        assertNull(back.status().reason)
+        val seen = ready(joins, owner, back)
+        assertTrue(seen.removed)
+        assertFalse(seen.rejoin)
+        assertEquals("Laptop", seen.knownName)
+        assertNull(back.status().reason)
+        // Allow does not bring it back: the request ends with the reason, and no key is issued.
+        joins.allow(owner, seen.requestId)
+        val ended = back.status()
+        assertEquals("DECLINED" to "device_removed", ended.state to ended.reason)
+        assertNull(ended.credential)
+        assertTrue(identities.devices(owner).single { it.id == laptop.deviceId }.revoked)
+        assertTrue(joins.pending(owner).isEmpty())
+
+        // Removed after Allow but before the key was collected: still no key.
+        val tablet = NewDevice(joins, number)
+        joins.allow(owner, ready(joins, owner, tablet).requestId)
+        requireNotNull(tablet.status().credential)
+        val late = NewDevice(joins, number, tablet.deviceId)
+        joins.allow(owner, ready(joins, owner, late).requestId)
+        identities.revoke(owner, tablet.deviceId)
+        val refused = late.status()
+        assertEquals("DECLINED" to "device_removed", refused.state to refused.reason)
+        assertNull(refused.credential)
+        assertTrue(identities.devices(owner).single { it.id == tablet.deviceId }.revoked)
+    }
+
     @Test
     fun aNumberWithoutAnAccountIsAnsweredLikeOneWithAnAccount() {
         var now = 1_000L

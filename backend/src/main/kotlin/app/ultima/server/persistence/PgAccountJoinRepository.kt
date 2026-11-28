@@ -9,7 +9,7 @@ import java.util.UUID
 
 internal class PgAccountJoinRepository(private val connection: Connection) : AccountJoinRepository {
     private val columns =
-        "id, account_number, device_id, device_name, commitment, approver_value, new_value, state, collected, expires_at"
+        "id, account_number, device_id, device_name, commitment, approver_value, new_value, state, collected, expires_at, decline_reason"
 
     private val live = "expires_at > ? AND state <> 'DECLINED' AND collected = FALSE"
 
@@ -77,6 +77,10 @@ internal class PgAccountJoinRepository(private val connection: Connection) : Acc
         connection.execute("UPDATE account_join SET state = ? WHERE id = ?", state.name, id)
     }
 
+    override fun refuse(id: UUID, reason: String) {
+        connection.execute("UPDATE account_join SET state = 'DECLINED', decline_reason = ? WHERE id = ?", reason, id)
+    }
+
     override fun collected(id: UUID) {
         connection.execute("UPDATE account_join SET collected = TRUE WHERE id = ?", id)
     }
@@ -93,5 +97,6 @@ internal class PgAccountJoinRepository(private val connection: Connection) : Acc
             JoinRequestState.valueOf(row.getString("state")),
             row.getBoolean("collected"),
             row.getLong("expires_at"),
+            row.getString("decline_reason"),
         )
 }
