@@ -197,3 +197,20 @@ Ends: the switch, stopping the share, closing the session, logout, closing the a
 Accepted risk: without end-to-end encryption (ADR-002) the server host can see what is typed and, while typing is allowed for a session, could inject keystrokes into it. Here the server is the owner's own container, so this is accepted; a public server (ADR-031) must revisit it before typing is offered there. A stolen credential of a paired device can type while typing is allowed; revoking that device stops it.
 Rejected: an approval prompt on the PC for each control request (does not work unattended); a single device-wide switch for all shared sessions (every shared terminal becomes controllable); remote resize (changes the PC's own window).
 Plan: docs/implementation/terminal-input.md.
+
+## ADR-034 — Joining again with the account ID keeps the device and replaces its key
+Status: Accepted by owner on 2026-11-28. Not implemented. Extends ADR-032.
+Context: a workspace that was linked can lose its connection for good: its key was kept only until the application closed, the Mac has no key store yet (only Linux has one), or the server refused the key. Such a workspace shows the link form only, and every new link pairing used to look like a new device to the user.
+Decision: **Join my account** is offered whenever the workspace is not connected, also when it is linked. A linked workspace joins again as the same device: it sends the device ID it already has, the server keeps that device record, issues a new key and makes the old key invalid at once. The device list keeps one entry, and everything that names the device (terminal shares, inbox, logs) keeps working. Nothing changes without Allow on a connected device after comparing the check code, as in ADR-032.
+Found while deciding: the server already does this for any request with a known device ID of the same account, because admitting a device is an insert-or-update of its key. It also re-activates a revoked device, and it would replace the key of the device that approves. The protection below closes that.
+Protection:
+- The server tells the approving device whether a request is a new device or an existing one joining again, and gives the name it has on record, not the name the request claims. The approval prompt says so: "Mac is signing in again. Its previous sign-in stops working."
+- A request with the ID of the approving device cannot be allowed there.
+- Joining with the account ID never re-activates a revoked device: such a request ends as declined with the reason "device removed", and the workspace is told to use a connection link. Revocation stays final for this path.
+- The new device learns nothing more than before: the request is answered the same whether the ID is known or not, until it is allowed or refused.
+- A linked workspace joins over its pinned certificate, not the record-only mode, and never needs the consent to link local records again, since they already belong to that account. If the pinned certificate no longer matches, the join fails and the link is the way back.
+Consequences: the account number is kept with the link on the device, so a workspace can join again without typing it; the pending join list gains two optional fields that older clients ignore; the device that gets a new key on another device's approval is signed out on its old key at once.
+Rejected: removing the old device and adding a new one while hiding the old entry (every reference to the old device ID breaks: terminal shares with chosen devices, messages waiting for it, logs); joining again without approval because the request comes from a known device ID (the ID is not a secret proof: whoever lost the key has nothing to prove with); re-activating a revoked device after approval (a stolen device would be one careless Allow away from returning).
+Not in this work: a key store on macOS, so that the Mac keeps its key between launches.
+Plan: docs/implementation/account-rejoin.md.
+
