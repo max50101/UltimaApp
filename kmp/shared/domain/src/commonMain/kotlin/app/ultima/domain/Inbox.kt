@@ -17,6 +17,8 @@ data class InboxItem(
     val error: String? = null,
     val receivedAt: Long? = null,
     val receiptNotice: String? = null,
+    /** The file transfer this message carries, if any; the file itself is listed with the files. */
+    val fileId: String? = null,
 )
 
 data class InboxStatus(
@@ -29,7 +31,8 @@ data class InboxStatus(
 interface InboxRepository {
     suspend fun inboxStatus(): InboxStatus
 
-    suspend fun queueText(recipient: String, text: String)
+    /** [text] may be blank only when [fileId] names a file queued for the same recipient. */
+    suspend fun queueText(recipient: String, text: String, fileId: String? = null)
 
     suspend fun refreshInbox()
 

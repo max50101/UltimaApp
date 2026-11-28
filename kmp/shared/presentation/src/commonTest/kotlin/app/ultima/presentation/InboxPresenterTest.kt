@@ -16,7 +16,7 @@ class InboxPresenterTest {
         override suspend fun inboxStatus() =
             InboxStatus(true, listOf(PairedDevice("laptop", "Laptop", false)))
 
-        override suspend fun queueText(recipient: String, text: String) {
+        override suspend fun queueText(recipient: String, text: String, fileId: String?) {
             if (reject) throw SyncFailure("Local save failed")
             started.complete(Unit)
             pending?.await()

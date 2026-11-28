@@ -3,7 +3,7 @@ SELECT * FROM inbox_local WHERE owner_id=? ORDER BY CASE WHEN status IN ('QUEUED
 pending:
 SELECT * FROM inbox_local WHERE owner_id=? AND status='QUEUED' ORDER BY created_at,id LIMIT 100;
 cache:
-INSERT OR IGNORE INTO inbox_local VALUES(?,?,?,?,?,?,?,NULL);
+INSERT OR IGNORE INTO inbox_local VALUES(?,?,?,?,?,?,?,NULL,?);
 state:
 UPDATE inbox_local SET status=?,error=? WHERE owner_id=? AND id=?;
 retry:
@@ -31,3 +31,6 @@ DELETE FROM inbox_notice;
 
 waitingCount:
 SELECT count(*) FROM inbox_local WHERE owner_id=? AND status IN ('QUEUED','FAILED');
+
+attached:
+SELECT file_id FROM inbox_local WHERE owner_id=? AND file_id IS NOT NULL;

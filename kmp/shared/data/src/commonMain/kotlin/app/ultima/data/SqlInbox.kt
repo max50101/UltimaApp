@@ -50,16 +50,25 @@ internal class SqlInbox(
                     it.error,
                     receipt?.received_at,
                     receipt?.notice,
+                    it.file_id,
                 )
             },
             q.notice().executeAsOneOrNull(),
         )
     }
 
-    suspend fun queue(account: LinkedAccount, recipient: String, text: String) = db {
+    suspend fun queue(
+        account: LinkedAccount,
+        recipient: String,
+        text: String,
+        fileId: String? = null,
+    ) = db {
         if (database.recoveryQueries.locked().executeAsOne() != 0L)
             throw SyncFailure("Unlock this workspace first.")
-        if (text.isBlank() || text.encodeToByteArray().size > INBOX_TEXT_MAX_BYTES)
+        if (
+            (text.isBlank() && fileId == null) ||
+                text.encodeToByteArray().size > INBOX_TEXT_MAX_BYTES
+        )
             throw SyncFailure("Send nonempty text up to 16 KiB.")
         val device =
             q.devices(account.accountId).executeAsList().firstOrNull { it.id == recipient }
@@ -74,6 +83,7 @@ internal class SqlInbox(
             text,
             now(),
             "QUEUED",
+            fileId,
         )
     }
 
@@ -108,14 +118,15 @@ internal class SqlInbox(
                 devices.forEach { q.device(account.accountId, it.id, it.name) }
             }
             for (row in db { q.pending(account.accountId).executeAsList() }) {
-                val request = SendInboxText(row.id, row.recipient_id, row.body)
+                val request = SendInboxText(row.id, row.recipient_id, row.body, row.file_id)
                 try {
                     val sent = transport.sendInboxText(account.connection, token, request)
                     if (
                         sent.id != row.id ||
                             sent.senderDeviceId != account.deviceId ||
                             sent.recipientDeviceId != row.recipient_id ||
-                            sent.text != row.body
+                            sent.text != row.body ||
+                            sent.fileId != row.file_id
                     )
                         throw SyncFailure("Server returned an invalid text acknowledgment.")
                     db {
@@ -154,11 +165,12 @@ internal class SqlInbox(
                             item.recipientDeviceId != account.deviceId ||
                                 item.sequence <= cursor ||
                                 item.text.encodeToByteArray().size > INBOX_TEXT_MAX_BYTES ||
-                                item.text.isBlank() ||
+                                (item.text.isBlank() && item.fileId == null) ||
                                 item.expiresAt <= item.createdAt
                         )
                             throw SyncFailure("Server returned invalid inbox delivery.")
                         Uuid.parse(item.id)
+                        item.fileId?.let(Uuid::parse)
                         q.cache(
                             account.accountId,
                             item.id,
@@ -167,6 +179,7 @@ internal class SqlInbox(
                             item.text,
                             item.createdAt,
                             "RECEIVED",
+                            item.fileId,
                         )
                     }
                     page.messages.forEach { receipts.watch(account.accountId, it.id, 1) }

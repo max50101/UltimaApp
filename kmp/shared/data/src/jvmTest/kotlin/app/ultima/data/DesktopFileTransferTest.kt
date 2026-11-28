@@ -467,4 +467,37 @@ class DesktopFileTransferTest {
                 assertEquals("Durable text", second.sync.inboxStatus().items.single().text)
             }
         }
+    @Test
+    fun aMessageCarriesItsFileWhichStaysAnOrdinaryTransfer() =
+        runBlocking<Unit> {
+            fixture { first, second, tick ->
+                val source = first.directory.resolve("plan.txt")
+                Files.writeString(source, "The plan")
+                val target = requireNotNull(second.sync.status().account).deviceId
+                val file = first.files.queueUpload(target, source.toString())
+                first.sync.queueText(target, "", file)
+                assertFailsWith<SyncFailure> { first.sync.queueText(target, " ") }
+                assertEquals(file, first.sync.inboxStatus().items.single().fileId)
+                assertTrue(first.files.status().items.single().attached)
+
+                // The message can arrive before its file: it only names the transfer.
+                first.sync.refreshInbox()
+                second.sync.refreshInbox()
+                val received = second.sync.inboxStatus().items.single()
+                assertEquals(InboxDelivery.RECEIVED, received.status)
+                assertEquals("", received.text)
+                assertEquals(file, received.fileId)
+                assertTrue(second.files.status().items.none { it.id == file })
+
+                pump(first, tick, TransferPhase.UPLOADED)
+                pump(second, tick, TransferPhase.AVAILABLE)
+                val arrived = second.files.status().items.single()
+                assertEquals(file, arrived.id)
+                assertTrue(arrived.attached)
+
+                second.reopen()
+                assertEquals(file, second.sync.inboxStatus().items.single().fileId)
+            }
+        }
+
 }

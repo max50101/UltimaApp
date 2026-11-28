@@ -33,6 +33,8 @@ data class FileTransferItem(
     val recipientSavedAt: Long? = null,
     val receiptPending: Boolean = false,
     val receiptNotice: String? = null,
+    /** A message on this device carries this file. */
+    val attached: Boolean = false,
 )
 
 data class FileTransferStatus(
@@ -52,7 +54,8 @@ interface FileTransfers {
 
     suspend fun status(): FileTransferStatus
 
-    suspend fun queueUpload(recipient: String, source: String)
+    /** Returns the ID of the new transfer, so that a message can name it. */
+    suspend fun queueUpload(recipient: String, source: String): String
 
     suspend fun save(id: String, destination: String)
 

@@ -142,11 +142,12 @@ class SqlServerSync(
 
     override suspend fun inboxStatus(): InboxStatus = inbox.status(db { binding() })
 
-    override suspend fun queueText(recipient: String, text: String) {
+    override suspend fun queueText(recipient: String, text: String, fileId: String?) {
         inbox.queue(
             db { binding() } ?: throw SyncFailure("Pair this workspace first."),
             recipient,
             text,
+            fileId,
         )
     }
 

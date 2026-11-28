@@ -88,6 +88,8 @@ class DesktopFileTransfers(
         val account = sync.transferAccount() ?: return FileTransferStatus()
         val sharingState = sharing.status(account)
         return db {
+            val attached =
+                database.inboxQueries.attached(account.accountId).executeAsList().toSet()
             FileTransferStatus(
                 true,
                 q.recent(account.accountId).executeAsList().map {
@@ -106,6 +108,7 @@ class DesktopFileTransfers(
                         receipt?.saved_at,
                         receipt?.pending == 1L,
                         receipt?.error,
+                        it.id in attached,
                     )
                 },
                 q.notice().executeAsOneOrNull(),
@@ -114,7 +117,7 @@ class DesktopFileTransfers(
         }
     }
 
-    override suspend fun queueUpload(recipient: String, source: String) {
+    override suspend fun queueUpload(recipient: String, source: String): String {
         val account = account()
         val peer =
             if (recipient == "@share") PairedDevice(account.deviceId, "Shared file source", false)
@@ -122,7 +125,7 @@ class DesktopFileTransfers(
                 sync.inboxStatus().devices.firstOrNull {
                     it.id == recipient && it.id != account.deviceId
                 } ?: throw SyncFailure("Refresh Inbox and choose another paired device.")
-        withContext(Dispatchers.IO) {
+        return withContext(Dispatchers.IO) {
             val (path, attributes) = files.source(source)
             val name = Path.of(source).fileName.toString()
             if (!validName(name))
@@ -172,6 +175,7 @@ class DesktopFileTransfers(
             } finally {
                 preparing.remove(id)
             }
+            id
         }
     }
 

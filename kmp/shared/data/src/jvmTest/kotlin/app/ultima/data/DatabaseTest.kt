@@ -292,16 +292,17 @@ class DatabaseTest {
                 UltimaDatabase.Schema.migrate(old, 0, 15)
                 old.execute(null, "PRAGMA user_version=15", 0)
                 val db = UltimaDatabase(old)
-                db.inboxQueries.cache(
-                    "owner",
-                    "received",
-                    "device",
-                    "Peer",
-                    "Kept incoming",
-                    1,
-                    "RECEIVED",
+                // Written as version 15 stored them: the table had no file column yet.
+                old.execute(
+                    null,
+                    "INSERT INTO inbox_local VALUES('owner','received','device','Peer','Kept incoming',1,'RECEIVED',NULL)",
+                    0,
                 )
-                db.inboxQueries.cache("owner", "sent", "other", "Peer", "Kept outgoing", 2, "SENT")
+                old.execute(
+                    null,
+                    "INSERT INTO inbox_local VALUES('owner','sent','other','Peer','Kept outgoing',2,'SENT',NULL)",
+                    0,
+                )
                 db.fileReceiptsQueries.watch("owner", "saved-file")
                 db.fileReceiptsQueries.confirmed(123, "owner", "saved-file")
             }

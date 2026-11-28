@@ -1,0 +1,2 @@
+-- ADR-035: a message may name the file transfer it carries; the file itself stays a file job.
+ALTER TABLE inbox_local ADD COLUMN file_id TEXT;
