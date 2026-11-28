@@ -245,6 +245,8 @@ class TerminalsScreenTest {
             state = TerminalsState(sharing = TerminalSharingStatus(true, RelayState.ONLINE, remote = listOf(remote)), viewing = remote)
             onNodeWithText("You can type").assertExists()
             onNodeWithText("You can type · build on Desktop, 100×30 there. What you type runs on Desktop.").assertExists()
+            state = state.copy(sharing = state.sharing.copy(typingNotice = "That paste is over 256 KB, so none of it was typed."))
+            onNodeWithText("What you type runs on Desktop. That paste is over 256 KB, so none of it was typed.", substring = true).assertExists()
             val viewOnly = remote.copy(input = false)
             state = TerminalsState(sharing = TerminalSharingStatus(true, RelayState.ONLINE, remote = listOf(viewOnly)), viewing = viewOnly)
             onNodeWithText("View only").assertExists()

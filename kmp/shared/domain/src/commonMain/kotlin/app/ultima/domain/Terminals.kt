@@ -66,6 +66,11 @@ data class TerminalSession(
     val cols: Int,
     val rows: Int,
     val running: Boolean,
+    /**
+     * The name the user gave it, or its number. Unlike [title], never set by the shell, which may
+     * put the running command line there; used where nothing typed may be kept, such as the log.
+     */
+    val label: String = title,
 )
 
 /** Byte-level access to one session for a terminal widget. */
@@ -156,6 +161,8 @@ data class TerminalSharingStatus(
     val remote: List<RemoteTerminal> = emptyList(),
     /** The current server stream carries typing; false while offline or on an older server. */
     val typingAvailable: Boolean = false,
+    /** Why the last thing typed here into a remote terminal was not sent, until the next one is. */
+    val typingNotice: String? = null,
 )
 
 /**

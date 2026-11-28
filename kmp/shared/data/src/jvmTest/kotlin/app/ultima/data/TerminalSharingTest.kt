@@ -41,6 +41,8 @@ class TerminalSharingTest {
             }
         val collectors = AtomicInteger()
         val typed = AtomicInteger()
+        /** While set, writing typed keys blocks, like a program that does not read its input. */
+        @Volatile var hold: java.util.concurrent.CountDownLatch? = null
         private val keys = ByteArrayOutputStream()
         /** Everything typed into the session so far. */
         val received: String
@@ -74,6 +76,7 @@ class TerminalSharingTest {
 
                 override fun input(bytes: ByteArray) {
                     typed.incrementAndGet()
+                    hold?.await()
                     synchronized(keys) { keys.write(bytes) }
                 }
 
@@ -662,6 +665,137 @@ class TerminalSharingTest {
                         assertFailsWith<SyncFailure> { source.allowTyping("t1", true) }
                         assertFalse(viewer.status.value.remote.single().input)
                         running.forEach { it.cancelAndJoin() }
+                    }
+                }
+            }
+        } finally {
+            server.stop(0, 1000)
+        }
+    }
+
+    @Test
+    fun revokedRecipientsLeaveTheShareAPasteGoesWholeAndAStuckShellNeverBlocksTheSwitch() = runBlocking<Unit> {
+        org.junit.Assume.assumeTrue("Dedicated PostgreSQL required", System.getenv("ULTIMA_TEST_DATABASE_URL") != null)
+        val url = requireNotNull(System.getenv("ULTIMA_TEST_DATABASE_URL"))
+        val user = requireNotNull(System.getenv("ULTIMA_TEST_DATABASE_USER"))
+        val password = requireNotNull(System.getenv("ULTIMA_TEST_DATABASE_PASSWORD"))
+        val schema = "terminal_" + UUID.randomUUID().toString().replace("-", "")
+        Flyway.configure().dataSource(url, user, password).schemas(schema).defaultSchema(schema).load().migrate()
+        val store = PgStore(url + (if ('?' in url) "&" else "?") + "currentSchema=$schema", user, password)
+        val server = embeddedServer(Netty, port = 0, host = "127.0.0.1") { foundation(store) }.start()
+        try {
+            val connection =
+                ServerConnection("http://127.0.0.1:${server.engine.resolvedConnectors().first().port}", allowLoopbackHttp = true)
+            DesktopSyncTransport().use { transport ->
+                val line = Line(transport)
+                Client(line).use { first ->
+                    Client(transport).use { second ->
+                        Client(transport).use { third ->
+                            val identities = IdentityService(store)
+                            assertTrue(first.sync.pair(connection, identities.bootstrap("Personal").code, "Desktop", true, false))
+                            for ((client, name) in listOf(second to "Laptop", third to "Tablet")) {
+                                val ticket = first.sync.createPairing()
+                                assertFalse(client.sync.pair(connection, ticket, name, true, false))
+                                first.sync.confirmPairing(first.sync.devices().second.single().id)
+                                assertTrue(client.sync.pair(connection, ticket, name, true, false))
+                                first.sync.refreshInbox()
+                            }
+                            val self = requireNotNull(first.sync.status().account).deviceId
+                            val laptop = requireNotNull(second.sync.status().account).deviceId
+                            val tablet = requireNotNull(third.sync.status().account).deviceId
+
+                            val host = Host()
+                            // The shell put the running command line, with a password, into the title.
+                            host.session = host.session.copy(title = "mysql -psecret", label = "Terminal 1")
+                            val nothing =
+                                object : TerminalHost {
+                                    override suspend fun start() = error("unused")
+
+                                    override suspend fun close(id: String) = Unit
+
+                                    override suspend fun rename(id: String, title: String?) = Unit
+
+                                    override val sessions = MutableStateFlow(emptyList<TerminalSession>())
+
+                                    override fun io(id: String): TerminalIo? = null
+
+                                    override suspend fun closeAll() = Unit
+                                }
+                            val audit = SqlTerminalAudit(first.driver, Dispatchers.IO)
+                            val source = DesktopTerminalSharing(host, first.sync, line, audit) { 20 }
+                            val viewer = DesktopTerminalSharing(nothing, second.sync, transport) { 20 }
+                            val running = listOf(launch { source.run() }, launch { viewer.run() })
+                            until("both online") {
+                                listOf(source, viewer).all { it.status.value.relay == RelayState.ONLINE && it.status.value.typingAvailable }
+                            }
+                            until("devices known") { source.status.value.devices.size == 2 }
+
+                            // Shared with chosen devices, typing on, the laptop watching.
+                            source.share("t1", listOf(laptop, tablet))
+                            source.allowTyping("t1", true)
+                            until("listed") { viewer.status.value.remote.singleOrNull()?.input == true }
+                            val io = viewer.view(viewer.status.value.remote.single())
+                            val watching = launch(Dispatchers.IO) { io.output.collect {} }
+                            until("watching") { source.status.value.shares.getValue("t1").viewers == 1 }
+
+                            // A paste longer than the server passes in a second arrives whole.
+                            val paste = String(CharArray(200_000) { 'a' + it % 26 })
+                            io.input(paste.toByteArray())
+                            until("whole paste") { host.received == paste }
+                            // One over the limit is refused whole and the viewer says so; the next
+                            // key arrives right after the first paste, so nothing of it was sent.
+                            io.input(ByteArray(300_000) { 'q'.code.toByte() })
+                            until("refusal shown") { viewer.status.value.typingNotice?.contains("256 KB") == true }
+                            io.input("!".toByteArray())
+                            until("next key") { host.received.endsWith("!") }
+                            assertEquals("$paste!", host.received)
+                            until("notice cleared") { viewer.status.value.typingNotice == null }
+
+                            // A recipient that is not watching cannot type, even through a faulty relay.
+                            line.inject(Input(self, "t1", "eA==", tablet))
+                            line.inject(Input(self, "t1", "eQ==", laptop))
+                            until("only the watching device") { host.received == "$paste!y" }
+
+                            // The shell stops reading its input: switching typing off does not wait
+                            // for it, and keys queued behind the stuck one are dropped.
+                            val stuck = java.util.concurrent.CountDownLatch(1)
+                            host.hold = stuck
+                            val writes = host.typed.get()
+                            io.input("a".toByteArray())
+                            until("write stuck") { host.typed.get() == writes + 1 }
+                            io.input("b".toByteArray())
+                            delay(200)
+                            withTimeout(2_000) { source.allowTyping("t1", false) }
+                            until("view-only") { viewer.status.value.remote.singleOrNull()?.input == false }
+                            host.hold = null
+                            stuck.countDown()
+                            source.allowTyping("t1", true)
+                            until("allowed again") { viewer.status.value.remote.singleOrNull()?.input == true }
+                            io.input("c".toByteArray())
+                            until("after the stuck write") { host.received.endsWith("c") }
+                            assertEquals("$paste!yac", host.received)
+
+                            // A chosen recipient is revoked: it leaves the share, and turning typing
+                            // off still reaches the server, so the laptop is told at once.
+                            first.sync.revokeDevice(tablet)
+                            first.sync.refreshInbox()
+                            until("tablet left the share") { source.status.value.shares["t1"]?.recipients == listOf(laptop) }
+                            source.allowTyping("t1", false)
+                            until("relay followed") { viewer.status.value.remote.singleOrNull()?.input == false }
+                            // The last recipient is revoked before this device knows: the server
+                            // refuses the next change and withdraws the share instead of keeping it.
+                            watching.cancelAndJoin()
+                            first.sync.revokeDevice(laptop)
+                            source.allowTyping("t1", true)
+                            until("refused") { source.status.value.notice?.contains("no longer available") == true }
+
+                            // The log names the session as the user knows it, never by the shell's title.
+                            val logged = audit.recent()
+                            assertTrue(logged.isNotEmpty())
+                            assertTrue(logged.all { it.sessionTitle == "Terminal 1" })
+                            assertTrue(logged.none { "secret" in it.toString() })
+                            running.forEach { it.cancelAndJoin() }
+                        }
                     }
                 }
             }

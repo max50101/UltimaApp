@@ -219,9 +219,16 @@ internal class TerminalRelay(
         val active = devices(connection.principal)
         gate.withLock {
             if (connections[connection.deviceId] !== connection) return
-            if (connection.deviceId in recipients || !active.keys.containsAll(recipients))
-                return send(connection, Failure("forbidden"))
             val key = Key(connection.deviceId, frame.sessionId)
+            if (connection.deviceId in recipients || !active.keys.containsAll(recipients)) {
+                // A share the source can no longer change must not keep its old state, typing
+                // included: it is withdrawn, and the source has to share it again.
+                sessions.remove(key)?.let {
+                    closed(key, it, "unpublished")
+                    pushDirectories(it.accountId)
+                }
+                return send(connection, Failure("forbidden"))
+            }
             val existing = sessions[key]
             if (
                 existing == null &&

@@ -50,6 +50,8 @@ class DesktopTerminalSharing(
         var typing = false
         /** Devices that have typed since attaching, with the start of their period. */
         val typists = HashMap<String, Typing>()
+        /** Writes accepted keys to the session while typing is allowed; null otherwise. */
+        var keys: Keys? = null
         var pump: Job? = null
         var published: TerminalSession? = null
         /** A viewer attached or asked again: start over from a new screen copy. */
@@ -61,6 +63,22 @@ class DesktopTerminalSharing(
         var total = TERMINAL_SNAPSHOT_MAX_BYTES.toLong()
     }
 
+    /**
+     * Accepted keys on their way to the local session. A shell that does not read its input
+     * blocks the write; it happens here, outside the lock, so switching typing off never waits.
+     */
+    private class Keys {
+        val queue = Channel<ByteArray>(KEY_FRAMES)
+        @Volatile var open = true
+        var job: Job? = null
+
+        fun stop() {
+            open = false
+            queue.close()
+            job?.cancel()
+        }
+    }
+
     private class Typing(val since: Long) {
         var bytes = 0L
         var last = since
@@ -68,9 +86,18 @@ class DesktopTerminalSharing(
         var now = false
     }
 
-    /** The frames waiting for the socket of the current connection, and how many they are. */
+    /**
+     * The frames waiting for the socket of the current connection, and how many they are. A share's
+     * publish and withdrawal go ahead of everything else and are never dropped, so turning typing
+     * off or stopping a share always reaches the server.
+     */
     private class Line(val frames: Channel<TerminalFrame>) {
         val waiting = java.util.concurrent.atomic.AtomicInteger()
+        val control = Channel<TerminalFrame>(Channel.UNLIMITED)
+
+        fun control(frame: TerminalFrame) {
+            control.trySend(frame)
+        }
 
         fun offer(frame: TerminalFrame): Boolean =
             frames.trySend(frame).isSuccess.also { if (it) waiting.incrementAndGet() }
@@ -108,6 +135,12 @@ class DesktopTerminalSharing(
     private var relay = RelayState.OFFLINE
     private var linked = false
     private var notice: String? = null
+    private var typingNotice: String? = null
+    /** Keys typed here into remote terminals, waiting to be sent at a pace the server accepts. */
+    private val keysOut = Channel<Input>(Channel.UNLIMITED)
+    /** Bytes in [keysOut]. */
+    private val queued = java.util.concurrent.atomic.AtomicLong()
+    private val pasteRefused = Channel<Unit>(Channel.CONFLATED)
     private var devices = emptyList<PairedDevice>()
     private val wake = Channel<Unit>(Channel.CONFLATED)
     private val state = MutableStateFlow(TerminalSharingStatus())
@@ -130,6 +163,7 @@ class DesktopTerminalSharing(
                 notice,
                 remote,
                 protocol >= TERMINAL_PROTOCOL_INPUT,
+                typingNotice,
             )
     }
 
@@ -154,18 +188,27 @@ class DesktopTerminalSharing(
             if (now != devices) {
                 devices = now
                 // A share with all devices follows the list: a device paired later is included,
-                // a revoked one left out. With no device left the last list stays; the server
-                // refuses revoked devices by itself.
+                // a revoked one left out. A share with chosen devices loses a revoked one and ends
+                // when none is left; kept, it would make the server refuse every later change of
+                // the share, typing included. The list holds active devices only. An empty list
+                // may not be loaded yet, so then the shares stay: the server refuses a change that
+                // names a revoked device and withdraws that share by itself.
                 val active = now.filterNot { it.revoked }.map { it.id }
                 val running = host.sessions.value.associateBy { it.id }
-                if (active.isNotEmpty())
-                    shares.forEach { (id, share) ->
-                        if (share.all && share.recipients != active) {
-                            share.recipients = active
-                            share.typists.keys.filter { it !in active }.forEach { endTypist(id, share, it) }
-                            running[id]?.let { publish(it, share) }
-                        }
+                if (active.isNotEmpty()) shares.entries.toList().forEach { (id, share) ->
+                    val kept = if (share.all) active else share.recipients.filter { it in active }
+                    if (kept == share.recipients) return@forEach
+                    if (kept.isEmpty()) {
+                        endTyping(id, share)
+                        shares.remove(id)
+                        share.pump?.cancel()
+                        outbound?.control(Unpublish(id))
+                        return@forEach
                     }
+                    share.recipients = kept
+                    share.typists.keys.filter { it !in kept }.forEach { endTypist(id, share, it) }
+                    running[id]?.let { publish(it, share) }
+                }
                 announce()
             }
         }
@@ -204,7 +247,7 @@ class DesktopTerminalSharing(
             endTyping(id, share)
             shares.remove(id)
             share.pump?.cancel()
-            outbound?.offer(Unpublish(id))
+            outbound?.control(Unpublish(id))
             announce()
         }
 
@@ -303,11 +346,17 @@ class DesktopTerminalSharing(
                 if (protocol < TERMINAL_PROTOCOL_INPUT) return
                 val listed = state.value.remote.find { it.sourceDeviceId == key.sourceDeviceId && it.id == key.sessionId }
                 if (listed?.input != true) return
+                // A paste is sent whole or not at all: a part of a script must not run.
+                if (queued.addAndGet(bytes.size.toLong()) > PASTE_MAX_BYTES) {
+                    queued.addAndGet(-bytes.size.toLong())
+                    pasteRefused.trySend(Unit)
+                    return
+                }
                 var offset = 0
                 while (offset < bytes.size) {
                     val count = minOf(TERMINAL_INPUT_MAX_BYTES, bytes.size - offset)
                     val data = Base64.getEncoder().encodeToString(bytes.copyOfRange(offset, offset + count))
-                    line.offer(Input(key.sourceDeviceId, key.sessionId, data))
+                    keysOut.trySend(Input(key.sourceDeviceId, key.sessionId, data))
                     offset += count
                 }
             }
@@ -317,7 +366,7 @@ class DesktopTerminalSharing(
 
     private fun publish(session: TerminalSession, share: Share) {
         share.published = session
-        outbound?.offer(
+        outbound?.control(
             Publish(session.id, session.title, session.cols, session.rows, share.recipients, share.typing)
         )
     }
@@ -421,10 +470,34 @@ class DesktopTerminalSharing(
                     }
                 }
                 launch {
-                    for (frame in frames) {
+                    while (true) {
+                        val control = line.control.tryReceive().getOrNull()
+                        if (control != null) {
+                            stream.send(control)
+                            continue
+                        }
+                        val (frame, counted) =
+                            select<Pair<TerminalFrame, Boolean>> {
+                                line.control.onReceive { it to false }
+                                frames.onReceive { it to true }
+                            }
                         stream.send(frame)
-                        line.waiting.decrementAndGet()
+                        if (counted) line.waiting.decrementAndGet()
                     }
+                }
+                // Keys typed here into remote terminals, below the server's rate so none is refused.
+                launch {
+                    for (frame in keysOut) {
+                        val size = terminalPayloadBytes(frame.data)
+                        line.send(frame)
+                        queued.addAndGet(-size.toLong())
+                        if (state.value.typingNotice != null) change { typingNotice = null }
+                        delay(size * 1000L / PACE_BYTES_PER_SECOND)
+                    }
+                }
+                launch {
+                    for (refused in pasteRefused)
+                        change { typingNotice = "That paste is over 256 KB, so none of it was typed." }
                 }
                 // Size, title and ended shells are passed on when they happen.
                 launch { host.sessions.collect { follow(it) } }
@@ -496,6 +569,10 @@ class DesktopTerminalSharing(
                 }
             }
             frames.close()
+            line.control.close()
+            // Keys not sent on this connection are not sent on the next one.
+            while (keysOut.tryReceive().isSuccess) Unit
+            queued.set(0)
         }
     }
 
@@ -512,7 +589,17 @@ class DesktopTerminalSharing(
             val bytes = runCatching { Base64.getDecoder().decode(frame.data) }.getOrNull() ?: return@withLock
             if (bytes.size !in 1..TERMINAL_INPUT_MAX_BYTES) return@withLock
             val io = host.io(frame.sessionId) ?: return@withLock
-            io.input(bytes)
+            val keys =
+                share.keys
+                    ?: Keys().also { keys ->
+                        share.keys = keys
+                        keys.job =
+                            scope.launch(Dispatchers.IO) {
+                                for (piece in keys.queue) if (keys.open) io.input(piece) else break
+                            }
+                    }
+            // Full only while the program does not read its input; then the keys are dropped.
+            if (!keys.queue.trySend(bytes).isSuccess) return@withLock
             val typing = share.typists.getOrPut(viewer) { Typing(now()) }
             typing.bytes += bytes.size
             typing.last = now()
@@ -538,8 +625,9 @@ class DesktopTerminalSharing(
         }
     }
 
+    /** The user's name for the session or its number, never the title the shell sets. */
     private fun title(id: String, share: Share): String =
-        share.published?.title ?: host.sessions.value.find { it.id == id }?.title.orEmpty()
+        share.published?.label ?: host.sessions.value.find { it.id == id }?.label.orEmpty()
 
     /** Called with the gate held. The log is a record, not a gate: a failed write never stops sharing. */
     private suspend fun log(entry: TerminalAuditEntry) {
@@ -563,6 +651,8 @@ class DesktopTerminalSharing(
     /** Turns typing off, ending every open period first. Called with the gate held. */
     private suspend fun endTyping(id: String, share: Share) {
         if (!share.typing) return
+        share.keys?.stop()
+        share.keys = null
         share.typists.keys.toList().forEach { endTypist(id, share, it) }
         share.typing = false
         val at = now()
@@ -601,7 +691,7 @@ class DesktopTerminalSharing(
                 .forEach { id ->
                     shares.getValue(id).let { endTyping(id, it) }
                     shares.remove(id)?.pump?.cancel()
-                    outbound?.offer(Unpublish(id))
+                    outbound?.control(Unpublish(id))
                 }
             shares.forEach { (id, share) ->
                 val now = running.getValue(id)
@@ -697,6 +787,12 @@ class DesktopTerminalSharing(
         const val WATCH_FRAMES = 512
         const val DEVICES_MILLIS = 3_000L
         const val TYPING_NOW_MILLIS = 5_000L
+        /** Accepted keys waiting for a shell that is slow to read them: 256 KiB. */
+        const val KEY_FRAMES = 64
+        /** Largest paste sent from this device; a longer one is refused whole. */
+        const val PASTE_MAX_BYTES = 256L * 1024
+        /** Below the server's typing limit, so a long paste is never cut. */
+        const val PACE_BYTES_PER_SECOND = TERMINAL_INPUT_BYTES_PER_SECOND * 3L / 4
 
         /** Full terminal reset, so a snapshot always starts from a clean screen. */
         val RESET = byteArrayOf(0x1b, 'c'.code.toByte())

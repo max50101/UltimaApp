@@ -332,7 +332,8 @@ private fun TerminalStatusLine(
         connection
             ?: when {
                 viewing?.input == true ->
-                    "You can type · ${viewing.title} on ${viewing.sourceName}, ${viewing.cols}×${viewing.rows} there. What you type runs on ${viewing.sourceName}."
+                    "You can type · ${viewing.title} on ${viewing.sourceName}, ${viewing.cols}×${viewing.rows} there. What you type runs on ${viewing.sourceName}." +
+                        (sharing.typingNotice?.let { " $it" } ?: "")
                 viewing != null ->
                     "View only · ${viewing.title} on ${viewing.sourceName}, ${viewing.cols}×${viewing.rows} there. You cannot type here."
                 share != null -> {

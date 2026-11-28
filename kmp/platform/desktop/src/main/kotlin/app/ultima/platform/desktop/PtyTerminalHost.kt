@@ -105,7 +105,7 @@ class PtyTerminalHost(
         private val titles = TitleScanner()
 
         fun describe() =
-            TerminalSession(id, named ?: fromShell ?: fallback, cols, rows, process.isAlive)
+            TerminalSession(id, named ?: fromShell ?: fallback, cols, rows, process.isAlive, named ?: fallback)
 
         fun read() {
             thread(isDaemon = true, name = "ultima-terminal-$id") {

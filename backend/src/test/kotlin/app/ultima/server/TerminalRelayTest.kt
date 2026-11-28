@@ -171,6 +171,21 @@ class TerminalRelayTest {
         assertTrue(l.outbound.isClosedForSend)
         relay.handle(l, Input(source.id, "one", keys))
         assertTrue(typed().isEmpty())
+
+        // A source that has not noticed the revocation yet turns typing off, naming the revoked
+        // device. The relay refuses that and withdraws the share instead of keeping typing on.
+        devices.remove(laptop)
+        relay.handle(t, Attach(source.id, "one"))
+        t.frames()
+        s.frames()
+        relay.handle(s, Publish("one", "Terminal 1", 80, 24, listOf(laptop.id, tablet.id)))
+        assertEquals(listOf(Failure("forbidden")), s.frames().filterIsInstance<Failure>())
+        val told = t.frames()
+        assertContains(told, Closed(source.id, "one", "unpublished"))
+        assertEquals(Directory(emptyList()), told.last())
+        relay.handle(t, Input(source.id, "one", keys))
+        assertEquals(listOf<TerminalFrame>(Failure("input_refused")), t.frames())
+        assertTrue(typed().isEmpty())
     }
 
     @Test
@@ -293,7 +308,8 @@ class TerminalRelayTest {
         assertTrue(l.outbound.isClosedForSend)
         assertContains(s.frames(), ViewerDetached("three", laptop.id))
         relay.handle(s, Publish("three", "Terminal", 80, 24, listOf(laptop.id)))
-        assertEquals(listOf<TerminalFrame>(Failure("forbidden")), s.frames())
+        // Refused, and the share is withdrawn rather than kept in its old state.
+        assertEquals(listOf(Failure("forbidden")), s.frames().filterIsInstance<Failure>())
 
         // The source going away, by disconnect or by the periodic revalidation, closes its sessions.
         val viewer = device(account, "Viewer")

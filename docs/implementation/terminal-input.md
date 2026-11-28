@@ -134,3 +134,44 @@ Deviation: the plan said the viewer's terminal becomes focusable for typing only
 Tests: `TerminalsPresenterTest` (a private terminal cannot allow typing; a shared one starts view-only and toggles; the setting applies only together with sharing new terminals; an older server leaves a new terminal view-only without an error and explains a manual attempt; log lines are formatted and reloaded). `TerminalsScreenTest` (no toggle on a private terminal; the toggle sends both intents; badge, status line and "typed just now" on the source; "You can type" and "View only" on the viewer). `SettingsScreenTest` (the new switch is off and disabled without sharing of new terminals; empty and filled log). `TerminalSharingTest` now also checks "typed just now" and its fading.
 
 Checks: `./release-checks.sh clients` passes; `python3 backend/scripts/test-postgres.py --clients`: 55 server and 78 client storage tests, none skipped. One run of `:shared:presentation:jvmTest` failed in `ServerPresenterTest.aJoiningDeviceWaitsByItselfUntilApprovedOrTheLinkStopsWorking`, a test this step does not touch; it passed three reruns and the release checks.
+
+### Step 5, review (2026-11-28)
+
+An independent read-only review of `543d800..1782c12` by the `reviewer` role with the security rules; each finding below was then checked against the code.
+
+No path was found for another account, a revoked device, a protocol 1 peer, the source itself or a forged `viewerDeviceId` to type into a session: the relay checks account, recipient, attach, the share's flag and protocol and sets the typist itself; the source checks its own flag, source, recipient and attach; a reconnect starts view-only. Typed bytes are not logged by the server.
+
+Findings, all confirmed; 1 to 4 are fixed (see "Review fixes" below):
+
+1. **Medium.** A share with chosen devices keeps a revoked recipient (`refreshDevices` updates only shares with all devices). Every later `Publish` is then refused with `forbidden` and the relay keeps its last state, including `input = true`: switching typing off shows off on the PC and in the log, but viewers still see "You can type" and the relay still forwards keys; only the source check drops them. The same split follows a `Publish` dropped by a full outbound line. Direction: drop revoked devices from every share; if the relay refuses a republish, withdraw the session; send `Publish` so it cannot be dropped.
+2. **Medium.** `PtyTerminalHost.input` writes to the PTY with blocking calls, and the source calls it holding the sharing lock in the stream's read loop. A program that does not read its input stalls the lock: switching typing off, stopping the share, output and snapshots all wait. Direction: check under the lock, write outside it through a bounded per-session writer on the IO dispatcher that is emptied when typing ends.
+3. **Medium.** A paste over 64 KiB is cut silently: the relay passes the first second's worth and refuses the rest, the viewer drops frames when its line is full, and `input_refused` is ignored. A multi-line paste can run with lines missing in the middle. Direction: pace the viewer's sending under the limit, or refuse an oversized paste as a whole and say so.
+4. **Low.** The log's `session_title` is the title the shell sets, which common shell setups make the running command line; a command with a password can end up in the log. Direction: log the user-given name or a neutral label, not the shell title.
+5. **Low, tests.** The view-only check in `TerminalSharingTest` is stopped by the viewer's own check, so it does not exercise the relay or source; absence checks after switching off rely on `delay(300)` instead of a following frame; no source-side case for a recipient that is not attached; findings 1 and 2 have no test.
+
+Risks noted, not confirmed: a replaced stream of the same device can type until its socket closes (same credential); many typists on a slow source can fill its relay buffer and end its stream; a faulty relay can forge attach and input for an attached recipient (the accepted risk of ADR-033); the fallback to protocol 1 lasts until the credential changes, even if the server is upgraded meanwhile.
+
+### Review fixes (2026-11-28)
+
+1. **Revoked recipients, lost changes.**
+   - `refreshDevices` now keeps every share's recipients within the active devices, not only shares with all devices; a share with chosen devices ends when none is left. The local device list holds active devices only, and an empty list may not be loaded yet, so it changes nothing.
+   - The relay withdraws a session whose republish it refuses (`forbidden`), so typing cannot stay on after a refused change; viewers get `Closed` and the session leaves their list. The source shows its existing notice to share it again.
+   - `Publish` and `Unpublish` go through their own unbounded queue on the line, sent before output and never dropped.
+2. **Stuck shell.** The source checks a typed frame under the lock and puts the bytes in a per-session queue (64 frames, 256 KiB); a writer on the IO dispatcher writes them to the PTY outside the lock. Turning typing off, stopping or closing the share or losing the stream stops the writer and drops what is queued. At most the piece being written when typing ends still reaches the shell. A full queue (a shell not reading) drops new keys.
+3. **Large paste.** The viewer queues typed bytes and sends them at 48 KiB per second, below the relay's 64 KiB, with a suspending send, so nothing is refused or dropped on the way. A paste that would bring the queue over 256 KiB is refused whole, and the viewer shows "That paste is over 256 KB, so none of it was typed." until the next key is sent. What is still queued when the stream ends is dropped, never sent on the next stream. The relay is unchanged.
+4. **Shell title in the log.** `TerminalSession.label` is the user's name or "Terminal N", never the title the shell sets; the log uses it. `PtyTerminalHost` fills it; it defaults to the title elsewhere.
+
+Not changed: the test gaps of finding 5, apart from the new cases below, and the risks listed with the review.
+
+Tests:
+- `TerminalRelayTest`: a source that republishes naming a revoked device, with typing off, gets `forbidden`, the share is withdrawn and the remaining viewer cannot type; the existing revocation case now expects the share withdrawn too.
+- `TerminalSharingTest.revokedRecipientsLeaveTheShareAPasteGoesWholeAndAStuckShellNeverBlocksTheSwitch`, three devices on the real relay:
+  - a 200 000-byte paste arrives whole, more than three seconds of the relay's limit; a 300 000-byte paste is refused whole with the notice, the next key arrives right after the first paste, and the notice clears;
+  - a recipient that is not watching cannot type, even through a faulty relay;
+  - with the shell stuck on a write, switching typing off finishes within 2 s and the key queued behind the stuck one is dropped;
+  - a revoked chosen recipient leaves the share and switching typing off then reaches the viewer; with the last recipient revoked the server refuses and the source shows its notice;
+  - the log names the session "Terminal 1" although the shell set its title to a command with a password.
+- `TerminalsScreenTest`: the viewer's status line shows the refused-paste notice.
+
+Checks: `./release-checks.sh clients` passes; `python3 backend/scripts/test-postgres.py --clients`: 55 server and 79 client storage tests, none skipped.
+
