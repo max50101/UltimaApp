@@ -79,7 +79,7 @@ class TerminalStreamTest {
                 }
             }
             client.webSocket(TERMINAL_STREAM_PATH, { bearerAuth(desktop.token) }) {
-                say(ClientHello(TERMINAL_PROTOCOL + 1))
+                say(ClientHello(TERMINAL_PROTOCOL_INPUT + 1))
                 assertEquals(Failure("unsupported_protocol"), next())
             }
 
@@ -121,6 +121,64 @@ class TerminalStreamTest {
             val logged = logs.list.joinToString("\n") { it.formattedMessage }
             assertFalse(secret in logged || payload in logged)
             assertFalse(desktop.token in logged || laptop.token in logged)
+        } finally {
+            root.detachAppender(logs)
+        }
+    }
+
+    @Test
+    fun typingPassesTheRealRouteOnlyOnProtocolTwoAndIsNeverLogged() = testApplication {
+        val store = database()
+        val identities = IdentityService(store)
+        val (owner, desktop) = identities.first()
+        val laptop = identities.second(owner)
+        val logs = ListAppender<ILoggingEvent>().apply { start() }
+        val root = LoggerFactory.getLogger(org.slf4j.Logger.ROOT_LOGGER_NAME) as Logger
+        root.addAppender(logs)
+        application { foundation(store) }
+        val client = createClient { install(WebSockets) }
+        val typed = "echo typed-" + UUID.randomUUID() + "\r"
+        val keys = Base64.getEncoder().encodeToString(typed.toByteArray())
+        try {
+            client.webSocket(TERMINAL_STREAM_PATH, { bearerAuth(desktop.token) }) {
+                val source = this
+                source.say(ClientHello(TERMINAL_PROTOCOL_INPUT))
+                assertEquals(Hello(TERMINAL_PROTOCOL_INPUT), source.next())
+                source.next()
+                // A protocol 1 viewer is view-only: it is never told it may type, and cannot.
+                client.webSocket(TERMINAL_STREAM_PATH, { bearerAuth(laptop.token) }) {
+                    val old = this
+                    old.say(ClientHello(TERMINAL_PROTOCOL))
+                    assertEquals(Hello(TERMINAL_PROTOCOL), old.next())
+                    old.next()
+                    source.say(Publish("one", "Terminal 1", 80, 24, listOf(laptop.id), input = true))
+                    assertEquals(
+                        Directory(listOf(TerminalSource(desktop.id, "Desktop", "one", "Terminal 1", 80, 24))),
+                        old.next(),
+                    )
+                    source.next()
+                    old.say(Attach(desktop.id, "one"))
+                    assertEquals(ViewerAttached("one", laptop.id), source.next())
+                    old.say(Input(desktop.id, "one", keys))
+                    assertEquals(Failure("invalid_frame"), old.next())
+                }
+                assertEquals(ViewerDetached("one", laptop.id), source.next())
+                client.webSocket(TERMINAL_STREAM_PATH, { bearerAuth(laptop.token) }) {
+                    val viewer = this
+                    viewer.say(ClientHello(TERMINAL_PROTOCOL_INPUT))
+                    assertEquals(Hello(TERMINAL_PROTOCOL_INPUT), viewer.next())
+                    assertEquals(
+                        Directory(listOf(TerminalSource(desktop.id, "Desktop", "one", "Terminal 1", 80, 24, input = true))),
+                        viewer.next(),
+                    )
+                    viewer.say(Attach(desktop.id, "one"))
+                    assertEquals(ViewerAttached("one", laptop.id), source.next())
+                    viewer.say(Input(desktop.id, "one", keys))
+                    assertEquals(Input(desktop.id, "one", keys, laptop.id), source.next())
+                }
+            }
+            val logged = logs.list.joinToString("\n") { it.formattedMessage }
+            assertFalse(typed in logged || keys in logged)
         } finally {
             root.detachAppender(logs)
         }

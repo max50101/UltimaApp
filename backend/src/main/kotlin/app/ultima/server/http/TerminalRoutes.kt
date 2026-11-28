@@ -61,10 +61,11 @@ internal fun Route.terminalRoutes(context: RequestContext, relay: TerminalRelay)
                     null
                 }
             if (protocol == null) return@webSocket refuse("invalid_frame")
-            if (protocol != TERMINAL_PROTOCOL) return@webSocket refuse("unsupported_protocol")
+            if (protocol !in TERMINAL_PROTOCOL..TERMINAL_PROTOCOL_INPUT)
+                return@webSocket refuse("unsupported_protocol")
             val connection =
                 try {
-                    relay.connect(call.attributes[terminalPrincipal])
+                    relay.connect(call.attributes[terminalPrincipal], protocol)
                 } catch (_: ApiFailure) {
                     return@webSocket refuse("forbidden")
                 }

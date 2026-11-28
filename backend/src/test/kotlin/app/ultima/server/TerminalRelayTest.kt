@@ -86,6 +86,119 @@ class TerminalRelayTest {
     }
 
     @Test
+    fun typingReachesTheSourceOnlyFromAnAttachedRecipientWhileTheSourceAllowsIt() = runBlocking {
+        var clock = 1_000L
+        val relay = TerminalRelay({ clock }) { caller ->
+            if (caller !in devices) throw ApiFailure(401, "device_revoked", "revoked")
+            devices.filterKeys { it.accountId == caller.accountId }.entries.associate { it.key.deviceId.toString() to it.value }
+        }
+        val account = UUID.randomUUID()
+        val source = device(account, "Desktop")
+        val laptop = device(account, "Laptop")
+        val tablet = device(account, "Tablet")
+        val stranger = device(UUID.randomUUID(), "Other")
+        val s = relay.connect(source, TERMINAL_PROTOCOL_INPUT)
+        val l = relay.connect(laptop, TERMINAL_PROTOCOL_INPUT)
+        val t = relay.connect(tablet, TERMINAL_PROTOCOL_INPUT)
+        val x = relay.connect(stranger, TERMINAL_PROTOCOL_INPUT)
+        assertEquals(Hello(TERMINAL_PROTOCOL_INPUT), l.frames().first())
+        listOf(s, t, x).forEach { it.frames() }
+        val keys = data(5)
+        fun typed() = s.frames().filterIsInstance<Input>()
+
+        // Shared view-only: nobody may type, the directory says so.
+        relay.handle(s, Publish("one", "Terminal 1", 80, 24, listOf(laptop.id, tablet.id)))
+        assertEquals(listOf<TerminalFrame>(Directory(listOf(TerminalSource(source.id, "Desktop", "one", "Terminal 1", 80, 24)))), l.frames())
+        relay.handle(l, Attach(source.id, "one"))
+        relay.handle(l, Input(source.id, "one", keys))
+        assertEquals(listOf<TerminalFrame>(Failure("forbidden")), l.frames())
+        assertTrue(typed().isEmpty())
+
+        relay.handle(s, Publish("one", "Terminal 1", 80, 24, listOf(laptop.id, tablet.id), input = true))
+        assertEquals(
+            listOf<TerminalFrame>(Directory(listOf(TerminalSource(source.id, "Desktop", "one", "Terminal 1", 80, 24, input = true)))),
+            l.frames(),
+        )
+        t.frames()
+        relay.handle(l, Input(source.id, "one", keys))
+        // The relay names the typing device; whatever a viewer puts there is replaced.
+        relay.handle(l, Input(source.id, "one", keys, viewerDeviceId = tablet.id))
+        assertEquals(listOf(Input(source.id, "one", keys, laptop.id), Input(source.id, "one", keys, laptop.id)), typed())
+        assertTrue(l.frames().isEmpty())
+
+        // A recipient that is not attached, another account, an unknown session, the source itself.
+        relay.handle(t, Input(source.id, "one", keys))
+        relay.handle(x, Input(source.id, "one", keys))
+        relay.handle(l, Input(source.id, "two", keys))
+        relay.handle(s, Input(source.id, "one", keys))
+        assertEquals(listOf<TerminalFrame>(Failure("forbidden")), t.frames())
+        assertEquals(listOf<TerminalFrame>(Failure("forbidden")), x.frames())
+        assertEquals(listOf<TerminalFrame>(Failure("forbidden")), l.frames())
+        assertEquals(listOf(Failure("forbidden")), s.frames().filterIsInstance<Failure>())
+
+        // Size: empty, over 4 KiB and not base64 are malformed.
+        for (bad in listOf("", data(TERMINAL_INPUT_MAX_BYTES + 1), "abc"))
+            relay.handle(l, Input(source.id, "one", bad))
+        assertEquals(List(3) { Failure("invalid_frame") }, l.frames())
+
+        // Rate: 64 KiB per second; the rest of that second is refused, the next second passes.
+        clock += 1_000
+        repeat(TERMINAL_INPUT_BYTES_PER_SECOND / TERMINAL_INPUT_MAX_BYTES) {
+            relay.handle(l, Input(source.id, "one", data(TERMINAL_INPUT_MAX_BYTES)))
+        }
+        relay.handle(l, Input(source.id, "one", keys))
+        assertEquals(listOf<TerminalFrame>(Failure("limit_exceeded")), l.frames())
+        assertEquals(TERMINAL_INPUT_BYTES_PER_SECOND / TERMINAL_INPUT_MAX_BYTES, typed().size)
+        clock += 1_000
+        relay.handle(l, Input(source.id, "one", keys))
+        assertEquals(1, typed().size)
+
+        // Detaching ends typing, and so does the source turning it off.
+        relay.handle(l, Detach(source.id, "one"))
+        relay.handle(l, Input(source.id, "one", keys))
+        assertEquals(listOf<TerminalFrame>(Failure("forbidden")), l.frames())
+        relay.handle(l, Attach(source.id, "one"))
+        relay.handle(s, Publish("one", "Terminal 1", 80, 24, listOf(laptop.id, tablet.id)))
+        l.frames()
+        relay.handle(l, Input(source.id, "one", keys))
+        assertEquals(listOf<TerminalFrame>(Failure("forbidden")), l.frames())
+        assertTrue(typed().isEmpty())
+
+        // Revocation of the typing device removes it as a recipient.
+        relay.handle(s, Publish("one", "Terminal 1", 80, 24, listOf(laptop.id, tablet.id), input = true))
+        l.frames()
+        relay.drop(laptop.id)
+        assertTrue(l.outbound.isClosedForSend)
+        relay.handle(l, Input(source.id, "one", keys))
+        assertTrue(typed().isEmpty())
+    }
+
+    @Test
+    fun aProtocolOneDeviceCanNeitherAllowNorTypeNorSeeTyping() = runBlocking {
+        val account = UUID.randomUUID()
+        val source = device(account, "Desktop")
+        val laptop = device(account, "Laptop")
+        val old = relay.connect(source)
+        val viewer = relay.connect(laptop)
+        listOf(old, viewer).forEach { it.frames() }
+        relay.handle(old, Publish("one", "Terminal 1", 80, 24, listOf(laptop.id), input = true))
+        assertEquals(listOf<TerminalFrame>(Failure("invalid_frame")), old.frames())
+        assertTrue(viewer.frames().isEmpty())
+
+        val newer = relay.connect(source, TERMINAL_PROTOCOL_INPUT)
+        newer.frames()
+        relay.handle(newer, Publish("one", "Terminal 1", 80, 24, listOf(laptop.id), input = true))
+        assertEquals(
+            listOf<TerminalFrame>(Directory(listOf(TerminalSource(source.id, "Desktop", "one", "Terminal 1", 80, 24)))),
+            viewer.frames(),
+        )
+        relay.handle(viewer, Attach(source.id, "one"))
+        relay.handle(viewer, Input(source.id, "one", data(5)))
+        assertEquals(listOf<TerminalFrame>(Failure("invalid_frame")), viewer.frames())
+        assertTrue(newer.frames().none { it is Input })
+    }
+
+    @Test
     fun limitsRejectOneRequestWithoutDisturbingOtherSessions() = runBlocking {
         val account = UUID.randomUUID()
         val source = device(account, "Desktop")

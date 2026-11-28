@@ -17,8 +17,11 @@ internal fun interface TerminalAccess {
     fun activeDevices(principal: Principal): Map<String, String>
 }
 
-/** One device's stream. The route writes [outbound] to the socket and ends when it is closed. */
-internal class TerminalConnection(val principal: Principal) {
+/**
+ * One device's stream. The route writes [outbound] to the socket and ends when it is closed.
+ * [protocol] is the version agreed on the handshake; typing needs [TERMINAL_PROTOCOL_INPUT].
+ */
+internal class TerminalConnection(val principal: Principal, val protocol: Int = TERMINAL_PROTOCOL) {
     val deviceId = principal.deviceId.toString()
     val outbound = Channel<TerminalFrame>(OUTBOUND_FRAMES)
 
@@ -32,7 +35,11 @@ internal class TerminalConnection(val principal: Principal) {
  * nothing is stored, and no frame content is ever logged. A source is never suspended by a slow
  * viewer; a viewer that falls behind is cut off and told to attach again.
  */
-internal class TerminalRelay(private val access: TerminalAccess) {
+internal class TerminalRelay(
+    /** Clock for the typing rate limit. */
+    private val now: () -> Long = System::currentTimeMillis,
+    private val access: TerminalAccess,
+) {
     private data class Key(val sourceDeviceId: String, val sessionId: String)
 
     private class Shared(
@@ -43,7 +50,24 @@ internal class TerminalRelay(private val access: TerminalAccess) {
         var rows: Int,
         var recipients: Set<String>,
         val viewers: MutableSet<String> = mutableSetOf(),
-    )
+    ) {
+        /** Protocol 2: recipients that are attached may type (ADR-033). */
+        var input = false
+
+        /** Per typing viewer: start of the current one-second window and bytes typed in it. */
+        val typed = HashMap<String, LongArray>()
+
+        fun withinRate(viewer: String, bytes: Int, at: Long): Boolean {
+            val window = typed.getOrPut(viewer) { longArrayOf(at, 0) }
+            if (at - window[0] >= 1000) {
+                window[0] = at
+                window[1] = 0
+            }
+            if (window[1] + bytes > TERMINAL_INPUT_BYTES_PER_SECOND) return false
+            window[1] += bytes
+            return true
+        }
+    }
 
     private val gate = Mutex()
     private val connections = HashMap<String, TerminalConnection>()
@@ -53,13 +77,14 @@ internal class TerminalRelay(private val access: TerminalAccess) {
         withContext(Dispatchers.IO) { access.activeDevices(principal) }
 
     /** A second stream from the same device replaces the first. */
-    suspend fun connect(principal: Principal): TerminalConnection {
+    suspend fun connect(principal: Principal, protocol: Int = TERMINAL_PROTOCOL): TerminalConnection {
+        require(protocol in TERMINAL_PROTOCOL..TERMINAL_PROTOCOL_INPUT)
         devices(principal)
-        val connection = TerminalConnection(principal)
+        val connection = TerminalConnection(principal, protocol)
         gate.withLock {
             connections[connection.deviceId]?.let { remove(it, "source_offline") }
             connections[connection.deviceId] = connection
-            send(connection, Hello(TERMINAL_PROTOCOL))
+            send(connection, Hello(protocol))
             send(connection, directory(connection))
         }
         return connection
@@ -142,10 +167,12 @@ internal class TerminalRelay(private val access: TerminalAccess) {
                         send(it, frame.copy(sourceDeviceId = connection.deviceId))
                     }
                 }
+            is Input -> gate.withLock { input(connection, frame) }
             is Attach -> attach(connection, frame)
             is Detach ->
                 gate.withLock {
                     val key = Key(frame.sourceDeviceId, frame.sessionId)
+                    sessions[key]?.typed?.remove(connection.deviceId)
                     if (sessions[key]?.viewers?.remove(connection.deviceId) == true)
                         connections[key.sourceDeviceId]?.let {
                             send(it, ViewerDetached(key.sessionId, connection.deviceId))
@@ -155,8 +182,31 @@ internal class TerminalRelay(private val access: TerminalAccess) {
         }
     }
 
+    /**
+     * Typed bytes go only to the source of the session, only from a recipient of the same account
+     * that is attached now, and only while the source allows typing. Called with the gate held.
+     */
+    private fun input(connection: TerminalConnection, frame: Input) {
+        if (connection.protocol < TERMINAL_PROTOCOL_INPUT) return send(connection, Failure("invalid_frame"))
+        val bytes = terminalPayloadBytes(frame.data)
+        if (bytes !in 1..TERMINAL_INPUT_MAX_BYTES) return send(connection, Failure("invalid_frame"))
+        val shared = sessions[Key(frame.sourceDeviceId, frame.sessionId)]
+        if (
+            shared == null ||
+                !shared.input ||
+                shared.accountId != connection.principal.accountId ||
+                connection.deviceId !in shared.recipients ||
+                connection.deviceId !in shared.viewers
+        )
+            return send(connection, Failure("forbidden"))
+        if (!shared.withinRate(connection.deviceId, bytes, now())) return send(connection, Failure("limit_exceeded"))
+        connections[frame.sourceDeviceId]?.let { send(it, frame.copy(viewerDeviceId = connection.deviceId)) }
+    }
+
     private suspend fun publish(connection: TerminalConnection, frame: Publish) {
         val recipients = frame.recipients.toSet()
+        if (frame.input && connection.protocol < TERMINAL_PROTOCOL_INPUT)
+            return gate.withLock { send(connection, Failure("invalid_frame")) }
         if (
             frame.sessionId.length !in 1..64 ||
                 frame.title.length !in 1..TERMINAL_TITLE_MAX_CHARS ||
@@ -194,6 +244,8 @@ internal class TerminalRelay(private val access: TerminalAccess) {
             shared.cols = frame.cols
             shared.rows = frame.rows
             shared.recipients = recipients
+            shared.input = frame.input
+            shared.typed.keys.retainAll(recipients)
             shared.viewers
                 .filter { it !in recipients }
                 .forEach { viewer ->
@@ -250,6 +302,7 @@ internal class TerminalRelay(private val access: TerminalAccess) {
                         shared.title,
                         shared.cols,
                         shared.rows,
+                        input = shared.input && connection.protocol >= TERMINAL_PROTOCOL_INPUT,
                     )
                 }
         )
@@ -281,6 +334,7 @@ internal class TerminalRelay(private val access: TerminalAccess) {
     private fun stopViewing(connection: TerminalConnection): List<Key> {
         val watched = sessions.filter { connection.deviceId in it.value.viewers }.keys.toList()
         watched.forEach { key ->
+            sessions[key]?.typed?.remove(connection.deviceId)
             sessions[key]?.viewers?.remove(connection.deviceId)
             connections[key.sourceDeviceId]?.let {
                 send(it, ViewerDetached(key.sessionId, connection.deviceId))

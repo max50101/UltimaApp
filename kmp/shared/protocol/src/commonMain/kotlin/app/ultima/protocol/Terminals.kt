@@ -5,11 +5,18 @@ import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
 
 /**
- * View-only terminal sharing (ADR-026) over `GET /v1/terminals/stream` (WebSocket, device bearer
- * credential on the handshake). Frames are JSON text; byte payloads are base64. The relay keeps
- * everything in memory only. Remote input is not part of protocol 1 and has no field here.
+ * Terminal sharing (ADR-026) over `GET /v1/terminals/stream` (WebSocket, device bearer credential
+ * on the handshake). Frames are JSON text; byte payloads are base64. The relay keeps everything in
+ * memory only.
+ *
+ * Protocol 1 is view-only. Protocol 2 (ADR-033) adds typing from a viewer: the `input` flag on
+ * [TerminalFrame.Publish] and [TerminalSource], and [TerminalFrame.Input]. A relay answers
+ * [TerminalFrame.Hello] with the version the client asked for; a protocol 1 peer stays view-only.
  */
 const val TERMINAL_PROTOCOL = 1
+
+/** The newest protocol: typing into a shared session (ADR-033). */
+const val TERMINAL_PROTOCOL_INPUT = 2
 
 const val TERMINAL_STREAM_PATH = "/v1/terminals/stream"
 
@@ -22,6 +29,10 @@ const val TERMINAL_MAX_VIEWERS = 16
 /** Decoded size limits of the `data` payloads. */
 const val TERMINAL_OUTPUT_MAX_BYTES = 8 * 1024
 const val TERMINAL_SNAPSHOT_MAX_BYTES = 256 * 1024
+
+/** Decoded size limit of one [TerminalFrame.Input], and typed bytes one viewer may send per second and session. */
+const val TERMINAL_INPUT_MAX_BYTES = 4 * 1024
+const val TERMINAL_INPUT_BYTES_PER_SECOND = 64 * 1024
 
 const val TERMINAL_FRAME_MAX_BYTES = 512 * 1024
 const val TERMINAL_PING_SECONDS = 15
@@ -48,6 +59,8 @@ data class TerminalSource(
     val title: String,
     val cols: Int,
     val rows: Int,
+    /** Protocol 2: this device may type into the session while watching it. */
+    val input: Boolean = false,
 )
 
 @Serializable
@@ -75,6 +88,8 @@ sealed interface TerminalFrame {
         val cols: Int,
         val rows: Int,
         val recipients: List<String>,
+        /** Protocol 2: recipients that are watching may type. Off unless the source allows it. */
+        val input: Boolean = false,
     ) : TerminalFrame
 
     @Serializable @SerialName("unpublish") data class Unpublish(val sessionId: String) : TerminalFrame
@@ -114,7 +129,21 @@ sealed interface TerminalFrame {
         val sourceDeviceId: String = "",
     ) : TerminalFrame
 
-    /** Viewer to relay. A viewer can only start and stop watching. */
+    /**
+     * Protocol 2, viewer to relay to source: typed bytes, base64, at most [TERMINAL_INPUT_MAX_BYTES].
+     * The relay forwards them only to the source of a session that allows typing, from a recipient
+     * that is attached, and fills [viewerDeviceId]; a viewer leaves it empty.
+     */
+    @Serializable
+    @SerialName("input")
+    data class Input(
+        val sourceDeviceId: String,
+        val sessionId: String,
+        val data: String,
+        val viewerDeviceId: String = "",
+    ) : TerminalFrame
+
+    /** Viewer to relay. Start and stop watching. */
     @Serializable
     @SerialName("attach")
     data class Attach(val sourceDeviceId: String, val sessionId: String) : TerminalFrame
