@@ -171,7 +171,9 @@ internal class AccountJoinExchange(
                 JoinApproval(request.requestId, name, state, request.expiresAt, code, kind)
             when (state) {
                 JoinRequestState.WAITING_FOR_APPROVER -> {
-                    answer(account, token, request.requestId)
+                    // A request this device may not allow is not answered by it either, so no
+                    // other device is told that this one shows a code.
+                    if (request.requestId !in barred) answer(account, token, request.requestId)
                     approval()
                 }
                 JoinRequestState.READY_TO_COMPARE -> {

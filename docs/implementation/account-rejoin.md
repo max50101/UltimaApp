@@ -121,3 +121,39 @@ Tests, `ServerUiTest`: a linked offline workspace shows the card with its accoun
 
 Checks: `./release-checks.sh clients` passes. Not run in the real application yet.
 
+### Step 4, review (2026-11-28)
+
+An independent read-only review of `c34eaca..f504a5e` by the `reviewer` role with the security rules; findings 1, 3 and 4 were then checked against the code, 2 and 5 follow from code read in step 3.
+
+No Critical or High issue. Confirmed as correct: a key is replaced only after Allow on a connected device of the same account; the server refuses the caller's own ID; revocation is checked at Allow and again under the account lock at collection, and no join-by-ID path re-activates a device; requests look the same to the requester for known, unknown and removed IDs until a connected device acts; a linked workspace never rewrites its server or certificate; both migrations only add a nullable column.
+
+Findings, all fixed (see "Review fixes" below):
+
+1. **Medium.** A workspace linked to a server without a pinned certificate (a publicly trusted one) passes `pinned = null` to the join, so nothing is compared at the start; after Allow the server has already replaced the key, and `advanceJoin` then fails its own comparison of the empty pin with the recorded one and drops the key. Every retry repeats this. Older code, made reachable by showing the card on linked workspaces. Direction: refuse before sending anything when the link has no pin, and never drop a key that was collected.
+2. **Low/Medium.** The message "This device was removed from your account. Use a connection link." cannot appear in the shipped flow: for a removed device the prompt offers only Decline, and a decline stores no reason, so the device reads "declined on your other device". Direction: let Decline on a removed device's request record the reason, or correct ADR-034.
+3. **Low.** `allow` does not require that the caller is the device that sent the challenge; `approver_device` is written and never read. Only the client's own bookkeeping ties Allow to a compared code. Not an escalation among devices of one account today. Direction: require `approver_device == caller` in `allow`.
+4. **Low.** "The old key stops working at once" does not cover an open terminal stream: revocation drops the device's stream, a key replacement does not, so a stream opened with the old key lives until the relay's revalidation within a minute. Direction: drop the stream when a rejoin is collected.
+5. **Low.** A request with a connected device's own ID is still answered by that device; other devices then say "Another of your devices shows the check code… Allow it there", though that device shows none. Fails safe. Direction: do not answer barred requests, or change the text.
+
+Risks noted: with a newer client and an older server a rejoin shows as a new device and the old server would also re-activate a removed one, so the server is deployed first; a device ID of another account shows as new and fails only after Allow; a device whose key was replaced elsewhere shows connected until its next call. Documents to correct: ADR-034 still says "Not implemented" and "two optional fields".
+
+Tests missing: the no-pin rejoin; a rejoin approved by a third device while the device is connected; Allow by a device that did not send the challenge.
+
+### Review fixes (2026-11-28)
+
+1. **No pinned certificate.** `SqlServerSync.startJoin` refuses a linked workspace whose link has no pinned certificate before anything is sent: "Signing in again with the account ID needs a server whose certificate this workspace pins. Use a connection link." No request exists that an Allow could turn into a replaced and then dropped key.
+2. **Removed device is told why.** Declining the request of a removed device ends it with `device_removed`, so the device shows the message about the connection link. Any other decline carries no reason. This reverses the choice of step 1 not to give a reason on a decline by hand: a device ID is a random identifier that only the device and its account know, so the reason tells a stranger nothing.
+3. **Only the answering device allows.** `allow` requires that the caller is the device that sent the approver's value, else `409 not_approver`.
+4. **Open terminal stream.** When a key is handed out, the join route ends that device's terminal stream through the same hook as revocation.
+5. **Barred requests are not answered.** A device does not send its value for a request it may not allow (its own ID, or a removed device). No other device then says that it shows a code, and a removed device's request stays unanswered until it is declined or expires.
+
+ADR-034 was corrected: implemented status, three pending fields, the two new protections and the deployment order.
+
+Tests:
+- `AccountJoinServiceTest.onlyTheAnsweringDeviceAllowsAndADeclinedRemovedDeviceIsToldWhy`: a second device of the account cannot allow a request the owner answered; a declined removed device gets `device_removed`, another declined request gets no reason.
+- `AccountJoinFlowTest`: the rejoin test now keeps a terminal stream open under the old key and checks it ends within seconds of the rejoin; the own-ID request stays unanswered; the removed laptop's request is neither answered nor allowed and, once declined, the laptop is told to use a link. New `aWorkspaceLinkedWithoutAPinnedCertificateSendsNoRejoinRequest`: the refusal, and no request row on the server.
+
+Still not tested: a rejoin approved by a third device while the device itself is connected.
+
+Checks: `./release-checks.sh clients` passes; `python3 backend/scripts/test-postgres.py --clients`: 58 server and 81 client storage tests, none skipped.
+

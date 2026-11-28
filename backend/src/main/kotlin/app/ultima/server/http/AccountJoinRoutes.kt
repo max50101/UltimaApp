@@ -21,6 +21,8 @@ internal fun Route.accountJoinRoutes(
     context: RequestContext,
     joins: AccountJoinService,
     limiter: PairingRateLimiter,
+    /** Ends what the device still had open under its previous key, when it signs in again. */
+    signedIn: suspend (deviceId: String) -> Unit = {},
 ) {
     suspend fun ApplicationCall.limit(scope: String, perMinute: Int) = blocking {
         limiter.rateLimit("$scope:" + sha256(request.local.remoteHost), System.currentTimeMillis(), perMinute)
@@ -33,7 +35,11 @@ internal fun Route.accountJoinRoutes(
     post("/join/status") {
         call.limit("join-poll", 60)
         val poll = call.body<AccountJoinPoll>()
-        call.respond(blocking { joins.status(poll) })
+        val status = blocking { joins.status(poll) }
+        // A key was handed out. For a device signing in again the old key is void from now on,
+        // also for a terminal stream it opened earlier (ADR-034).
+        if (status.credential != null) status.identity?.let { signedIn(it.deviceId) }
+        call.respond(status)
     }
     post("/join/reveal") {
         call.limit("join-poll", 60)

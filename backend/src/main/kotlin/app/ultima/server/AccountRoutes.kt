@@ -38,7 +38,7 @@ fun Application.accountRoutes(store: PgStore, blobs: BlobStore? = null) {
     routing {
         route("/v1") {
             identityRoutes(context, identities, store, terminals::drop)
-            accountJoinRoutes(context, AccountJoinService(store), store)
+            accountJoinRoutes(context, AccountJoinService(store), store, terminals::drop)
             terminalRoutes(context, terminals)
             syncRoutes(context, sync)
             timeRoutes(context, time)

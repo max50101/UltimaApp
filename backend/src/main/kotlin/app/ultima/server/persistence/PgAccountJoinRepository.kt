@@ -9,7 +9,7 @@ import java.util.UUID
 
 internal class PgAccountJoinRepository(private val connection: Connection) : AccountJoinRepository {
     private val columns =
-        "id, account_number, device_id, device_name, commitment, approver_value, new_value, state, collected, expires_at, decline_reason"
+        "id, account_number, device_id, device_name, commitment, approver_value, new_value, state, collected, expires_at, decline_reason, approver_device"
 
     private val live = "expires_at > ? AND state <> 'DECLINED' AND collected = FALSE"
 
@@ -98,5 +98,6 @@ internal class PgAccountJoinRepository(private val connection: Connection) : Acc
             row.getBoolean("collected"),
             row.getLong("expires_at"),
             row.getString("decline_reason"),
+            row.getObject("approver_device", UUID::class.java),
         )
 }

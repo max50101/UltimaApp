@@ -598,7 +598,13 @@ class SqlServerSync(
             return@withLock JoinProgress(JoinRequestState.ALLOWED, now())
         }
         // A linked workspace signs in again only on the server whose certificate it already trusts.
-        val pinned = previous?.connection?.certificatePin?.takeIf { it.isNotBlank() }
+        // Without a pinned certificate there is nothing to compare, and the key issued after Allow
+        // could not be accepted; nothing is sent then.
+        val pinned = previous?.connection?.certificatePin
+        if (pinned != null && pinned.isBlank())
+            throw SyncFailure(
+                "Signing in again with the account ID needs a server whose certificate this workspace pins. Use a connection link."
+            )
         joins().start(endpoint, accountId, device, deviceName, sessionOnly, pinned).also {
             message = "Waiting for a connected device of this account to answer."
         }

@@ -27,7 +27,8 @@ import java.util.UUID
  * A request with the ID of a device the account already has signs that device in again (ADR-034):
  * the record stays and its key is replaced, after the same approval. The approving device cannot
  * allow its own ID, and a device removed from the account is never brought back this way. The new
- * device learns none of this before a connected device has acted on the request.
+ * device learns none of this before a connected device has acted on the request. Only the device
+ * that answered a request may allow it.
  */
 class AccountJoinService(
     private val database: ServerDatabase,
@@ -136,6 +137,10 @@ class AccountJoinService(
     fun allow(principal: Principal, id: String) = database.readWrite(principal) { session ->
         val record = accountRequest(session, principal, id)
         if (record.state != JoinRequestState.READY_TO_COMPARE) throw outOfOrder()
+        // Only the device that answered the request computed its check code.
+        if (record.approverDevice != principal.deviceId) {
+            throw ApiFailure(409, "not_approver", "Another device of this account answered this request. Allow it there.")
+        }
         // Allowing its own ID would replace this device's key and sign it out.
         if (record.deviceId == principal.deviceId) {
             throw ApiFailure(409, "own_device", "This request uses this device's own identity. Decline it.")
@@ -161,6 +166,12 @@ class AccountJoinService(
         val record = accountRequest(session, principal, id)
         if (record.state == JoinRequestState.DECLINED) return@readWrite
         if (record.collected) throw outOfOrder()
+        // A removed device is told why, so it can ask for a connection link instead. Its ID is
+        // not guessable, so this tells a stranger nothing.
+        if (known(session, principal.accountId, record.deviceId)?.revoked == true) {
+            refused(session, record)
+            return@readWrite
+        }
         session.joins.state(record.id, JoinRequestState.DECLINED)
     }
 

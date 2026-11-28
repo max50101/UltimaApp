@@ -25,6 +25,7 @@ import java.util.UUID
 import java.util.concurrent.TimeUnit
 import kotlin.test.*
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.encodeToString
@@ -197,17 +198,28 @@ class AccountJoinFlowTest {
                     assertTrue(first.sync.pair(ServerConnection(endpoint, pin), IdentityService(store).bootstrap("Personal").code, "Desktop", true, false))
                     val accountId = assertNotNull(first.sync.status().accountNumber)
                     val desktop = assertNotNull(first.sync.status().account)
-                    val key = assertNotNull(first.vault.values.values.singleOrNull())
 
-                    // The laptop joins for the first time, keeping its key only until it closes.
+                    // The laptop joins for the first time. Its key store is lost with the client
+                    // here, which plays a device that cannot keep its key.
                     val file = Files.createTempDirectory("ultima-rejoin-").resolve("ultima.db")
-                    val laptopId =
+                    val (laptopId, oldKey) =
                         Client(transport, file).use { laptop ->
-                            laptop.sync.startJoin(endpoint, accountId, "Laptop", true, true)
+                            laptop.sync.startJoin(endpoint, accountId, "Laptop", true, false)
                             assertEquals(JoinKind.NEW, approve(first, laptop).kind)
                             assertEquals(JoinRequestState.ALLOWED, laptop.sync.advanceJoin().state)
-                            assertNotNull(laptop.sync.status().account).deviceId
+                            assertNotNull(laptop.sync.status().account).deviceId to laptop.vault.values.values.single()
                         }
+                    // Something the laptop left open under that key: a terminal stream.
+                    val opened = kotlinx.coroutines.CompletableDeferred<Unit>()
+                    val stream = launch(Dispatchers.IO) {
+                        runCatching {
+                            transport.terminalStream(ServerConnection(endpoint, pin), oldKey) { open ->
+                                opened.complete(Unit)
+                                for (frame in open.incoming) Unit
+                            }
+                        }
+                    }
+                    kotlinx.coroutines.withTimeout(10_000) { opened.await() }
 
                     // Started again: linked, without a key, and it still knows the account number.
                     Client(transport, file).use { laptop ->
@@ -228,6 +240,8 @@ class AccountJoinFlowTest {
                         assertEquals(laptopId, assertNotNull(again.account).deviceId)
                         // Still one laptop in the account, under its name.
                         assertEquals(listOf(laptopId to "Laptop"), first.sync.devices().first.filter { it.id != desktop.deviceId }.map { it.id to it.name })
+                        // What was open under the old key is ended at once, not a minute later.
+                        kotlinx.coroutines.withTimeout(5_000) { stream.join() }
                     }
 
                     // A request that claims to be the approving device cannot be allowed there.
@@ -242,22 +256,24 @@ class AccountJoinFlowTest {
                     )
                     val own = first.sync.joinRequests().single()
                     assertEquals(JoinKind.THIS_DEVICE, own.kind)
+                    // This device does not answer it, so no code appears anywhere for it.
+                    assertEquals(JoinRequestState.WAITING_FOR_APPROVER, first.sync.joinRequests().single().state)
                     assertContains(assertFailsWith<SyncFailure> { first.sync.allowJoin(own.id) }.message.orEmpty(), "own identity")
                     first.sync.declineJoin(own.id)
                     assertTrue(first.sync.status().connected)
 
                     // Removed from the account, the laptop cannot come back with the account ID:
-                    // the connected device refuses to allow it, and so does the server.
+                    // the connected device neither answers nor allows the request, and declining
+                    // it tells the laptop to use a connection link.
                     first.sync.revokeDevice(laptopId)
                     Client(transport, file).use { laptop ->
                         laptop.sync.startJoin(endpoint, accountId, "Laptop", false, true)
                         first.sync.joinRequests()
-                        assertNotNull(laptop.sync.advanceJoin().code)
+                        assertEquals(JoinRequestState.WAITING_FOR_APPROVER, laptop.sync.advanceJoin().state)
                         val removed = first.sync.joinRequests().single()
                         assertEquals(JoinKind.REMOVED to "Laptop", removed.kind to removed.deviceName)
                         assertContains(assertFailsWith<SyncFailure> { first.sync.allowJoin(removed.id) }.message.orEmpty(), "removed from your account")
-                        // Even an Allow sent past this client's own check gives no key.
-                        transport.allowAccountJoin(desktop.connection, key, removed.id)
+                        first.sync.declineJoin(removed.id)
                         assertContains(assertFailsWith<SyncFailure> { laptop.sync.advanceJoin() }.message.orEmpty(), "removed from your account")
                         assertFalse(laptop.sync.status().connected)
                         assertTrue(first.sync.joinRequests().isEmpty())
@@ -274,6 +290,38 @@ class AccountJoinFlowTest {
                         assertContains(refused.message.orEmpty(), "different certificate")
                         assertFailsWith<SyncFailure> { laptop.sync.advanceJoin() }
                     }
+                }
+            }
+        } finally {
+            server.stop(0, 1000)
+        }
+    }
+
+    @Test
+    fun aWorkspaceLinkedWithoutAPinnedCertificateSendsNoRejoinRequest() = runBlocking<Unit> {
+        org.junit.Assume.assumeTrue("Dedicated PostgreSQL required", System.getenv("ULTIMA_TEST_DATABASE_URL") != null)
+        val url = requireNotNull(System.getenv("ULTIMA_TEST_DATABASE_URL"))
+        val user = requireNotNull(System.getenv("ULTIMA_TEST_DATABASE_USER"))
+        val password = requireNotNull(System.getenv("ULTIMA_TEST_DATABASE_PASSWORD"))
+        val schema = "join_" + UUID.randomUUID().toString().replace("-", "")
+        Flyway.configure().dataSource(url, user, password).schemas(schema).defaultSchema(schema).load().migrate()
+        val store = PgStore(url + (if ('?' in url) "&" else "?") + "currentSchema=$schema", user, password)
+        val server = embeddedServer(Netty, port = 0, host = "127.0.0.1") { foundation(store) }.start()
+        try {
+            val endpoint = "http://127.0.0.1:${server.engine.resolvedConnectors().first().port}"
+            DesktopSyncTransport().use { transport ->
+                Client(transport).use { first ->
+                    // Linked with no pinned certificate, as with a publicly trusted server.
+                    assertTrue(first.sync.pair(ServerConnection(endpoint, allowLoopbackHttp = true), IdentityService(store).bootstrap("Personal").code, "Desktop", true, false))
+                    val accountId = assertNotNull(first.sync.status().accountNumber)
+                    first.sync.disconnect()
+                    val refused = assertFailsWith<SyncFailure> { first.sync.startJoin(endpoint, accountId, "Desktop", false, true) }
+                    assertContains(refused.message.orEmpty(), "pins")
+                    // Nothing reached the server: no request that an Allow could turn into a lost key.
+                    val requests = DriverManager.getConnection(url, user, password).use { sql ->
+                        sql.createStatement().executeQuery("SELECT count(*) FROM $schema.account_join").use { it.next(); it.getInt(1) }
+                    }
+                    assertEquals(0, requests)
                 }
             }
         } finally {

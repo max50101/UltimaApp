@@ -222,6 +222,37 @@ class AccountJoinServiceTest {
     }
 
     @Test
+    fun onlyTheAnsweringDeviceAllowsAndADeclinedRemovedDeviceIsToldWhy() {
+        val store = database()
+        val identities = IdentityService(store)
+        val joins = AccountJoinService(store)
+        val (owner, _) = identities.owner()
+        val number = identities.identity(owner).accountNumber
+        val laptop = NewDevice(joins, number)
+        joins.allow(owner, ready(joins, owner, laptop).requestId)
+        val second = store.authenticate(requireNotNull(laptop.status().credential))
+
+        // The owner answered this request and computed its code; the laptop did not.
+        val phone = NewDevice(joins, number)
+        val seen = ready(joins, owner, phone)
+        val refusal = assertFailsWith<ApiFailure> { joins.allow(second, seen.requestId) }
+        assertEquals(409 to "not_approver", refusal.status to refusal.code)
+        assertEquals("READY_TO_COMPARE", phone.status().state)
+        joins.allow(owner, seen.requestId)
+        requireNotNull(phone.status().credential)
+
+        // Declining the request of a removed device tells it why; any other decline does not.
+        identities.revoke(owner, phone.deviceId)
+        val back = NewDevice(joins, number, phone.deviceId)
+        joins.decline(owner, joins.pending(owner).single().requestId)
+        val ended = back.status()
+        assertEquals("DECLINED" to "device_removed", ended.state to ended.reason)
+        val stranger = NewDevice(joins, number)
+        joins.decline(second, joins.pending(second).single().requestId)
+        assertEquals("DECLINED" to null, stranger.status().let { it.state to it.reason })
+    }
+
+    @Test
     fun aNumberWithoutAnAccountIsAnsweredLikeOneWithAnAccount() {
         var now = 1_000L
         val store = database()

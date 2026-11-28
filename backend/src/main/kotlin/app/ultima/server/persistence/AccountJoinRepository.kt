@@ -17,6 +17,8 @@ data class AccountJoinRecord(
     val expiresAt: Long,
     /** Why the server ended the request itself; null when a device declined it or it is not declined. */
     val declineReason: String? = null,
+    /** The connected device that sent the approver's value; only it may allow. */
+    val approverDevice: UUID? = null,
 )
 
 /**
