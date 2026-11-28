@@ -86,7 +86,8 @@ fun ServerScreen(state: ServerState, onIntent: (ServerIntent) -> Unit) {
                             modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite },
                         )
                     }
-                    state.status.accountNumber?.let { number -> AccountNumberRow(number.display) }
+                    // Only a connected device can allow a join, so only it offers the ID for adding one.
+                    state.status.accountNumber?.takeIf { state.status.connected }?.let { number -> AccountNumberRow(number.display) }
                     linked?.let {
                         ScreenNote("Account: ${it.accountName} · This device: ${it.deviceName}")
                         SelectionContainer {
@@ -123,7 +124,8 @@ fun ServerScreen(state: ServerState, onIntent: (ServerIntent) -> Unit) {
                 TaskConflictCard(conflict, state.busy, onIntent)
             }
             if (state.status.time != null) item { AccountTimePanel(state, onIntent) }
-            if (!state.status.connected && linked == null && state.joinAvailable)
+            // Also on a linked workspace that lost its key: it signs in again as itself (ADR-034).
+            if (!state.status.connected && !state.status.locked && state.joinAvailable)
                 item { AccountJoinCard(state, onIntent) }
             if (!state.status.connected) item { ServerPairingForm(state, pairing, onIntent) }
             if (state.status.connected)

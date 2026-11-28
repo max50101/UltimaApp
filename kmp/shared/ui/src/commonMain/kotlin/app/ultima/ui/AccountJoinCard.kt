@@ -18,6 +18,10 @@ import app.ultima.presentation.*
  * Joining an account by its ID on a new device (ADR-032): the server is found on the local
  * network, the user types the account ID, and both devices show a check code that the user
  * compares on the connected device. The connection link stays the alternative below.
+ *
+ * A workspace that is linked but not connected signs in again as the same device (ADR-034): its
+ * server, account ID and name are known, so nothing is searched or typed, and its records already
+ * belong to the account, so that consent is not asked again.
  */
 @Composable
 internal fun AccountJoinCard(state: ServerState, onIntent: (ServerIntent) -> Unit) {
@@ -28,8 +32,9 @@ internal fun AccountJoinCard(state: ServerState, onIntent: (ServerIntent) -> Uni
     var typed by remember { mutableStateOf("https://") }
     var linkGuest by remember { mutableStateOf(false) }
     var sessionOnly by remember { mutableStateOf(false) }
+    val linked = state.status.account
     // The server is looked for as soon as the card appears; after Cancel the user asks again.
-    LaunchedEffect(Unit) { if (state.join == null) onIntent(ServerIntent.FindServers) }
+    LaunchedEffect(linked == null) { if (linked == null && state.join == null) onIntent(ServerIntent.FindServers) }
     Surface(
         Modifier.fillMaxWidth().softShadow(MaterialTheme.shapes.large).testTag("account-join"),
         color = MaterialTheme.colorScheme.surface,
@@ -40,8 +45,51 @@ internal fun AccountJoinCard(state: ServerState, onIntent: (ServerIntent) -> Uni
             Modifier.padding(24.dp).semantics { liveRegion = LiveRegionMode.Polite },
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
-            Text("Join my account", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
-            when (join?.stage) {
+            Text(
+                if (linked != null) "Sign in again with your account ID" else "Join my account",
+                style = MaterialTheme.typography.titleMedium,
+                fontWeight = FontWeight.SemiBold,
+            )
+            when {
+                linked != null && join?.stage == null -> {
+                    val known = state.status.accountNumber
+                    ScreenNote(
+                        "This device is not connected. Sign in again as ${linked.deviceName} on ${linked.connection.endpoint}: a connected device of your account shows a check code and allows it. The previous sign-in of this device stops working."
+                    )
+                    if (known != null) Text("Account ID ${known.display}", Modifier.testTag("rejoin-account-id"))
+                    else
+                        OutlinedTextField(
+                            accountId,
+                            { accountId = it },
+                            label = { Text("Account ID") },
+                            placeholder = { Text("482 119 034") },
+                            singleLine = true,
+                            enabled = !state.busy,
+                            modifier = Modifier.fillMaxWidth().testTag("account-id"),
+                        )
+                    ConsentCheck(sessionOnly, "Keep credentials only until the app closes (sign in again next time)", !state.busy) {
+                        sessionOnly = it
+                    }
+                    state.error?.let { Text(it, color = MaterialTheme.colorScheme.error) }
+                    AppButton(
+                        onClick = {
+                            onIntent(
+                                ServerIntent.StartJoin(
+                                    linked.connection.endpoint,
+                                    known?.digits ?: accountId,
+                                    linked.deviceName,
+                                    false,
+                                    sessionOnly,
+                                )
+                            )
+                        },
+                        enabled = !state.busy && (known != null || accountId.isNotBlank()),
+                        modifier = Modifier.testTag("rejoin"),
+                    ) {
+                        Text("Sign in again")
+                    }
+                }
+                else -> when (join?.stage) {
                 null -> {
                     ScreenNote("Use the account ID shown on a device that is already connected, under Server & devices.")
                     AppButton(onClick = { onIntent(ServerIntent.FindServers) }, enabled = !state.busy) {
@@ -157,13 +205,18 @@ internal fun AccountJoinCard(state: ServerState, onIntent: (ServerIntent) -> Uni
                         color = MaterialTheme.colorScheme.error,
                     )
                     Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                        AppButton(onClick = { onIntent(ServerIntent.FindServers) }, enabled = !state.busy) {
+                        AppButton(
+                            // A linked workspace has nothing to search for: back to its first step.
+                            onClick = { onIntent(if (linked != null) ServerIntent.CancelJoin else ServerIntent.FindServers) },
+                            enabled = !state.busy,
+                        ) {
                             Text("Try again")
                         }
                         TextButton(onClick = { onIntent(ServerIntent.CancelJoin) }, enabled = !state.busy) {
                             Text("Close")
                         }
                     }
+                }
                 }
             }
         }

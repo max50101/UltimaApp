@@ -78,6 +78,65 @@ class ServerUiTest {
         // A connected workspace offers no join form.
         onNodeWithTag("account-join").assertDoesNotExist()
     }
+    @org.junit.Test(timeout = 30000) fun aLinkedWorkspaceWithoutAKeySignsInAgainWithoutTypingAnything() = runDesktopComposeUiTest(width = 1100, height = 1300) {
+        val account = LinkedAccount(ServerConnection("https://192.168.0.100:8443"), "a", "Personal", "mac", "Mac")
+        val events = mutableListOf<ServerIntent>()
+        var state by mutableStateOf(ServerState(ServerStatus(account, connected = false, accountNumber = AccountId("482119034")), joinAvailable = true))
+        setContent { MaterialTheme { ServerScreen(state) { events += it } } }
+        onNodeWithText("Sign in again with your account ID").performScrollTo().assertIsDisplayed()
+        onNodeWithTag("rejoin-account-id").assertTextEquals("Account ID 482 119 034")
+        onNodeWithText("To add a device", substring = true).assertDoesNotExist()
+        onNodeWithText("previous sign-in of this device stops working", substring = true).assertExists()
+        // Nothing is searched for, and the consent to link records is not asked again.
+        assertTrue(events.none { it == ServerIntent.FindServers })
+        onNode(hasText("Link this workspace and its existing local records to this account") and hasAnyAncestor(hasTestTag("account-join"))).assertDoesNotExist()
+        onNodeWithTag("rejoin").performScrollTo().performClick()
+        assertEquals(listOf<ServerIntent>(ServerIntent.StartJoin("https://192.168.0.100:8443", "482119034", "Mac", false, false)), events)
+        File("build/reports/screens-account-rejoin.png").apply { parentFile.mkdirs(); writeBytes(Image.makeFromBitmap(onRoot().captureToImage().asSkiaBitmap()).encodeToData()!!.bytes) }
+
+        // A failure returns to this first step, not to a search.
+        state = state.copy(join = JoinView(JoinStage.FAILED), error = "This device was removed from your account.")
+        onNode(hasText("This device was removed from your account.") and hasAnyAncestor(hasTestTag("account-join"))).assertExists()
+        onNodeWithText("Try again").performScrollTo().performClick()
+        assertEquals(ServerIntent.CancelJoin, events.last())
+
+        // Linked before the number was kept: the account ID is typed once.
+        events.clear()
+        state = ServerState(ServerStatus(account, connected = false), joinAvailable = true)
+        onNodeWithTag("rejoin").assertIsNotEnabled()
+        onNodeWithTag("account-id").performScrollTo().performTextInput("482 119 034")
+        onNodeWithTag("rejoin").performScrollTo().performClick()
+        assertEquals(ServerIntent.StartJoin("https://192.168.0.100:8443", "482 119 034", "Mac", false, false), events.last())
+
+        // A locked workspace is recovered another way and offers no join.
+        state = ServerState(ServerStatus(account, connected = false, locked = true), joinAvailable = true)
+        onNodeWithTag("account-join").assertDoesNotExist()
+    }
+    @org.junit.Test(timeout = 30000) fun theApprovalSaysWhoIsAskingAndRefusesWhatCannotBeAllowed() = runDesktopComposeUiTest(width = 1100, height = 900) {
+        val events = mutableListOf<ServerIntent>()
+        var request by mutableStateOf(JoinApproval("j1", "Mac", JoinRequestState.READY_TO_COMPARE, Long.MAX_VALUE, "048213", JoinKind.AGAIN))
+        setContent { MaterialTheme { JoinApprovalDialog(request, ServerState(), events::add) } }
+        // Signing in again: named as such, with what Allow does; the code is still compared.
+        onNodeWithText("Mac is signing in again").assertIsDisplayed()
+        onNodeWithText("Its previous sign-in stops working.", substring = true).assertExists()
+        onNodeWithText("Allow").assertIsNotEnabled()
+        onNodeWithText("Mac shows the same code").performClick()
+        onNodeWithText("Allow").performClick()
+        assertEquals(listOf<ServerIntent>(ServerIntent.AllowJoin("j1")), events)
+        File("build/reports/screens-join-again.png").apply { parentFile.mkdirs(); writeBytes(Image.makeFromBitmap(onNodeWithTag("join-approval").captureToImage().asSkiaBitmap()).encodeToData()!!.bytes) }
+
+        // Removed from the account, or claiming to be this device: only Decline.
+        request = request.copy(id = "j2", kind = JoinKind.REMOVED)
+        onNodeWithText("Mac was removed from this account").assertIsDisplayed()
+        onNodeWithText("connection link", substring = true).assertExists()
+        onNodeWithText("Allow").assertDoesNotExist()
+        onNodeWithTag("approval-code").assertDoesNotExist()
+        request = request.copy(id = "j3", kind = JoinKind.THIS_DEVICE)
+        onNodeWithText("A request uses this device's identity").assertIsDisplayed()
+        onNodeWithText("Allow").assertDoesNotExist()
+        onNodeWithText("Decline").performClick()
+        assertEquals(ServerIntent.DeclineJoin("j3"), events.last())
+    }
     @org.junit.Test(timeout = 30000) fun conflictsExposeFullDraftAndDeletionRequiresCopy() = runDesktopComposeUiTest(width = 1200, height = 900) {
         val events = mutableListOf<ServerIntent>()
         val conflict = TaskSyncConflict("task", "Local", "Remote", true, "This task changed on another device. Your draft is preserved.", TaskDraft("Local", "Unsynced notes"), TaskDraft("Remote", "Server notes"))

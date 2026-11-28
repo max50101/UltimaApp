@@ -1,6 +1,6 @@
 # Joining again with the account ID
 
-2026-11-28. Plan for ADR-034. Steps 1 (server) and 2 (client) are implemented, see Done. It builds on [account-id-join.md](account-id-join.md) (ADR-032).
+2026-11-28. Plan for ADR-034. Steps 1 (server), 2 (client) and 3 (screens) are implemented, see Done. It builds on [account-id-join.md](account-id-join.md) (ADR-032).
 
 ## What the user does
 
@@ -104,4 +104,20 @@ Tests:
 - `AccountJoinServiceTest`: the rejoin test now asks with another name and checks the recorded one stays.
 
 Checks: `./release-checks.sh clients` passes; `python3 backend/scripts/test-postgres.py --clients`: 57 server and 80 client storage tests, none skipped (`DatabaseTest` upgrades every older local version to 19).
+
+### Step 3, screens (2026-11-28)
+
+- `ServerScreen`: the join card is shown on every workspace that is not connected and not locked, linked or not. The **Account ID** row with Copy and the hint for adding a device are shown only while connected, because only a connected device can allow a join.
+- `AccountJoinCard` on a linked workspace: **Sign in again with your account ID**. It names the device and the server, shows the stored account ID, offers "Keep credentials only until the app closes" and one button, **Sign in again**. No search, no server choice, no consent to link records. A workspace linked before the number was stored gets an Account ID field. After a failure, **Try again** returns to this first step.
+- `JoinApprovalDialog` by kind of request:
+  - a device signing in again: "<name> is signing in again", "Allowing gives <name> a new sign-in. Its previous sign-in stops working."; the code is compared as before;
+  - a removed device: "<name> was removed from this account", no code and no Allow, only Decline, with the way back through a connection link;
+  - a request with this device's own ID: "A request uses this device's identity", only Decline.
+- The presenter is unchanged: the card sends the existing `StartJoin` with the linked server, the stored ID and the device name.
+
+Deviation from the plan: `JoinApproval.kind` replaces the planned "shows rejoin" flag and also covers the removed and own-device cases; `joinAvailable` did not need to change, the screen decides.
+
+Tests, `ServerUiTest`: a linked offline workspace shows the card with its account ID, searches for nothing, does not ask the link consent and sends `StartJoin` with the linked server, ID and name; a failure returns to the first step; without a stored number the ID is typed; a locked workspace offers no join; the add-device hint is absent offline. The approval dialog names a rejoin and still needs the code and the tick; a removed device and the own-device request have no Allow and no code, and Decline works. Screenshots: `build/reports/screens-account-rejoin.png`, `screens-join-again.png`.
+
+Checks: `./release-checks.sh clients` passes. Not run in the real application yet.
 
