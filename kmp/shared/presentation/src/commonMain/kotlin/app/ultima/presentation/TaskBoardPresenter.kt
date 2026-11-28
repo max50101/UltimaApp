@@ -41,7 +41,9 @@ class TaskBoardPresenter(private val board: TaskBoard) {
         rejectedMove: BoardIntent.Move? = null,
         operation: suspend () -> TaskMutation,
     ) = mutations.withLock {
-        mutableState.update { it.copy(busy = true, error = null, drag = null) }
+        // A drag preview stays until the change is saved, so a dropped card does not jump back
+        // to where it was while the move is written.
+        mutableState.update { it.copy(busy = true, error = null) }
         try {
             val changed = operation()
             mutableState.update {
@@ -68,7 +70,7 @@ class TaskBoardPresenter(private val board: TaskBoard) {
                 )
             }
         } finally {
-            mutableState.update { it.copy(busy = false) }
+            mutableState.update { it.copy(busy = false, drag = null) }
         }
     }
 
@@ -78,7 +80,8 @@ class TaskBoardPresenter(private val board: TaskBoard) {
                 intent !is BoardIntent.Search &&
                 intent !is BoardIntent.FilterArea &&
                 intent !is BoardIntent.PreviewDrop &&
-                intent != BoardIntent.CancelDrag
+                intent != BoardIntent.CancelDrag &&
+                intent != BoardIntent.Drop
         )
             return
         when (intent) {
@@ -162,9 +165,16 @@ class TaskBoardPresenter(private val board: TaskBoard) {
             BoardIntent.CancelDrag -> mutableState.update { it.copy(drag = null) }
             BoardIntent.Drop -> {
                 val preview = state.value.drag
-                mutableState.update { it.copy(drag = null) }
-                if (preview?.status != null)
-                    handle(BoardIntent.Move(preview.taskId, preview.status, preview.beforeId))
+                val status = preview?.status
+                val task = preview?.let { p -> state.value.tasks.find { it.id == p.taskId } }
+                if (status == null || task == null || state.value.busy) {
+                    mutableState.update { it.copy(drag = null) }
+                    return
+                }
+                val move = BoardIntent.Move(task.id, status, preview.beforeId)
+                mutate("${task.draft.title} moved to ${status.label}.", move) {
+                    board.move(task, status, preview.beforeId)
+                }
             }
         }
     }

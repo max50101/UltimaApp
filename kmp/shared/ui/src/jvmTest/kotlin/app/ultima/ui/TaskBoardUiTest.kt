@@ -31,9 +31,10 @@ class TaskBoardUiTest {
         report.writeBytes(Image.makeFromBitmap(onRoot().captureToImage().asSkiaBitmap()).encodeToData()!!.bytes)
     }
 
-    @org.junit.Test(timeout = 30000) fun dragPreviewCancelDoesNotCommitAndDropUsesDestination() = runDesktopComposeUiTest(width = 1440, height = 900) {
+    @org.junit.Test(timeout = 30000) fun aCardIsDraggedAfterAHoldOrAtOnceByItsHandleAndGlidesToItsPlace() = runDesktopComposeUiTest(width = 1440, height = 900) {
         val first = task("first")
-        var state by mutableStateOf(TaskBoardState(tasks = listOf(first), loading = false))
+        val second = task("second")
+        var state by mutableStateOf(TaskBoardState(tasks = listOf(first, second), loading = false))
         val events = mutableListOf<BoardIntent>()
         setContent { TaskBoardScreen(state) { event ->
             events.add(event)
@@ -44,35 +45,111 @@ class TaskBoardUiTest {
                 else -> state
             }
         } }
-        val source = onNodeWithTag("drag-first").fetchSemanticsNode().boundsInRoot.center
+        mainClock.autoAdvance = false
+        fun settle() {
+            mainClock.advanceTimeBy(1_000)
+            waitForIdle()
+        }
+        // Taken by its title: the title opens the task on a click, never after a drag.
+        val source = onNodeWithText("Task first").fetchSemanticsNode().boundsInRoot.center
         val destination = onNodeWithTag("column-DONE").fetchSemanticsNode().boundsInRoot.center
+
+        // A short press, then a move: no drag, and nothing moves.
         onRoot().performTouchInput {
             down(source)
-            advanceEventTime(700)
-            moveTo(destination, delayMillis = 100)
-            cancel()
-        }
-        waitForIdle()
-        assertTrue(events.any { it is BoardIntent.BeginDrag })
-        assertFalse(events.contains(BoardIntent.Drop))
-        onRoot().performTouchInput {
-            down(source)
-            advanceEventTime(700)
+            advanceEventTime(500)
             moveTo(destination, delayMillis = 100)
             up()
         }
-        waitForIdle()
-        assertTrue(events.any { it is BoardIntent.PreviewDrop && it.status == TaskStatus.DONE }, events.toString())
-        assertTrue(events.contains(BoardIntent.Drop))
+        settle()
+        assertTrue(events.none { it is BoardIntent.BeginDrag }, events.toString())
+        assertTrue(events.none { it is BoardIntent.Edit }, events.toString())
+
+        // A click still opens the task.
+        onNodeWithText("Task first").performClick()
+        settle()
+        assertEquals(listOf<BoardIntent>(BoardIntent.Edit("first")), events)
         events.clear()
+
+        // Held for 0.7 s with the mouse, then dragged: the card floats, a gap opens in Done,
+        // and on release the move goes to Done without opening the task.
+        onRoot().performMouseInput {
+            moveTo(source)
+            press()
+            advanceEventTime(800)
+            moveTo(destination)
+        }
+        mainClock.advanceTimeBy(300)
+        waitForIdle()
+        assertEquals(BoardIntent.BeginDrag("first"), events.first { it is BoardIntent.BeginDrag })
+        onNodeWithTag("dragged-card").assertExists()
+        onNodeWithTag("drop-gap").assertExists()
+        onNodeWithTag("column-DONE").onChildren().filter(hasTestTag("drop-gap")).assertCountEquals(1)
+        File("build/reports/task-board-drag.png").apply { parentFile.mkdirs() }
+            .writeBytes(Image.makeFromBitmap(onRoot().captureToImage().asSkiaBitmap()).encodeToData()!!.bytes)
+        onRoot().performMouseInput { release() }
+        settle()
+        assertTrue(events.any { it is BoardIntent.PreviewDrop && it.status == TaskStatus.DONE }, events.toString())
+        assertTrue(events.contains(BoardIntent.Drop), events.toString())
+        assertTrue(events.none { it is BoardIntent.Edit }, events.toString())
+        onNodeWithTag("dragged-card").assertDoesNotExist()
+        onNodeWithTag("drop-gap").assertDoesNotExist()
+        events.clear()
+
+        // With a finger the same; released outside every column the card goes back, not moved.
         onRoot().performTouchInput {
             down(source)
-            advanceEventTime(700)
-            moveTo(androidx.compose.ui.geometry.Offset(100f, 100f), delayMillis = 100)
+            advanceEventTime(800)
+            moveTo(androidx.compose.ui.geometry.Offset(5f, 5f), delayMillis = 100)
             up()
         }
+        settle()
+        assertTrue(events.contains(BoardIntent.CancelDrag), events.toString())
+        assertFalse(events.contains(BoardIntent.Drop))
+        events.clear()
+
+        // The handle starts a drag at once, with no hold; released in Done, the card moves there.
+        val handle = onNodeWithTag("drag-first").fetchSemanticsNode().boundsInRoot.center
+        onRoot().performMouseInput {
+            moveTo(handle)
+            press()
+            moveTo(destination)
+        }
+        mainClock.advanceTimeBy(300)
         waitForIdle()
-        assertNull(events.filterIsInstance<BoardIntent.PreviewDrop>().lastOrNull()?.status)
+        assertEquals(BoardIntent.BeginDrag("first"), events.firstOrNull())
+        onNodeWithTag("dragged-card").assertExists()
+        onRoot().performMouseInput { release() }
+        settle()
+        assertTrue(events.any { it is BoardIntent.PreviewDrop && it.status == TaskStatus.DONE }, events.toString())
+        assertTrue(events.contains(BoardIntent.Drop), events.toString())
+        events.clear()
+        // Pressed and released on the handle without moving: nothing is moved.
+        onRoot().performMouseInput {
+            moveTo(handle)
+            press()
+            release()
+        }
+        settle()
+        assertTrue(events.contains(BoardIntent.CancelDrag), events.toString())
+        assertFalse(events.contains(BoardIntent.Drop))
+        events.clear()
+
+        // Escape cancels a drag in progress; releasing afterwards changes nothing.
+        onRoot().performTouchInput {
+            down(source)
+            advanceEventTime(800)
+            moveTo(destination, delayMillis = 100)
+        }
+        mainClock.advanceTimeBy(300)
+        waitForIdle()
+        onRoot().performKeyInput { pressKey(Key.Escape) }
+        settle()
+        onRoot().performTouchInput { up() }
+        settle()
+        assertTrue(events.contains(BoardIntent.CancelDrag), events.toString())
+        assertFalse(events.contains(BoardIntent.Drop))
+        assertNull(state.drag)
     }
 
     @org.junit.Test(timeout = 30000) fun largeBoardUsesLazyCardsAndPhoneStatusNavigation() = runDesktopComposeUiTest(width = 390, height = 844) {
@@ -125,7 +202,7 @@ class TaskBoardUiTest {
         mainClock.autoAdvance = false
         onRoot().performTouchInput {
             down(source)
-            advanceEventTime(700)
+            advanceEventTime(1_100)
             moveTo(androidx.compose.ui.geometry.Offset(column.center.x, column.bottom - 12f), delayMillis = 100)
         }
         mainClock.advanceTimeBy(1600)
@@ -134,7 +211,7 @@ class TaskBoardUiTest {
         waitForIdle()
         assertTrue(events.contains(BoardIntent.Drop))
         assertFalse(events.contains(BoardIntent.CancelDrag))
-        assertTrue(events.filterIsInstance<BoardIntent.PreviewDrop>().any { it.beforeId?.toIntOrNull()?.let { id -> id > 5 } == true })
+        assertTrue(events.filterIsInstance<BoardIntent.PreviewDrop>().any { it.beforeId?.toIntOrNull()?.let { id -> id > 5 } == true }, events.toString())
     }
 
 }

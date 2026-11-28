@@ -3,7 +3,6 @@ package app.ultima.ui
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.gestures.detectDragGesturesAfterLongPress
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.*
 import androidx.compose.foundation.shape.CircleShape
@@ -12,20 +11,18 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.scale
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
-import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.key.*
-import androidx.compose.ui.input.pointer.pointerInput
-import androidx.compose.ui.layout.LocalPinnableContainer
-import androidx.compose.ui.layout.PinnableContainer
-import androidx.compose.ui.layout.boundsInRoot
 import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.layout.positionInRoot
+import androidx.compose.ui.unit.toSize
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.tween
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.*
 import androidx.compose.ui.text.font.FontWeight
@@ -38,33 +35,23 @@ import app.ultima.presentation.*
 internal fun TaskCard(
     task: Task,
     busy: Boolean,
-    dragging: Boolean,
+    /** Held down: the card rises a little over the second before it can be dragged. */
+    lifting: Boolean,
     focused: Boolean,
     first: Boolean,
     last: Boolean,
     onIntent: (BoardIntent) -> Unit,
     actions: TaskBoardActions?,
     onBounds: (Rect) -> Unit,
-    onDragStart: (Offset) -> Unit,
-    onDrag: (Offset) -> Unit,
-    onDragEnd: () -> Unit,
-    onDragCancel: () -> Unit,
+    /** Bounds of the drag handle, where a press starts dragging at once. */
+    onHandle: (Rect) -> Unit = {},
 ) {
     var menu by remember { mutableStateOf(false) }
-    var handleOrigin by remember { mutableStateOf(Offset.Zero) }
-    val container = LocalPinnableContainer.current
-    var pin by remember { mutableStateOf<PinnableContainer.PinnedHandle?>(null) }
-    var gestureActive by remember { mutableStateOf(false) }
-    fun releasePin() {
-        val held = pin
-        pin = null
-        held?.release()
-    }
-    val start by rememberUpdatedState(onDragStart)
-    val drag by rememberUpdatedState(onDrag)
-    val end by rememberUpdatedState(onDragEnd)
-    val cancel by rememberUpdatedState(onDragCancel)
-    DisposableEffect(Unit) { onDispose { releasePin() } }
+    val rise by
+        animateFloatAsState(
+            if (lifting) 1.03f else 1f,
+            if (lifting) tween(DRAG_HOLD_MILLIS.toInt() - 200, delayMillis = 200) else tween(120),
+        )
     val focusRequester = remember { FocusRequester() }
     LaunchedEffect(focused, busy) { if (focused && !busy) focusRequester.requestFocus() }
     val shape = RoundedCornerShape(12.dp)
@@ -72,8 +59,8 @@ internal fun TaskCard(
         modifier =
             Modifier.fillMaxWidth()
                 .testTag("task-${task.id}")
-                .onGloballyPositioned { onBounds(it.boundsInRoot()) }
-                .alpha(if (dragging) 0.4f else 1f)
+                .onGloballyPositioned { onBounds(Rect(it.positionInRoot(), it.size.toSize())) }
+                .scale(rise)
                 .softShadow(shape, 5),
         shape = shape,
         border = BorderStroke(1.dp, Color(0xFFE5E6ED)),
@@ -110,39 +97,11 @@ internal fun TaskCard(
                         style = MaterialTheme.typography.labelLarge,
                         modifier =
                             Modifier.testTag("drag-${task.id}")
-                                .onGloballyPositioned { handleOrigin = it.boundsInRoot().topLeft }
-                                .pointerInput(task.id, busy) {
-                                    if (!busy)
-                                        detectDragGesturesAfterLongPress(
-                                            onDragStart = {
-                                                // Keep this lazy item composed until the pointer
-                                                // gesture completes.
-                                                gestureActive = true
-                                                pin = container?.pin()
-                                                start(handleOrigin + it)
-                                            },
-                                            onDragEnd = {
-                                                gestureActive = false
-                                                end()
-                                                releasePin()
-                                            },
-                                            onDragCancel = {
-                                                if (gestureActive) {
-                                                    gestureActive = false
-                                                    cancel()
-                                                }
-                                                releasePin()
-                                            },
-                                            onDrag = { change, delta ->
-                                                change.consume()
-                                                drag(delta)
-                                            },
-                                        )
-                                }
+                                .onGloballyPositioned { onHandle(Rect(it.positionInRoot(), it.size.toSize())) }
                                 .padding(horizontal = 8.dp, vertical = 6.dp)
                                 .semantics {
                                     contentDescription =
-                                        "Hold to drag ${task.draft.title}. Move controls are in Actions."
+                                        "Drag ${task.draft.title} from here, or hold the card and drag. Move controls are in Actions."
                                 },
                     )
                     Box {

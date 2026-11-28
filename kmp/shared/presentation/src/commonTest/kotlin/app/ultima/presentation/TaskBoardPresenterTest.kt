@@ -11,10 +11,13 @@ class TaskBoardPresenterTest {
             Task("b", "owner", TaskDraft("Visible B", area = "Work"), 3, 1))
         var failure: Exception? = null
         var lastMove: Pair<String, String?>? = null
+        /** Runs while a move is being saved. */
+        var whileMoving: () -> Unit = {}
         override suspend fun tasks(): List<Task> { failure?.let { throw it }; return records }
         override suspend fun create(draft: TaskDraft): TaskMutation { failure?.let { throw it }; return TaskMutation(Task("new", "owner", draft, 4, 1), null) }
         override suspend fun edit(id: String, expectedRevision: Long, draft: TaskDraft) = create(draft)
         override suspend fun move(id: String, expectedRevision: Long, status: TaskStatus, beforeId: String?): TaskMutation {
+            whileMoving()
             failure?.let { throw it }
             lastMove = id to beforeId
             return TaskMutation(records.first { it.id == id }, null)
@@ -34,6 +37,31 @@ class TaskBoardPresenterTest {
         assertEquals(draft, presenter.state.value.editor?.draft)
         assertEquals(repository.records, presenter.state.value.tasks)
         assertEquals("Local save failed", presenter.state.value.error)
+        assertFalse(presenter.state.value.busy)
+    }
+
+    @Test fun aDroppedCardKeepsItsPreviewUntilTheMoveIsSaved() = runBlocking {
+        val repository = Repository()
+        val presenter = TaskBoardPresenter(TaskBoard(repository))
+        presenter.start()
+        var during: TaskBoardState? = null
+        repository.whileMoving = { during = presenter.state.value }
+        presenter.handle(BoardIntent.BeginDrag("a"))
+        presenter.handle(BoardIntent.PreviewDrop(TaskStatus.DONE, null))
+        presenter.handle(BoardIntent.Drop)
+        // While the move is written the card stays where it was dropped, not where it was.
+        assertEquals(DragPreview("a", TaskStatus.DONE, null), during?.drag)
+        assertTrue(during?.busy == true)
+        assertNull(presenter.state.value.drag)
+        assertEquals("a" to null, repository.lastMove)
+
+        // A refused move ends the preview too, so the card goes back.
+        repository.failure = TaskFailure.Invalid("Changed elsewhere")
+        presenter.handle(BoardIntent.BeginDrag("b"))
+        presenter.handle(BoardIntent.PreviewDrop(TaskStatus.REVIEW, null))
+        presenter.handle(BoardIntent.Drop)
+        assertNull(presenter.state.value.drag)
+        assertEquals("Changed elsewhere", presenter.state.value.error)
         assertFalse(presenter.state.value.busy)
     }
 
