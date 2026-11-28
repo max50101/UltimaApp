@@ -4,6 +4,9 @@ import app.ultima.domain.TERMINAL_FONT_DEFAULT
 import app.ultima.domain.TERMINAL_FONT_MAX
 import app.ultima.domain.TERMINAL_FONT_MIN
 import app.ultima.domain.TERMINAL_SESSION_LIMIT
+import app.ultima.domain.TerminalAudit
+import app.ultima.domain.TerminalAuditEntry
+import app.ultima.domain.TerminalAuditKind
 import app.ultima.domain.TerminalPreferences
 import app.ultima.domain.TerminalSettings
 import app.ultima.domain.TerminalHost
@@ -27,6 +30,8 @@ data class TerminalsState(
     val viewing: RemoteTerminal? = null,
     /** This device's choices: sharing of new terminals and the font size. */
     val preferences: TerminalPreferences = TerminalPreferences(),
+    /** The local log of typing from other devices, newest first, ready to show. */
+    val audit: List<String> = emptyList(),
 ) {
     val canStart
         get() = sessions.size < TERMINAL_SESSION_LIMIT
@@ -51,6 +56,12 @@ sealed interface TerminalsIntent {
     /** Whether a new terminal is shared with the account's other devices at once. */
     data class ShareNew(val enabled: Boolean) : TerminalsIntent
 
+    /** Whether a new terminal shared at once also lets those devices type. */
+    data class TypeNew(val enabled: Boolean) : TerminalsIntent
+
+    /** Lets the devices a terminal is shared with type into it, or stops them at once. */
+    data class AllowTyping(val id: String, val allowed: Boolean) : TerminalsIntent
+
     /** Font size one step up or down; zero returns to the default. */
     data class Zoom(val step: Int) : TerminalsIntent
 
@@ -68,6 +79,8 @@ class TerminalsPresenter(
     private val host: TerminalHost,
     private val sharing: TerminalSharing? = null,
     private val settings: TerminalSettings? = null,
+    private val audit: TerminalAudit? = null,
+    private val display: (Long) -> String = { it.toString() },
 ) {
     private val mutable = MutableStateFlow(TerminalsState())
     val state = mutable.asStateFlow()
@@ -80,6 +93,14 @@ class TerminalsPresenter(
             val loaded = stored.load()
             mutable.update { it.copy(preferences = loaded) }
         }
+        // Lines are written when typing starts and ends; the shares change at the same moments.
+        if (audit != null)
+            launch {
+                (sharing?.status ?: flowOf(TerminalSharingStatus()))
+                    .map { it.shares }
+                    .distinctUntilChanged()
+                    .collect { loadAudit() }
+            }
         combine(host.sessions, sharing?.status ?: flowOf(TerminalSharingStatus())) { sessions, shared ->
                 sessions to shared
             }
@@ -99,7 +120,7 @@ class TerminalsPresenter(
             sharing?.reconnectNow()
             return
         }
-        if (intent is TerminalsIntent.ShareNew || intent is TerminalsIntent.Zoom) {
+        if (intent is TerminalsIntent.ShareNew || intent is TerminalsIntent.TypeNew || intent is TerminalsIntent.Zoom) {
             val changed =
                 mutable.updateAndGet { state ->
                     val now = state.preferences
@@ -107,6 +128,7 @@ class TerminalsPresenter(
                         preferences =
                             when (intent) {
                                 is TerminalsIntent.ShareNew -> now.copy(shareNew = intent.enabled)
+                                is TerminalsIntent.TypeNew -> now.copy(typeNew = intent.enabled)
                                 is TerminalsIntent.Zoom ->
                                     now.copy(
                                         fontSize =
@@ -159,11 +181,14 @@ class TerminalsPresenter(
                         if (!mutable.value.canStart) error("limit")
                         val id = host.start()
                         mutable.update { it.copy(selected = id, viewing = null) }
-                        if (mutable.value.preferences.shareNew)
+                        val chosen = mutable.value.preferences
+                        if (chosen.shareNew)
                             try {
                                 sharing?.shareWithAll(id)
+                                if (chosen.typeNew) sharing?.allowTyping(id, true)
                             } catch (_: SyncFailure) {
-                                // No server or no other device yet: the terminal starts private.
+                                // No server, no other device yet or an older server: the terminal
+                                // starts private or view-only.
                             }
                     }
                     is TerminalsIntent.Close -> {
@@ -174,6 +199,7 @@ class TerminalsPresenter(
                         if (intent.shared)
                             sharing?.shareWithAll(intent.id)
                         else sharing?.stopSharing(intent.id)
+                    is TerminalsIntent.AllowTyping -> sharing?.allowTyping(intent.id, intent.allowed)
                     is TerminalsIntent.Rename -> host.rename(intent.id, intent.title)
                 }
             } catch (cancelled: CancellationException) {
@@ -192,6 +218,29 @@ class TerminalsPresenter(
                 show(host.sessions.value, sharing?.status?.value ?: TerminalSharingStatus())
                 mutable.update { it.copy(busy = false) }
             }
+        }
+    }
+
+    private suspend fun loadAudit() {
+        val lines =
+            try {
+                audit?.recent() ?: return
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                return // The log could not be read; the last lines shown stay.
+            }
+        mutable.update { it.copy(audit = lines.map(::line)) }
+    }
+
+    private fun line(entry: TerminalAuditEntry): String {
+        val title = "“${entry.sessionTitle}”"
+        return when (entry.kind) {
+            TerminalAuditKind.ALLOWED -> "${display(entry.startedAt)} · Typing allowed in $title"
+            TerminalAuditKind.STOPPED -> "${display(entry.startedAt)} · Typing stopped in $title"
+            TerminalAuditKind.TYPING ->
+                "${display(entry.startedAt)} – ${display(entry.endedAt)} · ${entry.deviceName ?: "A paired device"} typed " +
+                    "${entry.bytes} ${if (entry.bytes == 1L) "byte" else "bytes"} in $title"
         }
     }
 

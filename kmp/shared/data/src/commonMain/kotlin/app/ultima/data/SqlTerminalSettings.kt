@@ -20,6 +20,7 @@ class SqlTerminalSettings(driver: SqlDriver, private val dispatcher: CoroutineDi
             val defaults = TerminalPreferences()
             TerminalPreferences(
                 shareNew = stored[SHARE_NEW] == "true",
+                typeNew = stored[TYPE_NEW] == "true",
                 fontSize =
                     stored[FONT_SIZE]?.toIntOrNull()?.coerceIn(TERMINAL_FONT_MIN, TERMINAL_FONT_MAX)
                         ?: defaults.fontSize,
@@ -30,12 +31,14 @@ class SqlTerminalSettings(driver: SqlDriver, private val dispatcher: CoroutineDi
         withContext(dispatcher) {
             q.transaction {
                 q.put(SHARE_NEW, preferences.shareNew.toString())
+                q.put(TYPE_NEW, preferences.typeNew.toString())
                 q.put(FONT_SIZE, preferences.fontSize.toString())
             }
         }
 
     private companion object {
         const val SHARE_NEW = "terminal.share_new"
+        const val TYPE_NEW = "terminal.type_new"
         const val FONT_SIZE = "terminal.font_size"
     }
 }

@@ -63,6 +63,9 @@ class DesktopTerminalSharing(
 
     private class Typing(val since: Long) {
         var bytes = 0L
+        var last = since
+        /** Shown as typing just now until [TYPING_NOW_MILLIS] pass without a keystroke. */
+        var now = false
     }
 
     /** The frames waiting for the socket of the current connection, and how many they are. */
@@ -115,7 +118,14 @@ class DesktopTerminalSharing(
             TerminalSharingStatus(
                 linked,
                 relay,
-                shares.mapValues { TerminalShare(it.value.recipients, it.value.viewers.size, it.value.typing) },
+                shares.mapValues { (_, share) ->
+                    TerminalShare(
+                        share.recipients,
+                        share.viewers.size,
+                        share.typing,
+                        share.typists.filterValues { it.now }.keys.toSet(),
+                    )
+                },
                 devices,
                 notice,
                 remote,
@@ -448,7 +458,7 @@ class DesktopTerminalSharing(
                                         else -> notice
                                     }
                             }
-                        is Input -> typed(frame, self)
+                        is Input -> typed(this, frame, self)
                         is Directory -> listed(frame)
                         is Snapshot -> watching(frame.sourceDeviceId, frame.sessionId, frame)
                         is Output -> watching(frame.sourceDeviceId, frame.sessionId, frame)
@@ -493,7 +503,7 @@ class DesktopTerminalSharing(
      * Writes typed bytes to the local session, exactly like local keys, only if this share allows
      * typing and the typing device is a recipient watching now. Anything else is dropped silently.
      */
-    private suspend fun typed(frame: Input, self: String) =
+    private suspend fun typed(scope: CoroutineScope, frame: Input, self: String) =
         gate.withLock {
             val share = shares[frame.sessionId] ?: return@withLock
             val viewer = frame.viewerDeviceId
@@ -503,8 +513,30 @@ class DesktopTerminalSharing(
             if (bytes.size !in 1..TERMINAL_INPUT_MAX_BYTES) return@withLock
             val io = host.io(frame.sessionId) ?: return@withLock
             io.input(bytes)
-            share.typists.getOrPut(viewer) { Typing(now()) }.bytes += bytes.size
+            val typing = share.typists.getOrPut(viewer) { Typing(now()) }
+            typing.bytes += bytes.size
+            typing.last = now()
+            if (!typing.now) {
+                typing.now = true
+                announce()
+                scope.launch { quiet(share, viewer, typing) }
+            }
         }
+
+    /** Clears "typing just now" once the device has been quiet for a while. */
+    private suspend fun quiet(share: Share, viewer: String, typing: Typing) {
+        while (true) {
+            delay(TYPING_NOW_MILLIS / 5)
+            gate.withLock {
+                if (share.typists[viewer] !== typing) return
+                if (now() - typing.last >= TYPING_NOW_MILLIS) {
+                    typing.now = false
+                    announce()
+                    return
+                }
+            }
+        }
+    }
 
     private fun title(id: String, share: Share): String =
         share.published?.title ?: host.sessions.value.find { it.id == id }?.title.orEmpty()
@@ -664,6 +696,7 @@ class DesktopTerminalSharing(
         const val COALESCE_MILLIS = 30L
         const val WATCH_FRAMES = 512
         const val DEVICES_MILLIS = 3_000L
+        const val TYPING_NOW_MILLIS = 5_000L
 
         /** Full terminal reset, so a snapshot always starts from a clean screen. */
         val RESET = byteArrayOf(0x1b, 'c'.code.toByte())

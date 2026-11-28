@@ -109,7 +109,14 @@ class TerminalsPresenterTest {
             state.update { it.copy(shares = it.shares - id) }
         }
 
-        override suspend fun allowTyping(id: String, allowed: Boolean) = error("unused")
+        /** Plays a server without typing. */
+        var typingAvailable = true
+
+        override suspend fun allowTyping(id: String, allowed: Boolean) {
+            val share = state.value.shares[id] ?: throw SyncFailure("This terminal is not shared.")
+            if (allowed && !typingAvailable) throw SyncFailure("This server does not support typing from other devices. Update it.")
+            state.update { it.copy(shares = it.shares + (id to share.copy(typing = allowed))) }
+        }
 
         override fun view(remote: RemoteTerminal) = error("unused")
     }
@@ -283,6 +290,69 @@ class TerminalsPresenterTest {
         assertEquals("build", presenter.state.value.sessions.single().title)
         presenter.handle(TerminalsIntent.Rename("t1", " "))
         assertEquals("shell title", presenter.state.value.sessions.single().title)
+        running.cancelAndJoin()
+    }
+
+    private class Log : TerminalAudit {
+        val entries = MutableStateFlow(emptyList<TerminalAuditEntry>())
+
+        override suspend fun record(entry: TerminalAuditEntry) = entries.update { listOf(entry) + it }
+
+        override suspend fun recent() = entries.value
+    }
+
+    @Test
+    fun typingIsAllowedPerSharedTerminalOrForNewOnesAndTheLogIsShownWithoutContent() = runBlocking {
+        val sharing = Sharing(listOf(PairedDevice("laptop", "Laptop", false)))
+        val stored = Stored()
+        val log = Log()
+        val presenter = TerminalsPresenter(Host(), sharing, stored, log) { "at $it" }
+        val running = launch { presenter.run() }
+
+        // A private terminal cannot allow typing; a shared one starts view-only.
+        presenter.handle(TerminalsIntent.New)
+        presenter.handle(TerminalsIntent.AllowTyping("t1", true))
+        assertEquals("This terminal is not shared.", presenter.state.value.error)
+        presenter.handle(TerminalsIntent.Share("t1", true))
+        assertFalse(sharing.shared.getValue("t1").typing)
+        presenter.handle(TerminalsIntent.AllowTyping("t1", true))
+        assertNull(presenter.state.value.error)
+        assertTrue(presenter.state.value.sharing.shares.getValue("t1").typing)
+        presenter.handle(TerminalsIntent.AllowTyping("t1", false))
+        assertFalse(sharing.shared.getValue("t1").typing)
+
+        // The setting for new terminals counts only together with sharing them.
+        presenter.handle(TerminalsIntent.TypeNew(true))
+        assertTrue(stored.saved.typeNew)
+        presenter.handle(TerminalsIntent.New)
+        assertFalse("t2" in sharing.shared)
+        presenter.handle(TerminalsIntent.ShareNew(true))
+        presenter.handle(TerminalsIntent.New)
+        assertTrue(sharing.shared.getValue("t3").typing)
+        // An older server: the new terminal is still shared, view-only, without an error.
+        sharing.typingAvailable = false
+        presenter.handle(TerminalsIntent.New)
+        assertFalse(sharing.shared.getValue("t4").typing)
+        assertNull(presenter.state.value.error)
+        presenter.handle(TerminalsIntent.AllowTyping("t4", true))
+        assertContains(presenter.state.value.error.orEmpty(), "does not support typing")
+
+        // The log is read again when the shares change, and says who, when and how much.
+        log.record(TerminalAuditEntry(TerminalAuditKind.ALLOWED, 1, 1, "build"))
+        log.record(TerminalAuditEntry(TerminalAuditKind.TYPING, 2, 3, "build", "laptop", "Laptop", 1))
+        log.record(TerminalAuditEntry(TerminalAuditKind.TYPING, 4, 5, "build", "gone", null, 12))
+        log.record(TerminalAuditEntry(TerminalAuditKind.STOPPED, 6, 6, "build"))
+        presenter.handle(TerminalsIntent.Share("t1", false))
+        withTimeout(5000) { presenter.state.first { it.audit.size == 4 } }
+        assertEquals(
+            listOf(
+                "at 6 · Typing stopped in “build”",
+                "at 4 – at 5 · A paired device typed 12 bytes in “build”",
+                "at 2 – at 3 · Laptop typed 1 byte in “build”",
+                "at 1 · Typing allowed in “build”",
+            ),
+            presenter.state.value.audit,
+        )
         running.cancelAndJoin()
     }
 }

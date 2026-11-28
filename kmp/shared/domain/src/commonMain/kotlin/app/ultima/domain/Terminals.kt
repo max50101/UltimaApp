@@ -18,6 +18,8 @@ data class TerminalPreferences(
     /** A new terminal is shared with the account's other devices at once. Off unless chosen. */
     val shareNew: Boolean = false,
     val fontSize: Int = TERMINAL_FONT_DEFAULT,
+    /** A new terminal shared at once also lets those devices type. Off unless chosen; needs [shareNew]. */
+    val typeNew: Boolean = false,
 )
 
 /** Kept in the workspace's local database only: never synchronized, never in the outbox. */
@@ -129,10 +131,15 @@ data class RemoteTerminal(
 )
 
 /**
- * One shared session: the devices it was shared with, how many of them are watching now, and
- * whether they may type into it.
+ * One shared session: the devices it was shared with, how many of them are watching now, whether
+ * they may type into it, and which of them typed in the last few seconds.
  */
-data class TerminalShare(val recipients: List<String>, val viewers: Int, val typing: Boolean = false)
+data class TerminalShare(
+    val recipients: List<String>,
+    val viewers: Int,
+    val typing: Boolean = false,
+    val typingNow: Set<String> = emptySet(),
+)
 
 data class TerminalSharingStatus(
     val linked: Boolean = false,

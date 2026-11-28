@@ -136,9 +136,11 @@ fun TerminalsScreen(
                 }
                 // The design's state label of a session tile, kept in the one row of controls.
                 when {
+                    viewing?.input == true -> ScreenBadge("You can type", BadgeTone.AMBER)
                     viewing != null -> ScreenBadge("View only")
                     current == null -> Unit
                     !current.running -> ScreenBadge("Ended")
+                    state.sharing.shares[current.id]?.typing == true -> ScreenBadge("Typing allowed", BadgeTone.AMBER)
                     current.id in state.sharing.shares -> ScreenBadge("Shared", BadgeTone.GREEN)
                     else -> ScreenBadge("Private")
                 }
@@ -155,7 +157,21 @@ fun TerminalsScreen(
                                     contentDescription = "Show ${current.title} on my devices"
                                 },
                         ) {
-                            TerminalControlIcon(share = true, LocalContentColor.current)
+                            TerminalControlIcon(ControlIcon.SHARE, LocalContentColor.current)
+                        }
+                        // Shown only while shared: typing needs a share, and starts off.
+                        state.sharing.shares[current.id]?.let { share ->
+                            FilledTonalIconToggleButton(
+                                checked = share.typing,
+                                onCheckedChange = { onIntent(TerminalsIntent.AllowTyping(current.id, it)) },
+                                enabled = !state.busy,
+                                modifier =
+                                    Modifier.size(34.dp).testTag("terminal-allow-typing").semantics {
+                                        contentDescription = "Allow typing into ${current.title} from my devices"
+                                    },
+                            ) {
+                                TerminalControlIcon(ControlIcon.KEYBOARD, LocalContentColor.current)
+                            }
                         }
                     }
                     IconButton(
@@ -166,7 +182,7 @@ fun TerminalsScreen(
                                 contentDescription = "Close ${current.title}"
                             },
                     ) {
-                        TerminalControlIcon(share = false, LocalContentColor.current)
+                        TerminalControlIcon(ControlIcon.CLOSE, LocalContentColor.current)
                     }
                 }
             }
@@ -257,21 +273,34 @@ private fun ColumnScope.TerminalFrame(content: @Composable () -> Unit) {
     }
 }
 
-/** Two stroke icons: a screen sending out (share) and a cross (close). Names come from the button. */
+private enum class ControlIcon { SHARE, KEYBOARD, CLOSE }
+
+/**
+ * Stroke icons: a screen sending out (share), a keyboard (allow typing) and a cross (close). Names
+ * come from the button.
+ */
 @Composable
-private fun TerminalControlIcon(share: Boolean, color: Color) {
+private fun TerminalControlIcon(icon: ControlIcon, color: Color) {
     Canvas(Modifier.size(18.dp).clearAndSetSemantics {}) {
         val unit = size.width / 18f
         fun line(x: Float, y: Float, x2: Float, y2: Float) =
             drawLine(color, Offset(x * unit, y * unit), Offset(x2 * unit, y2 * unit), 1.6f * unit, StrokeCap.Round)
-        if (share) {
-            drawRect(color, Offset(2f * unit, 6f * unit), Size(10f * unit, 8f * unit), style = Stroke(1.6f * unit))
-            line(9f, 9f, 16f, 2f)
-            line(11.5f, 2f, 16f, 2f)
-            line(16f, 2f, 16f, 6.5f)
-        } else {
-            line(4f, 4f, 14f, 14f)
-            line(14f, 4f, 4f, 14f)
+        when (icon) {
+            ControlIcon.SHARE -> {
+                drawRect(color, Offset(2f * unit, 6f * unit), Size(10f * unit, 8f * unit), style = Stroke(1.6f * unit))
+                line(9f, 9f, 16f, 2f)
+                line(11.5f, 2f, 16f, 2f)
+                line(16f, 2f, 16f, 6.5f)
+            }
+            ControlIcon.KEYBOARD -> {
+                drawRect(color, Offset(1.5f * unit, 4.5f * unit), Size(15f * unit, 9f * unit), style = Stroke(1.6f * unit))
+                listOf(4.5f, 7.5f, 10.5f, 13.5f).forEach { x -> line(x, 7.5f, x, 7.6f) }
+                line(5.5f, 10.8f, 12.5f, 10.8f)
+            }
+            ControlIcon.CLOSE -> {
+                line(4f, 4f, 14f, 14f)
+                line(14f, 4f, 4f, 14f)
+            }
         }
     }
 }
@@ -302,13 +331,18 @@ private fun TerminalStatusLine(
     val text =
         connection
             ?: when {
+                viewing?.input == true ->
+                    "You can type · ${viewing.title} on ${viewing.sourceName}, ${viewing.cols}×${viewing.rows} there. What you type runs on ${viewing.sourceName}."
                 viewing != null ->
                     "View only · ${viewing.title} on ${viewing.sourceName}, ${viewing.cols}×${viewing.rows} there. You cannot type here."
                 share != null -> {
                     val names = sharing.devices.associate { it.id to it.name }
-                    "View-only for ${share.recipients.joinToString { names[it] ?: "a paired device" }} · " +
+                    fun named(ids: Collection<String>) = ids.joinToString { names[it] ?: "a paired device" }
+                    (if (share.typing) "Typing allowed for " else "View-only for ") + named(share.recipients) + " · " +
+                        (if (share.typingNow.isNotEmpty()) "${named(share.typingNow)} typed just now · " else "") +
                         (if (share.viewers == 0) "nobody is watching" else "${share.viewers} watching") +
-                        ". Whoever runs your server can see shared output." +
+                        (if (share.typing) ". Whoever runs your server can see shared output and, while typing is allowed, could type too."
+                        else ". Whoever runs your server can see shared output.") +
                         (sharing.notice?.let { " $it" } ?: "")
                 }
                 !state.canStart -> "$TERMINAL_SESSION_LIMIT of $TERMINAL_SESSION_LIMIT terminals are open."

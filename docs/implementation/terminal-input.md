@@ -1,6 +1,6 @@
 # Typing into a shared terminal from another device
 
-2026-11-26. Plan for ADR-033. Steps 1 to 3 are implemented (see Done). It builds on view-only sharing ([terminals-architecture.md](terminals-architecture.md), [terminals-comfort.md](terminals-comfort.md)).
+2026-11-26. Plan for ADR-033. Steps 1 to 4 are implemented (see Done). It builds on view-only sharing ([terminals-architecture.md](terminals-architecture.md), [terminals-comfort.md](terminals-comfort.md)).
 
 ## What the user does
 
@@ -112,3 +112,25 @@ Deviation from the plan: one `at` column became `started_at` and `ended_at` (equ
 Tests: `TerminalAuditTest` (empty at first, newest first, every field kept, survives reopening, not in the outbox, bounded to 200 rows). `TerminalSharingTest` typing test, on the real relay: after switching off the log is `allowed`, `typing` (Laptop, 10 004 bytes), `stopped`, in time order, and no line holds typed text; a detach ends a period; the end of the stream, stopping the share and closing the session each add `stopped`. `DatabaseTest.everyHistoricalVersionUpgradesWithoutLosingRows` covers the upgrade from version 17.
 
 Checks: `./release-checks.sh clients` passes; `python3 backend/scripts/test-postgres.py --clients`: 55 server and 78 client storage tests, none skipped. `test-restore.py` was not run: the server's backup and restore are unchanged.
+
+### Step 4, screens (2026-11-28)
+
+- Domain: `TerminalPreferences.typeNew` (off) and `TerminalShare.typingNow`, the devices that typed in the last 5 seconds.
+- `SqlTerminalSettings` stores `terminal.type_new` next to `terminal.share_new` (`TerminalSettingsTest` covers it).
+- `DesktopTerminalSharing` marks a device as typing just now on its first keystroke and clears the mark after 5 quiet seconds or when its period ends. The status changes twice per burst of typing, not on every key.
+- `TerminalsPresenter`:
+  - intents `AllowTyping(id, allowed)` and `TypeNew(enabled)`;
+  - a new terminal is shared and then allowed typing only when both settings are on; an older server or a missing device leaves it view-only or private, without an error;
+  - takes the log and a time format; `TerminalsState.audit` holds the lines, newest first, read again whenever the shares change. A line says when, which device and how many bytes, never what was typed.
+- Terminals screen:
+  - on a shared terminal, a keyboard toggle "Allow typing into … from my devices", off by default; not shown on a private terminal;
+  - the badge says "Typing allowed", the status line "Typing allowed for Laptop · Laptop typed just now · 1 watching", with the server warning extended to typing;
+  - on the viewer, a remote terminal that accepts typing says "You can type" and "What you type runs on Desktop"; otherwise it stays "View only".
+- Settings, Terminals on this device: "Also allow typing from my devices", enabled only while "Share new terminals" is on; "Typing from other devices" lists the last 20 lines of the log, or a note while it is empty.
+- The desktop app passes the log and the calendar's time format to the presenter.
+
+Deviation: the plan said the viewer's terminal becomes focusable for typing only while the session accepts typing. The widget already sends keys to `view().input`, which does nothing while typing is not allowed, and focus is still needed to select and copy text. So the surface is unchanged, and the badge and status line tell whether typing goes through.
+
+Tests: `TerminalsPresenterTest` (a private terminal cannot allow typing; a shared one starts view-only and toggles; the setting applies only together with sharing new terminals; an older server leaves a new terminal view-only without an error and explains a manual attempt; log lines are formatted and reloaded). `TerminalsScreenTest` (no toggle on a private terminal; the toggle sends both intents; badge, status line and "typed just now" on the source; "You can type" and "View only" on the viewer). `SettingsScreenTest` (the new switch is off and disabled without sharing of new terminals; empty and filled log). `TerminalSharingTest` now also checks "typed just now" and its fading.
+
+Checks: `./release-checks.sh clients` passes; `python3 backend/scripts/test-postgres.py --clients`: 55 server and 78 client storage tests, none skipped. One run of `:shared:presentation:jvmTest` failed in `ServerPresenterTest.aJoiningDeviceWaitsByItselfUntilApprovedOrTheLinkStopsWorking`, a test this step does not touch; it passed three reruns and the release checks.

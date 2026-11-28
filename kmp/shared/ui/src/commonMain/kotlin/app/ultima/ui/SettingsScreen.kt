@@ -360,24 +360,62 @@ private fun FeaturesPane(
     if (WorkspaceDestination.TERMINALS !in activity.hidden) {
         GroupLabel("Terminals on this device")
         SettingsGroup(
-            listOf {
-                SettingsRow(
-                    "Share new terminals with my devices",
-                    "Off: a new terminal is private until you share it. On: each new terminal is shown, view-only, on the other devices paired to your account, and whoever runs your server can see its output.",
-                    lead = { SettingsTile(WorkspaceDestination.TERMINALS, Color(0xFF71829D)) },
-                ) {
-                    Switch(
-                        terminals.preferences.shareNew,
-                        { onTerminals(TerminalsIntent.ShareNew(it)) },
-                        modifier =
-                            Modifier.testTag("terminals-share-new").semantics {
-                                contentDescription = "Share new terminals with my devices"
-                            },
-                    )
-                }
-            }
+            listOf(
+                {
+                    SettingsRow(
+                        "Share new terminals with my devices",
+                        "Off: a new terminal is private until you share it. On: each new terminal is shown, view-only, on the other devices paired to your account, and whoever runs your server can see its output.",
+                        lead = { SettingsTile(WorkspaceDestination.TERMINALS, Color(0xFF71829D)) },
+                    ) {
+                        Switch(
+                            terminals.preferences.shareNew,
+                            { onTerminals(TerminalsIntent.ShareNew(it)) },
+                            modifier =
+                                Modifier.testTag("terminals-share-new").semantics {
+                                    contentDescription = "Share new terminals with my devices"
+                                },
+                        )
+                    }
+                },
+                {
+                    SettingsRow(
+                        "Also allow typing from my devices",
+                        "Only with sharing of new terminals. On: those devices can type into each new terminal, as if at this keyboard, until you switch it off there. Whoever runs your server could type too.",
+                        lead = { SettingsTile(WorkspaceDestination.TERMINALS, Color(0xFF71829D)) },
+                    ) {
+                        Switch(
+                            terminals.preferences.typeNew,
+                            { onTerminals(TerminalsIntent.TypeNew(it)) },
+                            enabled = terminals.preferences.shareNew,
+                            modifier =
+                                Modifier.testTag("terminals-type-new").semantics {
+                                    contentDescription = "Allow typing into new terminals from my devices"
+                                },
+                        )
+                    }
+                },
+            )
         )
         GroupNote("Terminals that are already open keep their current sharing.")
+        GroupLabel("Typing from other devices")
+        if (terminals.audit.isEmpty())
+            GroupNote("Nothing yet. When and how much was typed is kept on this device; never what was typed.")
+        else {
+            SettingsGroup(
+                terminals.audit.take(AUDIT_SHOWN).map { line ->
+                    {
+                        Text(
+                            line,
+                            Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 8.dp),
+                            style = MaterialTheme.typography.bodySmall,
+                        )
+                    }
+                }
+            )
+            GroupNote(
+                "The last ${terminals.audit.size.coerceAtMost(AUDIT_SHOWN)} of ${terminals.audit.size} entries. Kept on this device only; never what was typed."
+            )
+        }
     }
 }
 
@@ -468,3 +506,6 @@ private fun PrivacyPane() {
         )
     )
 }
+
+/** Log lines shown in settings; the rest stay stored. */
+private const val AUDIT_SHOWN = 20

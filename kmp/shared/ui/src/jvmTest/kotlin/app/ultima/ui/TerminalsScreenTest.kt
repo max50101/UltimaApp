@@ -210,4 +210,44 @@ class TerminalsScreenTest {
             onNodeWithContentDescription("Terminal name").assertDoesNotExist()
             onNodeWithText("Terminal 1").assertExists()
         }
+
+    @org.junit.Test(timeout = 30000)
+    fun typingIsAllowedOnlyOnASharedTerminalAndBothSidesSaySo() =
+        runDesktopComposeUiTest(width = 1440, height = 1000) {
+            val laptop = PairedDevice("laptop", "Laptop", false)
+            var state by mutableStateOf(TerminalsState(sessions(1), "t1"))
+            val events = mutableListOf<TerminalsIntent>()
+            setContent {
+                TerminalsScreen(state, { events += it }, { _, _ -> }, { shown, _ -> Text("remote ${shown.id}") })
+            }
+            // Private: no typing control at all.
+            onNodeWithTag("terminal-allow-typing").assertDoesNotExist()
+
+            fun shared(share: TerminalShare) =
+                state.copy(sharing = TerminalSharingStatus(true, RelayState.ONLINE, mapOf("t1" to share), listOf(laptop), typingAvailable = true))
+            state = shared(TerminalShare(listOf("laptop"), 1))
+            val allow = onNodeWithContentDescription("Allow typing into Terminal 1 from my devices")
+            allow.assertIsOff().performClick()
+            assertEquals(TerminalsIntent.AllowTyping("t1", true), events.last())
+
+            state = shared(TerminalShare(listOf("laptop"), 1, typing = true))
+            allow.assertIsOn()
+            onNodeWithText("Typing allowed").assertExists()
+            onNodeWithText("Typing allowed for Laptop · 1 watching", substring = true).assertExists()
+            onNodeWithText("could type too", substring = true).assertExists()
+            state = shared(TerminalShare(listOf("laptop"), 1, typing = true, typingNow = setOf("laptop")))
+            onNodeWithText("Typing allowed for Laptop · Laptop typed just now · 1 watching", substring = true).assertExists()
+            allow.performClick()
+            assertEquals(TerminalsIntent.AllowTyping("t1", false), events.last())
+
+            // The viewer's side: the tab says whether typing goes through.
+            val remote = RemoteTerminal("desktop", "Desktop", "r1", "build", 100, 30, input = true)
+            state = TerminalsState(sharing = TerminalSharingStatus(true, RelayState.ONLINE, remote = listOf(remote)), viewing = remote)
+            onNodeWithText("You can type").assertExists()
+            onNodeWithText("You can type · build on Desktop, 100×30 there. What you type runs on Desktop.").assertExists()
+            val viewOnly = remote.copy(input = false)
+            state = TerminalsState(sharing = TerminalSharingStatus(true, RelayState.ONLINE, remote = listOf(viewOnly)), viewing = viewOnly)
+            onNodeWithText("View only").assertExists()
+            onNodeWithText("You cannot type here.", substring = true).assertExists()
+        }
 }

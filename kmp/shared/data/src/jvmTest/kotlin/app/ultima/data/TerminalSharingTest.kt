@@ -568,6 +568,7 @@ class TerminalSharingTest {
                         val paste = String(CharArray(10_000) { 'a' + it % 26 })
                         io.input(paste.toByteArray())
                         until("typed") { host.received == "ls\n$paste" }
+                        until("typing just now") { source.status.value.shares.getValue("t1").typingNow == setOf(laptop) }
                         io.resize(10, 10)
                         assertEquals(80, host.session.cols)
 
@@ -585,6 +586,7 @@ class TerminalSharingTest {
                         // is dropped as well.
                         source.allowTyping("t1", false)
                         until("view-only again") { viewer.status.value.remote.singleOrNull()?.input == false }
+                        assertTrue(source.status.value.shares.getValue("t1").typingNow.isEmpty())
                         io.input("x".toByteArray())
                         line.inject(Input(self, "t1", "eA==", laptop))
                         delay(300)
@@ -608,6 +610,9 @@ class TerminalSharingTest {
                         until("allowed again") { viewer.status.value.remote.singleOrNull()?.input == true }
                         io.input("z".toByteArray())
                         until("typed again") { host.received == before + "yz" }
+                        // "Typed just now" fades after a few quiet seconds while the period goes on.
+                        until("typing just now") { source.status.value.shares.getValue("t1").typingNow == setOf(laptop) }
+                        until("quiet") { source.status.value.shares.getValue("t1").typingNow.isEmpty() }
                         watching.cancelAndJoin()
                         until("detached") { source.status.value.shares.getValue("t1").viewers == 0 }
                         io.input("x".toByteArray())

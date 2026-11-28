@@ -125,7 +125,21 @@ class SettingsScreenTest {
             switch.assertIsOn()
             onNodeWithText("whoever runs your server can see its output", substring = true).assertExists()
 
+            // Typing into new terminals: off, and usable only while new terminals are shared.
+            val typing = onNodeWithTag("terminals-type-new")
+            typing.performScrollTo().assertIsOff().assertIsEnabled().performClick()
+            assertEquals(TerminalsIntent.TypeNew(true), events.last())
+            terminals = terminals.copy(preferences = terminals.preferences.copy(shareNew = false))
+            typing.assertIsNotEnabled()
+
+            // The log: a note while empty, then its lines, never typed text.
+            onNodeWithText("Nothing yet.", substring = true).performScrollTo().assertExists()
+            terminals = terminals.copy(audit = listOf("01 Dec 2026, 10:02 – 01 Dec 2026, 10:03 · Laptop typed 12 bytes in “build”"))
+            onNodeWithText("Laptop typed 12 bytes", substring = true).performScrollTo().assertExists()
+            onNodeWithText("The last 1 of 1 entries.", substring = true).assertExists()
+
             activity = activity.copy(hidden = setOf(WorkspaceDestination.TERMINALS))
             onNodeWithTag("terminals-share-new").assertDoesNotExist()
+            onNodeWithTag("terminals-type-new").assertDoesNotExist()
         }
 }
