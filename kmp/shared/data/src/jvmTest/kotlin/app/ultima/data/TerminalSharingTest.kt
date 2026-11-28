@@ -41,6 +41,10 @@ class TerminalSharingTest {
             }
         val collectors = AtomicInteger()
         val typed = AtomicInteger()
+        private val keys = ByteArrayOutputStream()
+        /** Everything typed into the session so far. */
+        val received: String
+            get() = synchronized(keys) { keys.toString(Charsets.ISO_8859_1) }
         private val kept = ByteArrayOutputStream()
         private val live = MutableSharedFlow<ByteArray>(extraBufferCapacity = 4096)
         private val io =
@@ -70,6 +74,7 @@ class TerminalSharingTest {
 
                 override fun input(bytes: ByteArray) {
                     typed.incrementAndGet()
+                    synchronized(keys) { keys.write(bytes) }
                 }
 
                 override fun resize(cols: Int, rows: Int) = Unit
@@ -91,34 +96,73 @@ class TerminalSharingTest {
         override suspend fun closeAll() = Unit
     }
 
-    /** Lets a test break the stream or pretend the server is older. */
+    /**
+     * Lets a test break the stream, pretend the server is older, or hand the client frames a
+     * faulty relay would pass on.
+     */
     private class Line(private val real: SyncTransport) : SyncTransport by real {
         @Volatile var unsupported = false
         @Volatile var down = false
+        /** The newest terminal protocol the pretended server knows. */
+        @Volatile var newest = TERMINAL_PROTOCOL_INPUT
         /** Delay per sent frame, to play a connection that cannot keep up. */
         @Volatile var slowMillis = 0L
         @Volatile private var current: Job? = null
+        @Volatile private var received: kotlinx.coroutines.channels.Channel<TerminalFrame>? = null
+        /** Protocols the client asked for, in order. */
+        val asked = java.util.concurrent.CopyOnWriteArrayList<Int>()
 
         fun cut() = current?.cancel()
+
+        fun inject(frame: TerminalFrame) = check(received?.trySend(frame)?.isSuccess == true)
 
         override suspend fun terminalStream(
             connection: ServerConnection,
             token: String,
+            protocol: Int,
             session: suspend (TerminalStream) -> Unit,
         ) {
             if (unsupported) throw TransportFailure(404, "not_found")
             if (down) throw java.io.IOException("down")
+            asked += protocol
+            if (protocol > newest) {
+                // What an older relay does: refuse the hello and close.
+                val refused = kotlinx.coroutines.channels.Channel<TerminalFrame>(1)
+                refused.send(Failure("unsupported_protocol"))
+                refused.close()
+                return session(
+                    object : TerminalStream {
+                        override val incoming = refused
+
+                        override suspend fun send(frame: TerminalFrame) = Unit
+                    }
+                )
+            }
             val cut = coroutineScope {
                 val job = launch {
-                    real.terminalStream(connection, token) { stream ->
-                        session(
-                            object : TerminalStream by stream {
-                                override suspend fun send(frame: TerminalFrame) {
-                                    if (slowMillis > 0) delay(slowMillis)
-                                    stream.send(frame)
+                    real.terminalStream(connection, token, protocol) { stream ->
+                        val merged = kotlinx.coroutines.channels.Channel<TerminalFrame>(kotlinx.coroutines.channels.Channel.BUFFERED)
+                        received = merged
+                        coroutineScope {
+                            val copy = launch {
+                                try {
+                                    for (frame in stream.incoming) merged.send(frame)
+                                } finally {
+                                    merged.close()
                                 }
                             }
-                        )
+                            session(
+                                object : TerminalStream {
+                                    override val incoming = merged
+
+                                    override suspend fun send(frame: TerminalFrame) {
+                                        if (slowMillis > 0) delay(slowMillis)
+                                        stream.send(frame)
+                                    }
+                                }
+                            )
+                            copy.cancel()
+                        }
                     }
                 }
                 current = job
@@ -443,6 +487,152 @@ class TerminalSharingTest {
                         until("source stops reading") { host.collectors.get() == 0 }
                         source.stopSharing("t1")
                         until("withdrawn") { viewer.status.value.remote.isEmpty() }
+                        running.forEach { it.cancelAndJoin() }
+                    }
+                }
+            }
+        } finally {
+            server.stop(0, 1000)
+        }
+    }
+
+    @Test
+    fun aViewerTypesOnlyWhileTheSourceAllowsItAndTheSourceChecksForItself() = runBlocking<Unit> {
+        org.junit.Assume.assumeTrue("Dedicated PostgreSQL required", System.getenv("ULTIMA_TEST_DATABASE_URL") != null)
+        val url = requireNotNull(System.getenv("ULTIMA_TEST_DATABASE_URL"))
+        val user = requireNotNull(System.getenv("ULTIMA_TEST_DATABASE_USER"))
+        val password = requireNotNull(System.getenv("ULTIMA_TEST_DATABASE_PASSWORD"))
+        val schema = "terminal_" + UUID.randomUUID().toString().replace("-", "")
+        Flyway.configure().dataSource(url, user, password).schemas(schema).defaultSchema(schema).load().migrate()
+        val store = PgStore(url + (if ('?' in url) "&" else "?") + "currentSchema=$schema", user, password)
+        val server = embeddedServer(Netty, port = 0, host = "127.0.0.1") { foundation(store) }.start()
+        try {
+            val connection =
+                ServerConnection("http://127.0.0.1:${server.engine.resolvedConnectors().first().port}", allowLoopbackHttp = true)
+            DesktopSyncTransport().use { transport ->
+                val line = Line(transport)
+                Client(line).use { first ->
+                    Client(transport).use { second ->
+                        val identities = IdentityService(store)
+                        assertTrue(first.sync.pair(connection, identities.bootstrap("Personal").code, "Desktop", true, false))
+                        val ticket = first.sync.createPairing()
+                        assertFalse(second.sync.pair(connection, ticket, "Laptop", true, false))
+                        first.sync.confirmPairing(first.sync.devices().second.single().id)
+                        assertTrue(second.sync.pair(connection, ticket, "Laptop", true, false))
+                        first.sync.refreshInbox()
+                        val self = requireNotNull(first.sync.status().account).deviceId
+                        val laptop = requireNotNull(second.sync.status().account).deviceId
+
+                        val host = Host()
+                        val nothing =
+                            object : TerminalHost {
+                                override suspend fun start() = error("unused")
+
+                                override suspend fun close(id: String) = Unit
+
+                                override suspend fun rename(id: String, title: String?) = Unit
+
+                                override val sessions = MutableStateFlow(emptyList<TerminalSession>())
+
+                                override fun io(id: String): TerminalIo? = null
+
+                                override suspend fun closeAll() = Unit
+                            }
+                        val source = DesktopTerminalSharing(host, first.sync, line) { 20 }
+                        val viewer = DesktopTerminalSharing(nothing, second.sync, transport) { 20 }
+                        val running = listOf(launch { source.run() }, launch { viewer.run() })
+                        until("both online") {
+                            listOf(source, viewer).all { it.status.value.relay == RelayState.ONLINE && it.status.value.typingAvailable }
+                        }
+                        assertEquals(listOf(TERMINAL_PROTOCOL_INPUT), line.asked)
+                        assertFailsWith<SyncFailure> { source.allowTyping("t1", true) }
+
+                        // Shared view-only: typing goes nowhere.
+                        source.shareWithAll("t1")
+                        until("listed") { viewer.status.value.remote.size == 1 }
+                        assertFalse(viewer.status.value.remote.single().input)
+                        assertFalse(source.status.value.shares.getValue("t1").typing)
+                        val io = viewer.view(viewer.status.value.remote.single())
+                        val watching = launch(Dispatchers.IO) { io.output.collect {} }
+                        until("watching") { source.status.value.shares.getValue("t1").viewers == 1 }
+                        io.input("rm -rf /\n".toByteArray())
+                        delay(300)
+                        assertEquals("", host.received)
+
+                        // Allowed: keys and a paste larger than one frame reach the session in order.
+                        source.allowTyping("t1", true)
+                        assertTrue(source.status.value.shares.getValue("t1").typing)
+                        until("viewer may type") { viewer.status.value.remote.singleOrNull()?.input == true }
+                        io.input("ls\n".toByteArray())
+                        val paste = String(CharArray(10_000) { 'a' + it % 26 })
+                        io.input(paste.toByteArray())
+                        until("typed") { host.received == "ls\n$paste" }
+                        io.resize(10, 10)
+                        assertEquals(80, host.session.cols)
+
+                        // The source checks for itself what a faulty relay might pass on: another
+                        // device, another source, a broken payload. A correct frame still works.
+                        val before = host.received
+                        line.inject(Input(self, "t1", "eA==", "stranger"))
+                        line.inject(Input("other-source", "t1", "eA==", laptop))
+                        line.inject(Input(self, "t1", "not base64", laptop))
+                        line.inject(Input(self, "t1", "", laptop))
+                        line.inject(Input(self, "t1", "eQ==", laptop))
+                        until("only the valid frame") { host.received == before + "y" }
+
+                        // Switched off: the viewer's tab returns to view-only and injected input
+                        // is dropped as well.
+                        source.allowTyping("t1", false)
+                        until("view-only again") { viewer.status.value.remote.singleOrNull()?.input == false }
+                        io.input("x".toByteArray())
+                        line.inject(Input(self, "t1", "eA==", laptop))
+                        delay(300)
+                        assertEquals(before + "y", host.received)
+
+                        // Not watching: neither the viewer sends nor the source accepts.
+                        source.allowTyping("t1", true)
+                        until("allowed again") { viewer.status.value.remote.singleOrNull()?.input == true }
+                        watching.cancelAndJoin()
+                        until("detached") { source.status.value.shares.getValue("t1").viewers == 0 }
+                        io.input("x".toByteArray())
+                        line.inject(Input(self, "t1", "eA==", laptop))
+                        delay(300)
+                        assertEquals(before + "y", host.received)
+
+                        // The end of the stream ends typing; the next stream starts view-only.
+                        line.cut()
+                        until("reconnected view-only") {
+                            source.status.value.relay == RelayState.ONLINE && source.status.value.shares["t1"]?.typing == false
+                        }
+                        until("viewer told") { viewer.status.value.remote.singleOrNull()?.input == false }
+
+                        // Stopping the share and closing the session end typing too.
+                        source.allowTyping("t1", true)
+                        source.stopSharing("t1")
+                        line.inject(Input(self, "t1", "eA==", laptop))
+                        until("withdrawn") { viewer.status.value.remote.isEmpty() }
+                        source.shareWithAll("t1")
+                        assertFalse(source.status.value.shares.getValue("t1").typing)
+                        source.allowTyping("t1", true)
+                        host.session = host.session.copy(running = false)
+                        until("closed") { source.status.value.shares.isEmpty() }
+                        line.inject(Input(self, "t1", "eA==", laptop))
+                        delay(300)
+                        assertEquals(before + "y", host.received)
+
+                        // An older server refuses protocol 2: the source connects again with 1,
+                        // sharing still works and typing cannot be allowed.
+                        host.session = host.session.copy(running = true)
+                        line.newest = TERMINAL_PROTOCOL
+                        line.asked.clear()
+                        line.cut()
+                        until("online on protocol 1") { source.status.value.relay == RelayState.ONLINE && line.asked.size >= 2 }
+                        assertEquals(listOf(TERMINAL_PROTOCOL_INPUT, TERMINAL_PROTOCOL), line.asked.take(2))
+                        assertFalse(source.status.value.typingAvailable)
+                        source.shareWithAll("t1")
+                        until("listed from protocol 1") { viewer.status.value.remote.size == 1 }
+                        assertFailsWith<SyncFailure> { source.allowTyping("t1", true) }
+                        assertFalse(viewer.status.value.remote.single().input)
                         running.forEach { it.cancelAndJoin() }
                     }
                 }

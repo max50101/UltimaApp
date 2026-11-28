@@ -198,8 +198,8 @@ internal class TerminalRelay(
                 connection.deviceId !in shared.recipients ||
                 connection.deviceId !in shared.viewers
         )
-            return send(connection, Failure("forbidden"))
-        if (!shared.withinRate(connection.deviceId, bytes, now())) return send(connection, Failure("limit_exceeded"))
+            return send(connection, Failure("input_refused"))
+        if (!shared.withinRate(connection.deviceId, bytes, now())) return send(connection, Failure("input_refused"))
         connections[frame.sourceDeviceId]?.let { send(it, frame.copy(viewerDeviceId = connection.deviceId)) }
     }
 

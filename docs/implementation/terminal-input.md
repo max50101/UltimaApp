@@ -1,6 +1,6 @@
 # Typing into a shared terminal from another device
 
-2026-11-26. Plan for ADR-033. Nothing in this file is implemented. It builds on view-only sharing ([terminals-architecture.md](terminals-architecture.md), [terminals-comfort.md](terminals-comfort.md)).
+2026-11-26. Plan for ADR-033. Steps 1 and 2 are implemented (see Done). It builds on view-only sharing ([terminals-architecture.md](terminals-architecture.md), [terminals-comfort.md](terminals-comfort.md)).
 
 ## What the user does
 
@@ -20,7 +20,7 @@ Additions to `:shared:protocol/Terminals.kt`; everything in protocol 1 stays.
 | `Input(sourceDeviceId, sessionId, data, viewerDeviceId = "")` | viewer → relay → source | Typed bytes, base64, at most 4 KiB. The relay fills `viewerDeviceId`. |
 
 - Negotiation: the client sends `ClientHello(2)`. A new relay answers `Hello(min(client, 2))`. An old relay answers `unsupported_protocol`; the client then connects again with `ClientHello(1)` and stays view-only, so sharing keeps working against an older server. A client sends `Input` and `input = true` only on a protocol 2 stream.
-- Relay rules for `Input`: the sender is an active device of the same account, a recipient of the session, attached to it now, and the session's last `Publish` had `input = true`. Anything else is dropped and answered with `Failure("forbidden")` without closing the stream. Data over 4 KiB is `invalid_frame`. At most 64 KiB per second per viewer and session; excess is dropped. Nothing is logged or stored.
+- Relay rules for `Input`: the sender is an active device of the same account, a recipient of the session, attached to it now, and the session's last `Publish` had `input = true`. Anything else is dropped and answered with `Failure("input_refused")` without closing the stream. Data over 4 KiB is `invalid_frame`. At most 64 KiB per second per viewer and session; excess is dropped and also answered with `input_refused`. Nothing is logged or stored.
 - The relay never forwards `Input` to anyone but the source of that session.
 
 ## Source rules (`DesktopTerminalSharing`)
@@ -69,8 +69,28 @@ Each step is implemented, tested and reported before the next.
   - detaching, being cut off for a resync, leaving the recipients and revocation remove the viewer's rate state with its attach.
 - Credentials are not revalidated on every keystroke: `Attach` and `Publish` revalidate, revocation drops the stream at once through the existing hook, and the relay revalidates open streams every minute.
 
-Deviation: the plan said a forbidden `Input` is dropped "without closing the stream"; it is, and the viewer receives `Failure("forbidden")`, which the step 2 client must ignore while the directory catches up.
+Deviation: the plan said a forbidden `Input` is dropped "without closing the stream"; it is, and the viewer receives `Failure("forbidden")`, which the step 2 client must ignore while the directory catches up (replaced by `input_refused` in step 2).
 
 Tests: `TerminalRelayTest` (attached recipient types, the relay names the typist; view-only share, not attached, other account, unknown session and the source itself are refused; empty, oversized and malformed payloads; the rate limit and the next second; detach, turning typing off and revocation end it; a protocol 1 device can neither allow nor type nor see the flag). `TerminalStreamTest` (through the real route: protocol 2 handshake, a protocol 1 viewer stays view-only, typed bytes reach the source with the typist's ID, nothing typed appears in the logs; version 3 is refused). `TerminalFrameTest` (round-trip of the new frame and flags; a protocol 1 `Publish` decodes as view-only).
 
 Checks: `./release-checks.sh clients` passes; `python3 backend/scripts/test-postgres.py --clients`: 55 server and 76 client storage tests, none skipped. `test-restore.py` was not run: nothing it covers changed.
+
+Changed in step 2: refused typing (not allowed, not attached, over the rate) is answered with `Failure("input_refused")` instead of `forbidden` and `limit_exceeded`. Those two codes already mean "a recipient is gone" and "the sharing limit was reached" to the source and show a notice; a refused keystroke must not.
+
+### Step 2, source and viewer (2026-11-28)
+
+- Domain (`Terminals.kt`): `RemoteTerminal.input`, `TerminalShare.typing`, `TerminalSharingStatus.typingAvailable` (the current stream is protocol 2), and `TerminalSharing.allowTyping(id, allowed)`. All new fields default to false.
+- Transport: `terminalStream` takes the protocol to send in the hello; the default stays 1.
+- `DesktopTerminalSharing`, source side:
+  - asks for protocol 2; when the server answers `unsupported_protocol` it connects again at once with protocol 1 and stays view-only for that credential;
+  - `allowTyping` republishes the session with the flag; it fails for a session that is not shared and, when turning typing on, while the stream does not carry typing;
+  - a typed frame is written to the local session, like local keys, only if the share allows typing, the frame names this device as source, and the typing device is a recipient attached now; a broken or empty payload is dropped. Everything else is dropped silently. The write happens under the same lock as `allowTyping`, so once typing is turned off no more bytes arrive;
+  - a new share, the end of the stream, stopping the share and closing the session all end typing; after a reconnect sessions are published view-only.
+- Viewer side: `view(remote).input` sends typed bytes in frames of at most 4 KiB, only while its output is collected, the stream is protocol 2 and the directory lists the session with `input = true`; otherwise it does nothing. `resize` still does nothing.
+- `input_refused` is ignored by the client: it leaves the notice as it was.
+
+The device setting for new terminals is left for step 4: it is a call to `allowTyping` right after sharing.
+
+Tests: `TerminalSharingTest.aViewerTypesOnlyWhileTheSourceAllowsItAndTheSourceChecksForItself`, two clients against the real relay on PostgreSQL. View-only share: nothing typed arrives. Allowed: keys and a 10 000-byte paste arrive in order; resize does nothing. Frames a faulty relay could pass on (another typist, another source, broken and empty payloads) are dropped by the source. Turning typing off, detaching, the end of the stream, stopping the share and closing the session each stop typing. An older server: the client asks for 2, then 1, shares view-only and cannot allow typing. A mutation that removes the source-side check makes this test fail. The relay test now expects `input_refused`.
+
+Checks: `./release-checks.sh clients` passes; `python3 backend/scripts/test-postgres.py --clients`: 55 server and 77 client storage tests, none skipped.

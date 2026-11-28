@@ -479,6 +479,7 @@ class DesktopSyncTransport(
     override suspend fun terminalStream(
         connection: ServerConnection,
         token: String,
+        protocol: Int,
         session: suspend (TerminalStream) -> Unit,
     ) {
         val (origin, client) = client(connection)
@@ -489,7 +490,7 @@ class DesktopSyncTransport(
                 { bearerAuth(token) },
             ) {
                 opened = true
-                send(Frame.Text(TerminalFrame.ClientHello(TERMINAL_PROTOCOL).encode()))
+                send(Frame.Text(TerminalFrame.ClientHello(protocol).encode()))
                 val socket = this
                 coroutineScope {
                     val frames = Channel<TerminalFrame>(Channel.BUFFERED)

@@ -202,13 +202,14 @@ interface SyncTransport {
         throw TransportFailure(501, "join_unavailable")
 
     /**
-     * Opens the terminal stream, sends the protocol hello and runs [session] on it. Returns when
-     * either side closes. Throws [TransportFailure] 404 when the server has no such endpoint and
-     * 401 when it refuses the credential.
+     * Opens the terminal stream, sends the protocol hello with [protocol] and runs [session] on
+     * it. Returns when either side closes. Throws [TransportFailure] 404 when the server has no
+     * such endpoint and 401 when it refuses the credential.
      */
     suspend fun terminalStream(
         connection: ServerConnection,
         token: String,
+        protocol: Int = TERMINAL_PROTOCOL,
         session: suspend (TerminalStream) -> Unit,
     ): Unit = throw TransportFailure(404, "terminals_unavailable")
 }

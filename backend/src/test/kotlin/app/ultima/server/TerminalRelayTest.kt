@@ -111,7 +111,7 @@ class TerminalRelayTest {
         assertEquals(listOf<TerminalFrame>(Directory(listOf(TerminalSource(source.id, "Desktop", "one", "Terminal 1", 80, 24)))), l.frames())
         relay.handle(l, Attach(source.id, "one"))
         relay.handle(l, Input(source.id, "one", keys))
-        assertEquals(listOf<TerminalFrame>(Failure("forbidden")), l.frames())
+        assertEquals(listOf<TerminalFrame>(Failure("input_refused")), l.frames())
         assertTrue(typed().isEmpty())
 
         relay.handle(s, Publish("one", "Terminal 1", 80, 24, listOf(laptop.id, tablet.id), input = true))
@@ -131,10 +131,10 @@ class TerminalRelayTest {
         relay.handle(x, Input(source.id, "one", keys))
         relay.handle(l, Input(source.id, "two", keys))
         relay.handle(s, Input(source.id, "one", keys))
-        assertEquals(listOf<TerminalFrame>(Failure("forbidden")), t.frames())
-        assertEquals(listOf<TerminalFrame>(Failure("forbidden")), x.frames())
-        assertEquals(listOf<TerminalFrame>(Failure("forbidden")), l.frames())
-        assertEquals(listOf(Failure("forbidden")), s.frames().filterIsInstance<Failure>())
+        assertEquals(listOf<TerminalFrame>(Failure("input_refused")), t.frames())
+        assertEquals(listOf<TerminalFrame>(Failure("input_refused")), x.frames())
+        assertEquals(listOf<TerminalFrame>(Failure("input_refused")), l.frames())
+        assertEquals(listOf(Failure("input_refused")), s.frames().filterIsInstance<Failure>())
 
         // Size: empty, over 4 KiB and not base64 are malformed.
         for (bad in listOf("", data(TERMINAL_INPUT_MAX_BYTES + 1), "abc"))
@@ -147,7 +147,7 @@ class TerminalRelayTest {
             relay.handle(l, Input(source.id, "one", data(TERMINAL_INPUT_MAX_BYTES)))
         }
         relay.handle(l, Input(source.id, "one", keys))
-        assertEquals(listOf<TerminalFrame>(Failure("limit_exceeded")), l.frames())
+        assertEquals(listOf<TerminalFrame>(Failure("input_refused")), l.frames())
         assertEquals(TERMINAL_INPUT_BYTES_PER_SECOND / TERMINAL_INPUT_MAX_BYTES, typed().size)
         clock += 1_000
         relay.handle(l, Input(source.id, "one", keys))
@@ -156,12 +156,12 @@ class TerminalRelayTest {
         // Detaching ends typing, and so does the source turning it off.
         relay.handle(l, Detach(source.id, "one"))
         relay.handle(l, Input(source.id, "one", keys))
-        assertEquals(listOf<TerminalFrame>(Failure("forbidden")), l.frames())
+        assertEquals(listOf<TerminalFrame>(Failure("input_refused")), l.frames())
         relay.handle(l, Attach(source.id, "one"))
         relay.handle(s, Publish("one", "Terminal 1", 80, 24, listOf(laptop.id, tablet.id)))
         l.frames()
         relay.handle(l, Input(source.id, "one", keys))
-        assertEquals(listOf<TerminalFrame>(Failure("forbidden")), l.frames())
+        assertEquals(listOf<TerminalFrame>(Failure("input_refused")), l.frames())
         assertTrue(typed().isEmpty())
 
         // Revocation of the typing device removes it as a recipient.

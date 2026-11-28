@@ -83,7 +83,10 @@ enum class RelayState {
     UNSUPPORTED,
 }
 
-/** A session another device of the account shares with this one; it can only be watched. */
+/**
+ * A session another device of the account shares with this one. It can be watched; it accepts
+ * typing from this device only while [input] is true (ADR-033).
+ */
 data class RemoteTerminal(
     val sourceDeviceId: String,
     val sourceName: String,
@@ -91,10 +94,14 @@ data class RemoteTerminal(
     val title: String,
     val cols: Int,
     val rows: Int,
+    val input: Boolean = false,
 )
 
-/** One shared session: the devices it was shared with and how many of them are watching now. */
-data class TerminalShare(val recipients: List<String>, val viewers: Int)
+/**
+ * One shared session: the devices it was shared with, how many of them are watching now, and
+ * whether they may type into it.
+ */
+data class TerminalShare(val recipients: List<String>, val viewers: Int, val typing: Boolean = false)
 
 data class TerminalSharingStatus(
     val linked: Boolean = false,
@@ -109,6 +116,8 @@ data class TerminalSharingStatus(
      * is lost and for a short time after it returns, so a watched terminal does not disappear.
      */
     val remote: List<RemoteTerminal> = emptyList(),
+    /** The current server stream carries typing; false while offline or on an older server. */
+    val typingAvailable: Boolean = false,
 )
 
 /**
@@ -135,8 +144,16 @@ interface TerminalSharing {
     suspend fun stopSharing(id: String)
 
     /**
-     * Read-only access to a remote session. Collecting [TerminalIo.output] starts watching and
-     * cancelling it stops; typing and resizing do nothing. Nothing received is stored.
+     * Lets the recipients of a shared session type into it, or stops them at once. Off for every
+     * new share; also ends with the share, the session and the server stream. Throws
+     * [SyncFailure] when the session is not shared or the server does not carry typing.
+     */
+    suspend fun allowTyping(id: String, allowed: Boolean)
+
+    /**
+     * Access to a remote session. Collecting [TerminalIo.output] starts watching and cancelling it
+     * stops. [TerminalIo.input] reaches the source only while watching and while the session
+     * accepts typing, and does nothing otherwise; resizing does nothing. Nothing is stored.
      */
     fun view(remote: RemoteTerminal): TerminalIo
 }

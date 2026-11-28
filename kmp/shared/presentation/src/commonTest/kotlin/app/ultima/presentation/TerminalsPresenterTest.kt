@@ -109,6 +109,8 @@ class TerminalsPresenterTest {
             state.update { it.copy(shares = it.shares - id) }
         }
 
+        override suspend fun allowTyping(id: String, allowed: Boolean) = error("unused")
+
         override fun view(remote: RemoteTerminal) = error("unused")
     }
 

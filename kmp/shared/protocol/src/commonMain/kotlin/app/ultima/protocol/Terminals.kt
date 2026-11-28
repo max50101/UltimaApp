@@ -172,7 +172,10 @@ sealed interface TerminalFrame {
     data class Closed(val sourceDeviceId: String, val sessionId: String, val reason: String) :
         TerminalFrame
 
-    /** `unsupported_protocol`, `limit_exceeded`, `forbidden` or `invalid_frame`. */
+    /**
+     * `unsupported_protocol`, `limit_exceeded`, `forbidden` or `invalid_frame`; protocol 2 adds
+     * `input_refused` for typed bytes that were not passed on, so the stream stays open.
+     */
     @Serializable @SerialName("failure") data class Failure(val code: String) : TerminalFrame
 }
 
