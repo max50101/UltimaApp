@@ -159,6 +159,7 @@ Recorded at the owner's request; nothing here is designed or implemented yet. Ea
 
 - **Problem:** the device key is kept only by `LinuxCredentials` (Secret Service through `secret-tool`). On a Mac nothing keeps it, so after every start the Mac is offline and has to join again (ADR-034 makes that possible, with an Allow each time).
 - **Wanted:** a `CredentialStore` for macOS on the Keychain, chosen at start by platform, with the same rule as on Linux: no plaintext fallback.
+- **Plan:** [mac-keychain.md](mac-keychain.md) (2026-11-29, ADR-036, proposed): the system `security` tool with the secret on standard input; step 1 is a check on the Mac.
 - **To decide with evidence on a Mac:** how to reach the Keychain from the JVM without putting the secret on a command line (the `security` tool takes the password as an argument, visible to other processes); a small native bridge or an existing library, with the dependency justified; behaviour when the Keychain is locked or access is denied; how the unsigned test bundle is treated by Keychain access prompts.
 
 ### H3. Focus on macOS: websites only

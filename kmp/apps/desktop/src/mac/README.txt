@@ -14,10 +14,12 @@ graphics runtime, for Apple silicon and Intel Macs. It needs Java 21 or newer.
 Data is stored in ~/.local/share/ultima.
 
 What works on macOS: tasks, time tracking, pairing and sync, shared inbox and
-files, terminals and terminal sharing.
-What does not: focus blocking, reminder notifications, saving the sign-in in
-the keychain (choose "this session only" when pairing; you pair again after a
-restart), and open at login. These are Linux-only and show as unavailable.
+files, terminals and terminal sharing. The sign-in is kept in your login
+Keychain (item "Ultima"), so the Mac is connected again after a restart; macOS
+may ask you to unlock the Keychain. If the Keychain cannot be used, choose
+"this session only" when pairing.
+What does not: focus blocking, reminder notifications and open at login. These
+are Linux-only and show as unavailable.
 
 Third-party software and its licences are listed in licenses/THIRD-PARTY-NOTICES.txt.
 

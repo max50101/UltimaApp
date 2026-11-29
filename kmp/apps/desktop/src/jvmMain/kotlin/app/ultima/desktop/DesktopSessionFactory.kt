@@ -64,7 +64,7 @@ internal class DesktopSessionFactory : WorkspaceSessionFactory {
                 database,
                 dispatcher,
                 resources.transport,
-                LinuxCredentials(),
+                desktopCredentials(),
                 System::currentTimeMillis,
                 clock,
                 joinRandom = { size -> ByteArray(size).also(java.security.SecureRandom()::nextBytes) },

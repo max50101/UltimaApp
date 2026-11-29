@@ -27,7 +27,7 @@ Minimum: x86-64, an Ubuntu 24.04-based distribution (the package depends on that
 | --- | --- | --- | --- |
 | Tasks, time, sync, inbox, files | Any graphical session | — | Tested on Pantheon/X11; Wayland and GNOME untested |
 | Reminders | `notify-send`, `gdbus` and a notification service | "Notifications unavailable in this session"; tasks and time keep working | Tested on Pantheon/X11 |
-| Keeping the device signed in | `secret-tool` and an unlocked Secret Service keyring | The credential is not stored; never written to a plain file | Present case tested; absent case covered by tests only |
+| Keeping the device signed in | Linux: `secret-tool` and an unlocked Secret Service keyring. macOS: the login Keychain through `/usr/bin/security` (ADR-036) | The credential is not stored; never written to a plain file | Linux: present case tested; absent case covered by tests only. macOS: covered by tests with a stand-in tool only, not run on a Mac |
 | Focus: close Steam | X11 session; Ultima running on the host; native or Flatpak Steam | "Steam protection unavailable", activation stays off | Flatpak Steam tested live; native Steam covered by fixture tests only |
 | Focus: close Steam on Wayland | — | Unavailable | Not supported: no Wayland run exists yet |
 | Focus: Snap Steam | — | Not detected, never closed | Not supported |
@@ -36,7 +36,7 @@ Minimum: x86-64, an Ubuntu 24.04-based distribution (the package depends on that
 | Open at login | Installed from the deb package | Checkbox disabled | Entry writing tested; a real login not yet run |
 | Server on the LAN | Docker with Compose, see [operations](backend/OPERATIONS.md) | — | Rehearsed on one host; second machine not yet run |
 
-**macOS (test only, not a supported platform):** `./gradlew :apps:desktop:macBundle` builds `kmp/apps/desktop/build/mac/ultima-mac-0.1.0.zip` on Linux, a bundle for Apple silicon and Intel Macs that needs Java 21 on the Mac; a real installer needs a Mac (`./gradlew :apps:desktop:packageDmg`). Tasks, time, sync, inbox and terminals are expected to work; focus, reminder notifications, keychain sign-in and open at login are Linux-only. Neither has been run on a Mac yet.
+**macOS (test only, not a supported platform):** `./gradlew :apps:desktop:macBundle` builds `kmp/apps/desktop/build/mac/ultima-mac-0.1.0.zip` on Linux, a bundle for Apple silicon and Intel Macs that needs Java 21 on the Mac; a real installer needs a Mac (`./gradlew :apps:desktop:packageDmg`). Tasks, time, sync, inbox, terminals and keeping the sign-in in the Keychain are expected to work; focus, reminder notifications and open at login are Linux-only. Neither has been run on a Mac yet.
 
 Focus is a voluntary aid: the device owner can always stop Ultima, and a short moment between starting Steam and its close remains.
 
@@ -115,7 +115,7 @@ Create the first account on the server, using its configured database environmen
 backend/build/install/server/bin/server bootstrap "Personal"
 ```
 
-With the LAN profile the command also prints a connection link; for the first device, open **Devices**, paste it into **Connection link** and press **Connect**. Without a link (plain development server), choose **Advanced: enter details manually** and enter the server URL, the certificate fingerprint and the five-minute, one-use code. For every further device, choose **Add a device** on a connected device, **Copy link**, and paste it into **Connection link** on the new device: the link carries the address, fingerprint and code. Press **Connect** there, then **Allow** on the first device when it asks; the new device finishes by itself. The link works once, expires after five minutes and must be sent privately. Credentials use the Linux keyring when available, or an explicitly selected session-only fallback.
+With the LAN profile the command also prints a connection link; for the first device, open **Devices**, paste it into **Connection link** and press **Connect**. Without a link (plain development server), choose **Advanced: enter details manually** and enter the server URL, the certificate fingerprint and the five-minute, one-use code. For every further device, choose **Add a device** on a connected device, **Copy link**, and paste it into **Connection link** on the new device: the link carries the address, fingerprint and code. Press **Connect** there, then **Allow** on the first device when it asks; the new device finishes by itself. The link works once, expires after five minutes and must be sent privately. Credentials use the Linux keyring or the macOS Keychain when available, or an explicitly selected session-only fallback.
 
 If no paired device remains, read the account UUID on the locked desktop screen and run this local administrative command on the server:
 
