@@ -22,6 +22,9 @@ Blocking by IP was not pursued: the addresses are shared and change. Hosts-file 
 
 ## Limits
 
+macOS uses the same script through `networksetup`; see [mac-focus.md](mac-focus.md) (ADR-037).
+
+
 - Covers browsers that follow the system proxy setting. Other applications, a browser with its own proxy configuration, a VPN and other devices are not covered.
 - Unavailable when a proxy is already configured; Ultima never changes or removes a user's proxy.
 - Offered only on GNOME or Pantheon sessions outside Flatpak/Snap.

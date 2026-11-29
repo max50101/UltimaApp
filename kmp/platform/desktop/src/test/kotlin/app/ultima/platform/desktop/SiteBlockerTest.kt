@@ -37,7 +37,7 @@ class SiteBlockerTest {
     }
 
     private fun blocker(settings: Settings, desktop: String = "Pantheon", time: () -> Long = { 0 }) =
-        LinuxSiteBlocker(settings, desktop, false, time)
+        SiteBlocker(settings, gnomeSession(desktop, false), SiteBlockerTexts.LINUX, time)
 
     @Test
     fun blocksTwitchDomainsThroughTheProxySettingAndRestoresItOnRelease() {
@@ -129,5 +129,35 @@ class SiteBlockerTest {
         assertEquals(ProxySetting("none", ""), settings.value)
         settings.value = ProxySetting("manual", "")
         assertFalse(enforcer.apply(setOf("steam", "twitch")).available)
+    }
+
+    @Test
+    fun aDeviceThatBlocksWebsitesOnlyIgnoresApplicationsAndNeedsAWebsiteToProtect() = runBlocking {
+        val settings = Settings()
+        val apps = Apps()
+        val enforcer = DesktopFocusEnforcer(apps, blocker(settings), sitesOnly = true)
+        val capability = enforcer.capability()
+        assertTrue(capability.available && capability.websites)
+        assertFalse(capability.closesApplications)
+        assertTrue("does not close applications" in capability.message)
+        // A rule shared from a device that closes Steam: the websites are blocked here.
+        val both = enforcer.apply(setOf("steam", "twitch", "site:example.com"))
+        assertTrue(both.available)
+        assertEquals(2, both.keptClosed)
+        assertTrue("Applications are not closed" in both.message)
+        assertEquals("auto", settings.value?.mode)
+        assertTrue(apps.applied.isEmpty())
+        assertFalse("Applications" in enforcer.apply(setOf("twitch")).message)
+        // Nothing this device can block: never reported as protected, and the block is removed.
+        val appsOnly = enforcer.apply(setOf("steam"))
+        assertFalse(appsOnly.available)
+        assertEquals(ProxySetting("none", ""), settings.value)
+        assertFalse(enforcer.gameRunning(setOf("steam")))
+        // A proxy of the user makes the device say why, in the capability too.
+        settings.value = ProxySetting("manual", "")
+        assertFalse(enforcer.capability().available)
+        assertTrue("already configured" in enforcer.capability().message)
+        // The Linux path still reports that it closes applications.
+        assertTrue(DesktopFocusEnforcer(apps, blocker(Settings())).capability().closesApplications)
     }
 }

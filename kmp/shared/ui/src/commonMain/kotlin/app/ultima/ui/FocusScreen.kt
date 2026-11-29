@@ -21,7 +21,9 @@ fun FocusScreen(state: FocusState, onIntent: (FocusIntent) -> Unit) {
     var draft by remember(state.policy) { mutableStateOf(state.policy) }
     var confirmation by remember { mutableStateOf<FocusIntent?>(null) }
     val editable = !state.policy.enabled && !state.busy
-    val closesSteam = "steam" in state.policy.appIds
+    // A device that blocks websites only (ADR-037) never closes Steam, whatever the rule names.
+    val closesApps = state.capability.closesApplications
+    val closesSteam = closesApps && "steam" in state.policy.appIds
     val blocksSites = state.policy.appIds.any { it != "steam" }
     val statusTitle =
         when {
@@ -29,9 +31,10 @@ fun FocusScreen(state: FocusState, onIntent: (FocusIntent) -> Unit) {
                 "Protection unavailable"
             !state.policy.enabled -> "Focus is off"
             state.decision.block && state.enforcement.held -> "Waiting for the game to end"
-            state.decision.block && state.enforcement.keptClosed == 0 -> "Closing Steam"
+            state.decision.block && state.enforcement.keptClosed == 0 && closesApps -> "Closing Steam"
             state.decision.block -> "Selected distractions are blocked"
-            else -> "Selected apps released"
+            closesApps -> "Selected apps released"
+            else -> "Selected websites released"
         }
     ScreenSurface {
         Column(
@@ -64,7 +67,10 @@ fun FocusScreen(state: FocusState, onIntent: (FocusIntent) -> Unit) {
                             confirmation = FocusIntent.RemoveTask(it)
                         }
                         ScreenNote(
-                            "While the rule is unfinished, Ultima closes Steam and closes it again whenever it is started. Steam is not closed while a game started from it is running; it is closed when the game ends. Other users' processes and Snap are not covered. Ultima must stay open; a short moment between start and close remains. Selected websites are blocked through your desktop proxy setting in browsers that follow it."
+                            if (closesApps)
+                                "While the rule is unfinished, Ultima closes Steam and closes it again whenever it is started. Steam is not closed while a game started from it is running; it is closed when the game ends. Other users' processes and Snap are not covered. Ultima must stay open; a short moment between start and close remains. Selected websites are blocked through your desktop proxy setting in browsers that follow it."
+                            else
+                                "While the rule is unfinished, selected websites are blocked through the system proxy setting in browsers that follow it. This device does not close applications. If Ultima is closed while blocking, the block stays until Ultima is opened again."
                         )
                     }
                 },
@@ -90,7 +96,10 @@ fun FocusScreen(state: FocusState, onIntent: (FocusIntent) -> Unit) {
                         state.lastClosed?.let { ScreenNote("Steam was last closed at $it.") }
                         ScreenNote(state.capability.message)
                         ScreenCallout(
-                            "Focus runs on this device. Remote task changes apply after sync; keep Ultima open so Steam stays closed."
+                            if (closesApps)
+                                "Focus runs on this device. Remote task changes apply after sync; keep Ultima open so Steam stays closed."
+                            else
+                                "Focus runs on this device. Remote task changes apply after sync; keep Ultima open so the block is removed on release."
                         )
                         state.error?.let {
                             Text(
@@ -143,7 +152,10 @@ fun FocusScreen(state: FocusState, onIntent: (FocusIntent) -> Unit) {
                         if (state.policy.enabled) {
                             ScreenNote(state.decision.reason)
                             ScreenNote(
-                                "Task set is fixed while active. Reopening a completed task can close Steam again. Deletion does not count as completion."
+                                if (closesApps)
+                                    "Task set is fixed while active. Reopening a completed task can close Steam again. Deletion does not count as completion."
+                                else
+                                    "Task set is fixed while active. Reopening a completed task can block the websites again. Deletion does not count as completion."
                             )
                         }
                     }
@@ -161,7 +173,7 @@ fun FocusScreen(state: FocusState, onIntent: (FocusIntent) -> Unit) {
                                 if (closesSteam) "Activate focus and close Steam?"
                                 else "Activate focus?"
                             is FocusIntent.RemoveTask -> "Remove this task from focus?"
-                            else -> "Release selected apps?"
+                            else -> if (closesApps) "Release selected apps?" else "Release selected websites?"
                         }
                     )
                 },
@@ -174,8 +186,13 @@ fun FocusScreen(state: FocusState, onIntent: (FocusIntent) -> Unit) {
                                         .takeIf { blocksSites },
                                 )
                                 .joinToString(" ")
-                        else
+                                .ifEmpty {
+                                    "This device blocks websites only and this rule names none, so nothing will be blocked here."
+                                }
+                        else if (closesApps)
                             "This explicit change is recorded locally. Ultima stops closing Steam; nothing is reopened. Override lasts until midnight in the configured timezone; disabling stops future enforcement."
+                        else
+                            "This explicit change is recorded locally. Ultima removes the website block. Override lasts until midnight in the configured timezone; disabling stops future enforcement."
                     )
                 },
                 confirmButton = {

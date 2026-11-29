@@ -166,6 +166,7 @@ Recorded at the owner's request; nothing here is designed or implemented yet. Ea
 
 - **Owner decision:** on the Mac, focus blocks websites by domain; closing applications (ADR-027) is not offered there.
 - **Linux today (ADR-029):** the user's system proxy is set to an auto-config script that sends the chosen domains to a dead local proxy; it covers browsers that follow the system proxy.
+- **Plan:** [mac-focus.md](mac-focus.md) (2026-11-29, ADR-037, proposed): the same auto-config script through `networksetup` on every active network service; step 1 is a check on the Mac.
 - **To decide with evidence on a Mac:** whether the same approach works there (`networksetup -setautoproxyurl` per network service), whether it needs administrator rights, whether a `data:` or `file://` script is accepted, which browsers follow it; how to restore the previous setting after a crash; what the Focus screen shows on a Mac instead of the application list.
 
 ### H4. Task board: drag and drop does not work (bug)

@@ -342,6 +342,48 @@ class FocusScreenTest {
         }
 
     @org.junit.Test(timeout = 30000)
+    fun aDeviceThatBlocksWebsitesOnlyNeverSpeaksOfClosingSteam() =
+        runDesktopComposeUiTest(width = 900, height = 900) {
+            setContent {
+                MaterialTheme {
+                    Surface {
+                        FocusScreen(
+                            FocusState(
+                                policy =
+                                    FocusPolicy(
+                                        enabled = true,
+                                        tasksEnabled = false,
+                                        appIds = setOf("steam", "twitch"),
+                                    ),
+                                capability =
+                                    FocusCapability(
+                                        true,
+                                        emptyList(),
+                                        "Websites only",
+                                        websites = true,
+                                        closesApplications = false,
+                                    ),
+                                decision = FocusDecision(true, false, false, "Unfinished"),
+                                enforcement = FocusEnforcement(true, 0, "Websites are blocked."),
+                                loading = false,
+                            ),
+                            {},
+                        )
+                    }
+                }
+            }
+            onNodeWithText("Selected distractions are blocked").assertIsDisplayed()
+            onNodeWithText("This device does not close applications", substring = true)
+                .assertExists()
+            onAllNodesWithText("Steam", substring = true, ignoreCase = true).assertCountEquals(0)
+            onAllNodesWithText("selected apps", substring = true, ignoreCase = true)
+                .assertCountEquals(0)
+            // Disabling describes what happens here: the website block is removed.
+            onNodeWithText("Disable focus").performClick()
+            onNodeWithText("Ultima removes the website block", substring = true).assertExists()
+        }
+
+    @org.junit.Test(timeout = 30000)
     fun summaryFollowsTheConditionsBeingEdited() =
         runDesktopComposeUiTest(width = 1440, height = 1000) {
             setContent { FocusScreen(FocusState(loading = false), {}) }

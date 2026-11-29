@@ -124,12 +124,16 @@ data class FocusApplication(
     val detail: String,
 )
 
-/** [websites] is true when user-entered website targets can be blocked on this device. */
+/**
+ * [websites] is true when user-entered website targets can be blocked on this device.
+ * [closesApplications] is false on a device that blocks websites only.
+ */
 data class FocusCapability(
     val available: Boolean,
     val applications: List<FocusApplication>,
     val message: String,
     val websites: Boolean = false,
+    val closesApplications: Boolean = true,
 )
 
 /**
