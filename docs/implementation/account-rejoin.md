@@ -157,3 +157,6 @@ Still not tested: a rejoin approved by a third device while the device itself is
 
 Checks: `./release-checks.sh clients` passes; `python3 backend/scripts/test-postgres.py --clients`: 58 server and 81 client storage tests, none skipped.
 
+### Acceptance status (2026-11-30)
+
+Step 5 was not reported by the owner yet. The Mac now keeps its key (ADR-036), so the steps changed: see list 1 in [M6D-B4.md](M6D-B4.md).

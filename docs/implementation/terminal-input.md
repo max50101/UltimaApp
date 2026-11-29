@@ -189,3 +189,6 @@ Server: LAN profile rebuilt from `3dbc21b` on 2026-11-28; `/health` answers. Bot
 8. **Log.** In Settings → Features on the PC, "Typing from other devices" lists the periods with times, device and bytes; no line contains a typed command.
 9. **New terminals.** Turn on "Share new terminals" and "Also allow typing"; a new terminal is shared with typing on at once.
 
+### Owner report (2026-11-30)
+
+The owner reported that this works between the PC and the Mac. The points of the acceptance list were not recorded one by one; see [M6D-B4.md](M6D-B4.md).

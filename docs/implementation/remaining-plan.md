@@ -72,7 +72,7 @@ Collect the checks named in the ROADMAP release list into CI or a documented scr
 
 ### B4. Physical and accessibility acceptance
 
-Two physical PCs: tasks, timer handoff, reminders, text, files, grants and revocation. Native file dialogs. Keyring present and absent. Screen reader and keyboard-only pass over the critical flows. **Exit:** results table in a new `M6D.md`.
+Two physical PCs: tasks, timer handoff, reminders, text, files, grants and revocation. Native file dialogs. Keyring present and absent. Screen reader and keyboard-only pass over the critical flows. **Exit:** results table in a new `M6D.md`. Status 2026-11-30: results so far and the checklist for the rest are in [M6D-B4.md](M6D-B4.md).
 
 ### B5. Close the M0 gates that affect what is advertised
 
@@ -86,14 +86,14 @@ Pin minimum distribution and session versions. Assess Wayland and Snap for the n
 
 ### C1. Decisions (owner; can happen now)
 
-1. Approve or change the v3 visual direction.
+1. Approve or change the v3 visual direction. **Approved:** the owner reported on 2026-11-30 that the v3 look in the running application is accepted.
 2. Settle the destination list. Production has Today, Tasks, Time, Focus, Shared inbox, Reminders, Devices (server), Settings. The prototype has no Reminders and merges server into Devices, and adds Terminals.
 
 ### C2. Port v3 to Compose
 
 Tokens into `WorkspaceTheme.kt`; sidebar tiles and selected state in `WorkspaceNavigation.kt`; grouped surfaces in `ScreenComponents.kt`; then screen by screen. Presentation contracts do not change. Existing UI tests are updated, not deleted. Dark theme stays out.
 
-Status 2026-11-23: done for every desktop screen. What each screen took from the prototype and where it deliberately differs is recorded in `docs/design/DESIGN.md`. Not checked in the running application yet; only in test screenshots.
+Status 2026-11-23: done for every desktop screen. What each screen took from the prototype and where it deliberately differs is recorded in `docs/design/DESIGN.md`. Accepted by the owner in the running application on 2026-11-30.
 
 ### C3. Settings redesign with per-device feature visibility
 
@@ -173,14 +173,15 @@ Recorded at the owner's request; nothing here is designed or implemented yet. Ea
 
 - **Report (owner):** dragging tasks on the board does not work.
 - **Known from the code:** a card moves only by a press-and-hold on its drag handle (`detectDragGesturesAfterLongPress` in `TaskCard.kt`, tagged `drag-<id>`, described as "Hold to drag … Move controls are in Actions"); the UI test drives that handle. A plain mouse drag of the card or of the handle without holding does nothing.
-- **Next:** reproduce with the owner's steps (which platform, where the drag starts, hold or not), then decide whether this is a defect in the hold path or the expectation of an immediate mouse drag on desktop; regression test for the confirmed case.
+- **Closed 2026-11-30:** commit `95d12f5` (2026-11-28) lets a card be dragged after a hold or at once by its handle; the owner reported on 2026-11-30 that dragging works.
+- **Next (as recorded before the fix):** reproduce with the owner's steps (which platform, where the drag starts, hold or not), then decide whether this is a defect in the hold path or the expectation of an immediate mouse drag on desktop; regression test for the confirmed case.
 
 ## Decisions needed from the owner
 
 | # | Decision | Blocks |
 |---|---|---|
 | 1 | Create the git repository and remote | B0 and everything that needs CI |
-| 2 | Approve the v3 design | C2 |
+| 2 | Approve the v3 design (approved 2026-11-30) | C2 |
 | 3 | Final destination list (Reminders, Devices/Server) | C2, C3 |
 | 4 | Linux package format(s) | B1 |
 | 5 | Supported distributions and sessions | B5 |

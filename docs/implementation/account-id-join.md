@@ -229,3 +229,7 @@ Deviations from the plan:
 Tests: `ServerPresenterTest` (found server, mistyped ID never sent, waiting, code, allowed, declined, failed, nothing found, cancel; connected side lists only open requests and allows or declines them), `ServerUiTest` (join form with the found server and the required consent, the code on the new device, Allow disabled until the code is shown and compared, Account ID with Copy), `AccountJoinFlowTest` now also asserts the account number on both devices against the real server. `./release-checks.sh clients` passes; `python3 backend/scripts/test-postgres.py --clients`: 52 server and 76 client storage tests, none skipped.
 
 Not verified: the flow between this PC and the Mac in the running application (step 8).
+
+### Owner report (2026-11-30)
+
+The owner reported that this works between the PC and the Mac. The points of the acceptance list were not recorded one by one; see [M6D-B4.md](M6D-B4.md).

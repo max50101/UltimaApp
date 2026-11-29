@@ -1,6 +1,6 @@
 # Shared inbox: tabs and attachments
 
-2026-11-28. Plan for item H1 of [remaining-plan.md](remaining-plan.md). Steps 1 to 4 are implemented, see Done. Steps 2 to 4 (a file attached to a message) follow ADR-035; the owner said to go on with all steps on 2026-11-28. Acceptance between two computers is open.
+2026-11-28. Plan for item H1 of [remaining-plan.md](remaining-plan.md). Steps 1 to 4 are implemented, see Done. Steps 2 to 4 (a file attached to a message) follow ADR-035; the owner said to go on with all steps on 2026-11-28. The owner reported on 2026-11-30 that it works between the PC and the Mac.
 
 ## What the user sees
 
@@ -139,3 +139,7 @@ Independent review of steps 1 to 4. No high finding. What was checked and found 
 
 Left as is: a new client against a server without V13 gets the message with a file refused (400) while the file is delivered; the server is updated first. A crash between queueing the file and the message sends the file alone.
 Tests added: `InboxPresenterTest.cancellingAWaitingMessageWithdrawsItsFileAndAnOversizedTextCopiesNothing`; `InboxScreenTest` covers the direction rule and the error line.
+
+### Owner report (2026-11-30)
+
+The owner reported that this works between the PC and the Mac. The points of the acceptance list were not recorded one by one; see [M6D-B4.md](M6D-B4.md).

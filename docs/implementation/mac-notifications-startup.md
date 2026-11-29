@@ -77,3 +77,7 @@ Independent review, no high finding and no injection path. Found right: the scri
 | 5 | macOS ignores a launch agent others may write to | The file is written `rw-r--r--` |
 
 Left as is: at login Java is found only where `/usr/libexec/java_home` looks (for example Temurin installed system-wide), not one installed through SDKMAN; a first notification slower than 5 seconds is recorded as failed and may be shown twice after the retry; a failed write of the file is an error on the Settings screen as on Linux.
+
+### Owner report (2026-11-29)
+
+The owner built the Mac bundle with this work, ran it on the Mac and reported that everything works. The report was one sentence; which of the acceptance points were tried was not recorded.
