@@ -27,8 +27,15 @@ setting belongs to the Mac, so other users of this Mac get the same block. If
 Ultima is closed while blocking, the block stays until Ultima is opened again;
 to remove it by hand: System Settings, Network, the connection's Details,
 Proxies, Automatic proxy configuration off.
-What does not: closing applications for focus, reminder notifications and open
-at login. These are Linux-only and show as unavailable.
+Reminders appear as macOS notifications. macOS lists them under "Script
+Editor": if none appear, open Script Editor once, then allow it under System
+Settings, Notifications.
+Settings, Startup, "Open Ultima at login" starts Ultima when you log in. It
+adds the file ~/Library/LaunchAgents/app.ultima.desktop.plist and removes it
+when you switch it off. It is not offered while this folder is in Downloads,
+Documents or Desktop: macOS would not start it from there. If you move this
+folder, switch it on again.
+What does not: closing applications for focus. It is Linux-only.
 
 Third-party software and its licences are listed in licenses/THIRD-PARTY-NOTICES.txt.
 

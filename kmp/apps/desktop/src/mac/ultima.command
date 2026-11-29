@@ -8,4 +8,5 @@ if [ ! -x "$JAVA" ]; then
   echo "Java 21 or newer is required. Install it, for example: brew install --cask temurin@21"
   exit 1
 fi
-exec "$JAVA" -Xdock:name=Ultima -cp "lib/*" app.ultima.desktop.MainKt
+# The launcher path lets the app offer "Open at login" (a launch agent that runs this file).
+exec "$JAVA" -Xdock:name=Ultima "-Dultima.launcher=$(pwd -P)/ultima.command" -cp "lib/*" app.ultima.desktop.MainKt

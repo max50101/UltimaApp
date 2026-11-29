@@ -146,3 +146,8 @@ Left as is:
 - No test with a hanging tool.
 
 The reviewer is sure of the output formats the adapter parses, fairly sure an administrator changes these settings without a dialog and a standard user gets one, and not sure whether Safari accepts a `data:` script. Step 1 stays the proof.
+
+
+### Owner report (2026-11-29)
+
+The owner built the Mac bundle, ran it on the Mac and reported that everything works. The report was given in one sentence: which browsers were tried, whether macOS showed a dialog and the output of the step 1 commands were not recorded.

@@ -121,3 +121,8 @@ Independent review, no high finding. Found right: no second command can be injec
 | 3 | Short real timeouts in the tests could fail on a loaded machine | The tests wait 20 seconds; only the hanging-tool cases use a short wait |
 
 Left as is: `read` does not tell a timeout or a refusal from "no item", so a start with a locked Keychain stays offline without a message, as on Linux. With an unlock dialog left open, sync calls wait up to 30 seconds (a write up to 60). After a timeout the dialog may stay on screen and do nothing.
+
+
+### Owner report (2026-11-29)
+
+The owner built the Mac bundle, ran it on the Mac and reported that everything works. The report was given in one sentence: which browsers were tried, whether macOS showed a dialog and the output of the step 1 commands were not recorded.

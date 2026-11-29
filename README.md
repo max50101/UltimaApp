@@ -26,17 +26,17 @@ Minimum: x86-64, an Ubuntu 24.04-based distribution (the package depends on that
 | Capability | Works when | Otherwise | Status |
 | --- | --- | --- | --- |
 | Tasks, time, sync, inbox, files | Any graphical session | — | Tested on Pantheon/X11; Wayland and GNOME untested |
-| Reminders | `notify-send`, `gdbus` and a notification service | "Notifications unavailable in this session"; tasks and time keep working | Tested on Pantheon/X11 |
+| Reminders | Linux: `notify-send`, `gdbus` and a notification service. macOS: `osascript`; shown under Script Editor, which must be allowed to notify (ADR-038) | "Notifications unavailable in this session"; tasks and time keep working | Tested on Pantheon/X11. macOS: covered by tests with a stand-in tool only, not run on a Mac |
 | Keeping the device signed in | Linux: `secret-tool` and an unlocked Secret Service keyring. macOS: the login Keychain through `/usr/bin/security` (ADR-036) | The credential is not stored; never written to a plain file | Linux: present case tested; absent case covered by tests only. macOS: covered by tests with a stand-in tool only, not run on a Mac |
 | Focus: close Steam | X11 session; Ultima running on the host; native or Flatpak Steam | "Steam protection unavailable", activation stays off | Flatpak Steam tested live; native Steam covered by fixture tests only |
 | Focus: close Steam on Wayland | — | Unavailable | Not supported: no Wayland run exists yet |
 | Focus: Snap Steam | — | Not detected, never closed | Not supported |
 | Focus: block websites | Linux: GNOME or Pantheon. macOS: `networksetup` may change the automatic proxy configuration without a password (ADR-037). Both: no proxy already configured; a browser that follows the system proxy | "Unavailable", with the reason | Tested on Pantheon/X11 with Chrome; GNOME, Wayland and other browsers untested. macOS: covered by tests with a stand-in tool only, not run on a Mac |
 | Ultima itself inside Flatpak or Snap | — | All focus protection unavailable | Not packaged that way |
-| Open at login | Installed from the deb package | Checkbox disabled | Entry writing tested; a real login not yet run |
+| Open at login | Linux: installed from the deb package. macOS: started with `ultima.command` (a launch agent, ADR-038) | Checkbox disabled | Entry writing tested on both; a real login not yet run on either |
 | Server on the LAN | Docker with Compose, see [operations](backend/OPERATIONS.md) | — | Rehearsed on one host; second machine not yet run |
 
-**macOS (test only, not a supported platform):** `./gradlew :apps:desktop:macBundle` builds `kmp/apps/desktop/build/mac/ultima-mac-0.1.0.zip` on Linux, a bundle for Apple silicon and Intel Macs that needs Java 21 on the Mac; a real installer needs a Mac (`./gradlew :apps:desktop:packageDmg`). Tasks, time, sync, inbox, terminals, keeping the sign-in in the Keychain and focus for websites are expected to work; closing applications for focus, reminder notifications and open at login are Linux-only. Neither has been run on a Mac yet.
+**macOS (test only, not a supported platform):** `./gradlew :apps:desktop:macBundle` builds `kmp/apps/desktop/build/mac/ultima-mac-0.1.0.zip` on Linux, a bundle for Apple silicon and Intel Macs that needs Java 21 on the Mac; a real installer needs a Mac (`./gradlew :apps:desktop:packageDmg`). Tasks, time, sync, inbox, terminals, keeping the sign-in in the Keychain, focus for websites, reminder notifications and open at login are expected to work; closing applications for focus is Linux-only. The owner ran the bundle on a Mac on 2026-11-29 and reported it working; reminder notifications and open at login were added after that run and have not been run on a Mac, and the installer has not been built.
 
 Focus is a voluntary aid: the device owner can always stop Ultima, and a short moment between starting Steam and its close remains.
 

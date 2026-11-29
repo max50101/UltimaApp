@@ -55,8 +55,8 @@ internal class DesktopSessionFactory : WorkspaceSessionFactory {
                 SqlReminderRepository(database, dispatcher),
                 clock,
                 calendar,
-                LinuxNotifications(),
-                LinuxLoginStartup(),
+                desktopNotifications(),
+                desktopLoginStartup(),
                 SqlFeatureVisibility(database, dispatcher),
             )
         val sync =
