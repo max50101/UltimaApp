@@ -14,6 +14,9 @@ postgres = "42.7.10"
 jediterm = "3.76"
 pty4j = "0.14.0"
 jmdns = "3.6.4"
+# Emulator video (ADR-039): FFmpeg's H.264 decoder through the bytedeco bindings.
+javacpp = "1.5.10"
+ffmpeg = "6.1.1-1.5.10"
 [plugins]
 kmp = { id = "org.jetbrains.kotlin.multiplatform", version.ref = "kotlin" }
 jvm = { id = "org.jetbrains.kotlin.jvm", version.ref = "kotlin" }
@@ -54,3 +57,6 @@ jediterm-ui = { module = "org.jetbrains.jediterm:jediterm-ui", version.ref = "je
 pty4j = { module = "org.jetbrains.pty4j:pty4j", version.ref = "pty4j" }
 # Finding the server on the local network (ADR-032): DNS-SD on Linux and macOS without system tools.
 jmdns = { module = "org.jmdns:jmdns", version.ref = "jmdns" }
+# The native parts are separate jars per platform, added by classifier where they are packaged.
+javacpp = { module = "org.bytedeco:javacpp", version.ref = "javacpp" }
+ffmpeg = { module = "org.bytedeco:ffmpeg", version.ref = "ffmpeg" }

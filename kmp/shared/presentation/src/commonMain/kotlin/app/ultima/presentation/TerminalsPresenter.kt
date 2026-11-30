@@ -9,6 +9,7 @@ import app.ultima.domain.SCREEN_PANE_SHARE_MIN
 import app.ultima.domain.ScreenInput
 import app.ultima.domain.ScreenPicture
 import app.ultima.domain.ScreenToolStatus
+import app.ultima.domain.ScreenVideoUnit
 import app.ultima.domain.TERMINAL_FONT_DEFAULT
 import app.ultima.domain.TERMINAL_FONT_MAX
 import app.ultima.domain.TERMINAL_FONT_MIN
@@ -188,6 +189,25 @@ class TerminalsPresenter(
                     delay(500)
                 }
             }
+
+    /**
+     * The video of an emulator in the pane, for as long as it is collected; like [frames] it
+     * follows an emulator that stops and starts again under the same id.
+     */
+    fun video(id: String): Flow<ScreenVideoUnit> =
+        if (screens == null) emptyFlow()
+        else
+            flow {
+                while (true) {
+                    screens.io(id)?.video?.let { emitAll(it) }
+                    delay(500)
+                }
+            }
+
+    /** For a picture that could not be decoded: asks the emulator's recording to start afresh. */
+    fun requestKeyFrame(id: String) {
+        screens?.io(id)?.requestKeyFrame()
+    }
 
     /** The remembered layout and tools folder. Starts no tool: the folder is only looked at. */
     private suspend fun restorePane(host: DeviceScreenHost) =

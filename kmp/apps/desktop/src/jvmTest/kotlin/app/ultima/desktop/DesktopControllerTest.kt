@@ -78,8 +78,8 @@ class DesktopControllerTest {
         override fun remoteTerminalIo(remote: app.ultima.domain.RemoteTerminal) =
             error("unused")
 
-        override fun screenFrames(id: String) =
-            kotlinx.coroutines.flow.emptyFlow<app.ultima.domain.ScreenPicture>()
+        override fun emulatorSource(id: String) =
+            EmulatorSource(kotlinx.coroutines.flow.emptyFlow(), kotlinx.coroutines.flow.emptyFlow()) {}
 
         override suspend fun handleInbox(intent: InboxIntent) = Unit
 

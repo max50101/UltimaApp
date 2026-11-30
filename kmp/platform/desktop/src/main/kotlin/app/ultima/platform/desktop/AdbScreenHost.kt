@@ -9,6 +9,7 @@ import app.ultima.domain.ScreenKey
 import app.ultima.domain.ScreenPicture
 import app.ultima.domain.ScreenPictureFormat
 import app.ultima.domain.ScreenToolStatus
+import app.ultima.domain.ScreenVideoUnit
 import app.ultima.domain.TouchPhase
 import java.awt.RenderingHints
 import java.awt.image.BufferedImage
@@ -30,6 +31,8 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.channels.ProducerScope
+import kotlinx.coroutines.flow.buffer
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.job
@@ -189,6 +192,152 @@ class AdbScreenHost(
         @Volatile private var writer: kotlinx.coroutines.Job? = null
         @Volatile private var shell: Process? = null
 
+        // Video: one recording for everyone who watches, started again whenever somebody needs a
+        // key frame, because the emulator sends one only at the start of a recording.
+        private val videoSequence = AtomicLong()
+        private val watchers = ArrayList<Watcher>()
+        private val renew = Channel<Unit>(Channel.CONFLATED)
+        private var recorder: kotlinx.coroutines.Job? = null
+        @Volatile private var recording: Process? = null
+        /** Set when the emulator refused a recording without a time limit. */
+        @Volatile private var limited = false
+
+        private inner class Watcher(val to: ProducerScope<ScreenVideoUnit>) {
+            /** Until the next key frame nothing is of use to this watcher. */
+            var waiting = true
+        }
+
+        override val video: Flow<ScreenVideoUnit> =
+            channelFlow {
+                    val watcher = Watcher(this)
+                    synchronized(watchers) {
+                        watchers += watcher
+                        // The newcomer needs a key frame, which only a new recording gives.
+                        renew.trySend(Unit)
+                        if (recorder?.isActive != true) recorder = own.launch { record() }
+                    }
+                    try {
+                        own.coroutineContext.job.join()
+                    } finally {
+                        synchronized(watchers) { watchers -= watcher }
+                    }
+                }
+                .buffer(VIDEO_QUEUE)
+
+        override fun requestKeyFrame() {
+            renew.trySend(Unit)
+        }
+
+        private fun deliver(unit: H264Unit) {
+            val frame = ScreenVideoUnit(videoSequence.incrementAndGet(), unit.keyFrame, unit.bytes)
+            synchronized(watchers) {
+                for (watcher in watchers) {
+                    if (watcher.waiting && !frame.keyFrame) continue
+                    val sent = watcher.to.trySend(frame)
+                    if (sent.isSuccess) watcher.waiting = false
+                    else if (!sent.isClosed) {
+                        // Too slow: everything up to the next key frame would be useless to it.
+                        watcher.waiting = true
+                        renew.trySend(Unit)
+                    }
+                }
+            }
+        }
+
+        /** Records while somebody watches; one recording after another, each starting with a key frame. */
+        private suspend fun record() {
+            while (true) {
+                synchronized(watchers) {
+                    if (watchers.isEmpty()) {
+                        recorder = null
+                        return
+                    }
+                }
+                // Whoever asked before this start is served by it.
+                renew.tryReceive()
+                val started = now()
+                var frames = 0
+                val process = startRecording()
+                if (process != null) {
+                    recording = process
+                    try {
+                        coroutineScope {
+                            val renewing = launch {
+                                renew.receive()
+                                // Not more often than about once a second.
+                                delay((RENEW_MILLIS - (now() - started)).coerceAtLeast(0))
+                                process.destroyForcibly()
+                            }
+                            val leaving = launch {
+                                while (true) {
+                                    delay(LEAVE_MILLIS)
+                                    if (synchronized(watchers) { watchers.isEmpty() }) process.destroyForcibly()
+                                }
+                            }
+                            try {
+                                // Ends when the recording does; ending the recording is how this is stopped.
+                                withContext(Dispatchers.IO) { frames = pump(process) }
+                            } finally {
+                                renewing.cancel()
+                                leaving.cancel()
+                            }
+                        }
+                    } finally {
+                        process.destroyForcibly()
+                        recording = null
+                    }
+                }
+                val lasted = now() - started
+                // An emulator that refuses a recording without a time limit gets one with the usual limit.
+                if (process != null && frames == 0 && lasted < RENEW_MILLIS && !limited) limited = true
+                if (lasted < RENEW_MILLIS) delay(RENEW_MILLIS - lasted)
+            }
+        }
+
+        private fun startRecording(): Process? {
+            val tool = adb?.takeIf { Files.isExecutable(it) } ?: return null
+            val (width, height) = videoSize(size.first, size.second)
+            val arguments =
+                listOf(tool.toString(), "-s", serial, "exec-out", "screenrecord", "--output-format=h264",
+                    "--size", "${width}x$height", "--bit-rate", VIDEO_BIT_RATE.toString()) +
+                    (if (limited) emptyList() else listOf("--time-limit", "0")) + "-"
+            return try {
+                ProcessBuilder(arguments).redirectError(ProcessBuilder.Redirect.DISCARD).start()
+            } catch (_: IOException) {
+                null
+            }
+        }
+
+        /** Reads the recording to its end and hands on each frame; answers how many there were. */
+        private fun pump(process: Process): Int {
+            val units = H264Units()
+            val chunk = ByteArray(64 * 1024)
+            var frames = 0
+            try {
+                process.outputStream.close()
+                val stream = process.inputStream
+                while (true) {
+                    val count = stream.read(chunk)
+                    if (count < 0) break
+                    units.add(chunk, count)
+                    var ready = units.takeComplete()
+                    // The last frame is whole once the emulator has nothing more to say for a
+                    // moment; on a still screen nothing else would ever show it.
+                    if (stream.available() == 0) {
+                        Thread.sleep(QUIET_MILLIS)
+                        if (stream.available() == 0) ready = ready + units.takeAll()
+                    }
+                    for (unit in ready) deliver(unit)
+                    frames += ready.size
+                }
+            } catch (_: IOException) {
+                // The recording was ended.
+            } catch (_: InterruptedException) {
+                // Asked to stop; the caller ends the recording.
+            }
+            return frames
+        }
+
         private val pictures =
             flow {
                     var last: ByteArray? = null
@@ -336,6 +485,8 @@ class AdbScreenHost(
             commands.close()
             own.cancel()
             shell?.destroyForcibly()
+            // The reader of a recording waits in a read that only the end of the recording ends.
+            recording?.destroyForcibly()
         }
     }
 
@@ -397,6 +548,12 @@ class AdbScreenHost(
         const val PICTURE_BYTES = 150 * 1024
         val QUALITIES = listOf(0.75f, 0.55f, 0.4f)
         const val COMMAND_QUEUE = 32
+        /** About a second of frames; a watcher further behind than that waits for a key frame. */
+        const val VIDEO_QUEUE = 30
+        const val VIDEO_BIT_RATE = 4_000_000
+        const val RENEW_MILLIS = 1_000L
+        const val LEAVE_MILLIS = 500L
+        const val QUIET_MILLIS = 25L
         const val TAP_FRACTION = 50
         const val LONG_PRESS_MILLIS = 450L
         const val SWIPE_MIN_MILLIS = 60L
@@ -420,6 +577,16 @@ internal fun screenSize(output: String): Pair<Int, Int>? {
             it.groupValues[1].toInt() to it.groupValues[2].toInt()
         }
     return find("Override") ?: find("Physical")
+}
+
+/**
+ * The size a screen is recorded at: the shorter side at most 720, the shape kept, both sides
+ * even as video encoders want them.
+ */
+internal fun videoSize(width: Int, height: Int): Pair<Int, Int> {
+    val scale = minOf(1.0, 720.0 / minOf(width, height).coerceAtLeast(1))
+    fun even(value: Int) = ((value * scale).roundToInt() / 2 * 2).coerceAtLeast(2)
+    return even(width) to even(height)
 }
 
 /** A fraction of the screen as a pixel inside it: 1 is the last pixel, not one past it. */

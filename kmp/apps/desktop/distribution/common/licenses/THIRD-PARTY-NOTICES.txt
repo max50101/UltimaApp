@@ -23,6 +23,23 @@ JediTerm 3.76 (jediterm-ui, jediterm-core)
   library directory, so it can be replaced with a compatible version
   without rebuilding Ultima.
 
+FFmpeg 6.1.1, as built and packaged by the Bytedeco JavaCPP Presets
+(ffmpeg-6.1.1-1.5.10 and its platform jar)
+  Decodes the video of an Android emulator shown beside the terminal.
+  Copyright the FFmpeg developers.
+  Licence: this build reports "LGPL version 3 or later"
+           (LGPL-3.0.txt, which adds to GPL-3.0.txt).
+  Source:  https://ffmpeg.org and
+           https://github.com/bytedeco/javacpp-presets/tree/1.5.10/ffmpeg
+  Ultima uses this library unmodified. It is shipped as separate jar files
+  in the application's library directory, with the FFmpeg shared libraries
+  inside the platform jar, so it can be replaced with a compatible version
+  without rebuilding Ultima. The Bytedeco build links further libraries
+  into FFmpeg, each under its own licence; they are named in the build
+  script at the source address above.
+  H.264 is covered by patents in some countries; this notice grants no
+  patent licence.
+
 pty4j 0.14.0
   Pseudo-terminal support used to run shell sessions.
   Copyright JetBrains s.r.o. and contributors.
@@ -33,6 +50,12 @@ pty4j 0.14.0
 
 Components offered under a choice of licences
 ---------------------------------------------
+
+JavaCPP 1.5.10 (Bytedeco)
+  Offered under the Apache License 2.0 or the GPL 2 or later with the
+  Classpath exception. Ultima uses it under the Apache License 2.0
+  (Apache-2.0.txt).
+  Source:  https://github.com/bytedeco/javacpp
 
 Java Native Access (jna, jna-platform) 5.19.1
   Offered under the Apache License 2.0 or the LGPL 2.1 or later.

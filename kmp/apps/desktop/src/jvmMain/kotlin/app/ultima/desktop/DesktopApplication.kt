@@ -265,7 +265,7 @@ internal fun DesktopApplication(controller: DesktopController, exit: () -> Unit)
                                 },
                                 emulatorPicture = { screen, modifier, onSize ->
                                     EmulatorPicture(
-                                        remember(session, screen.id) { session.screenFrames(screen.id) },
+                                        remember(session, screen.id) { session.emulatorSource(screen.id) },
                                         modifier,
                                         onSize,
                                     )

@@ -38,6 +38,14 @@ class ScreenPicture(
     val bytes: ByteArray,
 )
 
+/**
+ * One frame of a screen's video: H.264 in the byte-stream form, with the stream's parameters in
+ * front of the picture when it is a [keyFrame]. Every other frame builds on the frames before it,
+ * so a receiver that missed one can only go on from the next key frame. [sequence] grows by one
+ * with every frame of that screen.
+ */
+class ScreenVideoUnit(val sequence: Long, val keyFrame: Boolean, val bytes: ByteArray)
+
 enum class TouchPhase {
     DOWN,
     MOVE,
@@ -94,6 +102,22 @@ interface DeviceScreenIo {
      * only while someone collects; a slow collector misses pictures instead of delaying them.
      */
     val frames: Flow<ScreenPicture>
+
+    /**
+     * The screen as video, recorded only while someone collects. Each collection starts with a key
+     * frame: a collector that joins makes the recording start again, which gives every collector a
+     * new key frame at that moment. A collector that falls behind is given nothing more until the
+     * next key frame, which is then made for it. Nothing arrives while the screen does not change.
+     * Empty where a screen has no video.
+     */
+    val video: Flow<ScreenVideoUnit>
+        get() = kotlinx.coroutines.flow.emptyFlow()
+
+    /**
+     * Asks for a new key frame, for a receiver that could not use a frame. Granted at most about
+     * once a second; more requests in that time count as one.
+     */
+    fun requestKeyFrame() {}
 
     /**
      * Queues the event and returns; it does not wait for the screen to react. An event that is not

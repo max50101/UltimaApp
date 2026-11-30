@@ -122,7 +122,8 @@ internal class DesktopSession(
 
     override fun remoteTerminalIo(remote: RemoteTerminal) = terminalSharing.view(remote)
 
-    override fun screenFrames(id: String) = terminals.frames(id)
+    override fun emulatorSource(id: String) =
+        EmulatorSource(terminals.video(id), terminals.frames(id)) { terminals.requestKeyFrame(id) }
 
     override suspend fun logout() = sync.logout()
 

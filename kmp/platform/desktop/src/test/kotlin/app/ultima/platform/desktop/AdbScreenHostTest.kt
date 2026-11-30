@@ -309,6 +309,58 @@ class AdbScreenHostTest {
             io.input(ScreenInput.Key(ScreenKey.BACK))
             delay(1500)
             watching.cancel()
+
+            // Video: the recording decoded by FFmpeg while the notification shade moves.
+            val decoder = assertNotNull(H264Decoder.open(), "FFmpeg did not load")
+            decoder.use {
+                val asked = System.nanoTime()
+                val arrivals = ArrayList<Long>()
+                var decoded = 0
+                var decodeNanos = 0L
+                var keys = 0
+                var size = 0 to 0
+                var bytes = 0L
+                val showing = launch {
+                    io.video.collect { unit ->
+                        val before = System.nanoTime()
+                        val picture = decoder.decode(unit.bytes)
+                        decodeNanos += System.nanoTime() - before
+                        if (picture != null) {
+                            decoded++
+                            size = picture.width to picture.height
+                        }
+                        if (unit.keyFrame) keys++
+                        bytes += unit.bytes.size
+                        arrivals += System.nanoTime()
+                    }
+                }
+                withTimeout(20_000) { while (arrivals.isEmpty()) delay(10) }
+                val firstAfter = (arrivals.first() - asked) / 1_000_000
+                delay(1_500)
+                val still = arrivals.size
+                val moved = System.nanoTime()
+                repeat(4) {
+                    io.input(ScreenInput.Touch(TouchPhase.DOWN, 0.5f, 0.01f))
+                    delay(250)
+                    io.input(ScreenInput.Touch(TouchPhase.UP, 0.5f, 0.7f))
+                    delay(900)
+                    io.input(ScreenInput.Key(ScreenKey.BACK))
+                    delay(900)
+                }
+                val moving = arrivals.drop(still)
+                val reaction = moving.firstOrNull()?.let { (it - moved) / 1_000_000 }
+                val seconds = (System.nanoTime() - moved) / 1e9
+                showing.cancel()
+                assertTrue(decoded > 10, "$decoded pictures decoded")
+                assertEquals(arrivals.size, decoded, "every frame must decode")
+                println(
+                    "REAL EMULATOR VIDEO ${size.first}x${size.second}: first picture after $firstAfter ms; " +
+                        "$still frames on the still screen, ${moving.size} in ${"%.1f".format(seconds)} s of movement " +
+                        "(${"%.1f".format(moving.size / seconds)} a second on average); first frame $reaction ms after the touch began; " +
+                        "decode ${"%.2f".format(decodeNanos / 1e6 / decoded.coerceAtLeast(1))} ms a frame; " +
+                        "$keys key frames; ${bytes / 1024} KB in all"
+                )
+            }
         }
     }
 

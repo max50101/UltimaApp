@@ -1,6 +1,6 @@
 # Android emulator pane in Terminals
 
-2026-11-30. Architect design for ADR-039. The owner said on 2026-12-01 to implement it; the local part of stage 1 is done, see Done at the end: the pane shows and drives an emulator of the same computer and remembers its layout. Nothing of the network part is implemented; the decoder spike is done (see "Decoder spike results" at the end) and waits for the owner's choice of decoder. It extends the terminal sharing of ADR-026 and the remote typing of ADR-033 and reuses their stream, relay, permission and audit patterns.
+2026-11-30. Architect design for ADR-039. The owner said on 2026-12-01 to implement it; the local part of stage 1 is done, see Done at the end: the pane shows and drives an emulator of the same computer and remembers its layout. Nothing of the network part is implemented; the owner chose FFmpeg after the decoder spike, and the pane now shows the emulator's video locally (see "Local video" at the end). The next step is the network part. It extends the terminal sharing of ADR-026 and the remote typing of ADR-033 and reuses their stream, relay, permission and audit patterns.
 
 ## What the user gets
 
@@ -377,3 +377,42 @@ JCodec for the desktop application, at 720 pixels wide.
 FFmpeg remains the alternative when speed at full resolution matters more than package size and the licence terms of LGPL 3 are acceptable for distribution.
 
 To run the same measurement on the Mac: copy the two recordings and the two small programs from the spike folder, and run `java -cp "lib/*" JcodecSpike.java rec720.h264 rec1080.h264`. The owner's word on the dependency is needed before any of it enters the project.
+
+## Owner decision, 2026-12-01: FFmpeg
+
+The owner chose FFmpeg over the proposed JCodec. Recorded in ADR-039 with what it brings: a native part per platform (24 MB in the Linux package, 40 MB in the Mac bundle), LGPL version 3 or later, and two points left for the release check: the further libraries the Bytedeco build links into FFmpeg are pointed to in the notices but not listed one by one, and H.264 patents are the owner's to assess before distributing outside personal use.
+
+## Local video (2026-12-01)
+
+Step 3 of the revised order. The pane beside the terminal shows the emulator's video; still pictures remain as the fallback.
+
+- **Dependency:** `org.bytedeco:ffmpeg` 6.1.1-1.5.10 and `org.bytedeco:javacpp` 1.5.10 in `:platform:desktop`. The Linux native part comes with the module; the Mac bundle leaves it out and takes the two macOS ones. Licence notices added next to the existing LGPL and GPL texts.
+- **Domain:** `ScreenVideoUnit` (sequence number, key-frame mark, the frame's bytes), `DeviceScreenIo.video` and `requestKeyFrame()`.
+- **Recording** (`AdbScreenHost`): one `screenrecord` for everybody who watches, at 720 pixels on the shorter side and 4 Mbit/s, only while somebody watches. Whoever joins, falls more than about a second behind, or could not decode a frame gets a key frame by a restart of the recording, at most once a second. `H264Units` cuts the stream into frames; because the end of the last frame is only known when the next begins, it is handed on after 25 ms of silence, or a still screen would never show its last picture.
+- **Decoder** (`H264Decoder`): FFmpeg through the bindings, one stream, to four bytes a pixel. A damaged frame is refused instead of painted over, so the caller asks for a key frame. Picture size is limited before memory is reserved.
+- **Pane** (`EmulatorPicture.kt`): video when the decoder loads and frames come; still pictures fill in after 3 seconds without a video picture and stop at the first one; after five frames in a row that cannot be decoded video is given up for still pictures.
+- Tests: `EmulatorVideoTest` (7: cutting into frames however the bytes arrive, the last frame held back, decoding a real recording, refusing damaged frames, the recording's life with one and two watchers), `EmulatorPictureTest` (3 new), the opt-in real-emulator check extended with video. `./release-checks.sh clients` passes.
+
+Manual run on the development PC, emulator `Medium_Phone_API_37.0` started with `-no-window -read-only`, twice:
+
+| Check | Result |
+|---|---|
+| First video picture after asking | 0.16 s |
+| Frames on a still screen | 1 (the key frame); nothing after it |
+| Frames while the notification shade moved for 8.2 s | 132 and 137, about 16 to 17 a second on average over movement and pauses |
+| Decoding | 3.7 to 3.8 ms a frame, every frame decoded |
+| Data | about 1.9 MB for the 10 seconds |
+| Recordings left running on the emulator after their adb was ended | One or two for a moment, none 3 seconds later |
+
+Against 2 pictures a second with screenshots. Not explained: both runs counted two key frames where one was expected, so one restart happened that nothing visible asked for; a restart costs a tenth of a second and one key frame.
+
+Not checked: the pane with video in the running application (the tests decode the real stream, but nobody has looked at it in the window); the Mac, where the native part has never been loaded; processor load and memory while video plays.
+
+Independent review: no high finding for the local step. Fixed: a frame cut in two by a pause in the stream was painted over by the decoder and stayed wrong until the next restart (now refused, and a key frame is asked for); the colour converter could be used after it was freed, and did not follow a change of pixel format; no limit on the memory a stream could make the decoder reserve; falling back to still pictures was for good even when video was merely late, and video that never decoded restarted the recording for ever; a watcher that left caused a needless restart.
+
+Known and left:
+
+- **Rotation while video plays** keeps the size the recording started with.
+- **Each picture is copied three times** on its way to the screen (about 4.6 MB each at 720×1600). Most are skipped when the screen is slower than the stream; to measure in the running application.
+- **Touches are still sent when the finger lifts** (tap or swipe). The emulator takes single touch events in about 0.1 s, so following the finger live is possible and not done yet.
+- **For streams from other devices** (next step): FFmpeg 6.1.1 is from 2023 and will read data that came through the server; the size limit and the refusal of damaged frames are in place, an upgrade should be considered before the network part is offered.
