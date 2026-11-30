@@ -263,6 +263,13 @@ internal fun DesktopApplication(controller: DesktopController, exit: () -> Unit)
                                         terminalCommand,
                                     )
                                 },
+                                emulatorPicture = { screen, modifier, onSize ->
+                                    EmulatorPicture(
+                                        remember(session, screen.id) { session.screenFrames(screen.id) },
+                                        modifier,
+                                        onSize,
+                                    )
+                                },
                             )
                         }
                     }

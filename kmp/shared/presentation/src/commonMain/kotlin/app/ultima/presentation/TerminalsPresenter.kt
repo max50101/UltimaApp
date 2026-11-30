@@ -1,5 +1,10 @@
 package app.ultima.presentation
 
+import app.ultima.domain.DeviceScreen
+import app.ultima.domain.DeviceScreenHost
+import app.ultima.domain.ScreenInput
+import app.ultima.domain.ScreenPicture
+import app.ultima.domain.ScreenToolStatus
 import app.ultima.domain.TERMINAL_FONT_DEFAULT
 import app.ultima.domain.TERMINAL_FONT_MAX
 import app.ultima.domain.TERMINAL_FONT_MIN
@@ -20,6 +25,31 @@ import kotlinx.coroutines.flow.*
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 
+enum class PaneLayout {
+    /** The terminal on the left, the emulator on the right. */
+    SIDE,
+    /** The terminal above, the emulator below. */
+    STACKED,
+}
+
+/** The emulator pane beside the terminal (ADR-039). */
+data class EmulatorPaneState(
+    /** False where this application cannot show emulators at all; the pane is then not offered. */
+    val offered: Boolean = false,
+    val open: Boolean = false,
+    val layout: PaneLayout = PaneLayout.SIDE,
+    /** The running emulators of this computer; filled only while the pane is open. */
+    val screens: List<DeviceScreen> = emptyList(),
+    val selected: String? = null,
+    /** Whether the Android tools were found; null while that is not known yet. */
+    val tools: ScreenToolStatus? = null,
+    /** True from opening the pane until the first look at the running emulators has answered. */
+    val looking: Boolean = false,
+) {
+    val shown
+        get() = screens.find { it.id == selected }
+}
+
 data class TerminalsState(
     val sessions: List<TerminalSession> = emptyList(),
     val selected: String? = null,
@@ -32,6 +62,7 @@ data class TerminalsState(
     val preferences: TerminalPreferences = TerminalPreferences(),
     /** The local log of typing from other devices, newest first, ready to show. */
     val audit: List<String> = emptyList(),
+    val pane: EmulatorPaneState = EmulatorPaneState(),
 ) {
     val canStart
         get() = sessions.size < TERMINAL_SESSION_LIMIT
@@ -73,6 +104,17 @@ sealed interface TerminalsIntent {
 
     /** Tries the server connection now instead of waiting for the next attempt. */
     data object Reconnect : TerminalsIntent
+
+    /** Opens or closes the emulator pane. Emulators are looked for only while it is open. */
+    data class Pane(val open: Boolean) : TerminalsIntent
+
+    data class ArrangePane(val layout: PaneLayout) : TerminalsIntent
+
+    /** Shows another running emulator in the pane. */
+    data class ChooseScreen(val id: String) : TerminalsIntent
+
+    /** A touch, key or text for the emulator shown in the pane. */
+    data class ScreenEvent(val event: ScreenInput) : TerminalsIntent
 }
 
 class TerminalsPresenter(
@@ -80,9 +122,12 @@ class TerminalsPresenter(
     private val sharing: TerminalSharing? = null,
     private val settings: TerminalSettings? = null,
     private val audit: TerminalAudit? = null,
+    /** Emulators of this computer for the pane beside the terminal; null where there are none. */
+    private val screens: DeviceScreenHost? = null,
     private val display: (Long) -> String = { it.toString() },
 ) {
-    private val mutable = MutableStateFlow(TerminalsState())
+    private val mutable =
+        MutableStateFlow(TerminalsState(pane = EmulatorPaneState(offered = screens != null)))
     val state = mutable.asStateFlow()
     private val gate = Mutex()
 
@@ -93,6 +138,7 @@ class TerminalsPresenter(
             val loaded = stored.load()
             mutable.update { it.copy(preferences = loaded) }
         }
+        if (screens != null) launch { followScreens(screens) }
         // Lines are written when typing starts and ends; the shares change at the same moments.
         if (audit != null)
             launch {
@@ -107,7 +153,109 @@ class TerminalsPresenter(
             .collect { (sessions, shared) -> show(sessions, shared) }
     }
 
+    /**
+     * Pictures of an emulator in the pane, for as long as they are collected. When the emulator
+     * stops and one starts again under the same id, its pictures follow without a new call.
+     */
+    fun frames(id: String): Flow<ScreenPicture> =
+        if (screens == null) emptyFlow()
+        else
+            flow {
+                while (true) {
+                    // Ends when the emulator is forgotten; then wait for one to be listed again.
+                    screens.io(id)?.frames?.let { emitAll(it) }
+                    delay(500)
+                }
+            }
+
+    /** Looks for emulators only while the pane is open, so a closed pane starts no tool. */
+    private suspend fun followScreens(host: DeviceScreenHost) = coroutineScope {
+        mutable
+            .map { it.pane.open }
+            .distinctUntilChanged()
+            .collectLatest { open ->
+                if (!open) {
+                    mutable.update { it.copy(pane = it.pane.copy(screens = emptyList(), looking = false)) }
+                    return@collectLatest
+                }
+                mutable.update { it.copy(pane = it.pane.copy(looking = true)) }
+                val tools =
+                    try {
+                        host.tools()
+                    } catch (cancelled: CancellationException) {
+                        throw cancelled
+                    } catch (_: Exception) {
+                        ScreenToolStatus(false, "The Android tools could not be checked.")
+                    }
+                mutable.update { it.copy(pane = it.pane.copy(tools = tools)) }
+                // A host starts from an empty list and fills it with its first look, so an empty
+                // list right after opening says nothing yet: the choice is kept and the pane keeps
+                // looking for a moment before it says that no emulator runs.
+                val settled = launch {
+                    delay(LOOKING_MILLIS)
+                    mutable.update { it.copy(pane = it.pane.copy(looking = false)) }
+                }
+                host.screens.collect { listed ->
+                    if (listed.isNotEmpty()) settled.cancel()
+                    mutable.update { state ->
+                        val pane = state.pane
+                        val looking = pane.looking && listed.isEmpty()
+                        state.copy(
+                            pane =
+                                pane.copy(
+                                    screens = listed,
+                                    looking = looking,
+                                    // Keeps the choice while that emulator runs, else the first.
+                                    selected =
+                                        if (looking) pane.selected
+                                        else
+                                            pane.selected?.takeIf { id -> listed.any { it.id == id } }
+                                                ?: listed.firstOrNull()?.id,
+                                )
+                        )
+                    }
+                }
+            }
+    }
+
+    private companion object {
+        /** How long an empty list after opening the pane still counts as "looking". */
+        const val LOOKING_MILLIS = 4_000L
+    }
+
     suspend fun handle(intent: TerminalsIntent) {
+        when (intent) {
+            is TerminalsIntent.Pane -> {
+                if (screens != null) mutable.update { it.copy(pane = it.pane.copy(open = intent.open)) }
+                return
+            }
+            is TerminalsIntent.ArrangePane -> {
+                mutable.update { it.copy(pane = it.pane.copy(layout = intent.layout)) }
+                return
+            }
+            is TerminalsIntent.ChooseScreen -> {
+                mutable.update { state ->
+                    if (state.pane.screens.any { it.id == intent.id })
+                        state.copy(pane = state.pane.copy(selected = intent.id))
+                    else state
+                }
+                return
+            }
+            is TerminalsIntent.ScreenEvent -> {
+                // Only the emulator the pane shows can be touched, and only while the pane is open.
+                val pane = mutable.value.pane
+                val shown = pane.shown?.takeIf { pane.open } ?: return
+                try {
+                    screens?.io(shown.id)?.input(intent.event)
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (_: Exception) {
+                    // The emulator went away; the list follows by itself.
+                }
+                return
+            }
+            else -> Unit
+        }
         if (intent is TerminalsIntent.Select) {
             mutable.update {
                 if (it.sessions.any { s -> s.id == intent.id })
@@ -201,6 +349,7 @@ class TerminalsPresenter(
                         else sharing?.stopSharing(intent.id)
                     is TerminalsIntent.AllowTyping -> sharing?.allowTyping(intent.id, intent.allowed)
                     is TerminalsIntent.Rename -> host.rename(intent.id, intent.title)
+                    else -> Unit // Handled above without the gate.
                 }
             } catch (cancelled: CancellationException) {
                 throw cancelled

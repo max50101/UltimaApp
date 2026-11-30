@@ -19,6 +19,8 @@ internal class DesktopSession(
     private val terminals: TerminalsPresenter,
     private val terminalHost: TerminalHost,
     private val terminalSharing: TerminalSharing,
+    /** The emulator host; its adb processes belong to this workspace session. */
+    private val screens: AutoCloseable,
     override val initiallyLocked: Boolean,
     /** Announces the server on the local network while connected (ADR-032); runs until cancelled. */
     private val announce: suspend () -> Unit,
@@ -79,7 +81,11 @@ internal class DesktopSession(
                     focus.close()
                 } finally {
                     // Shells belong to this workspace session; none may outlive it.
-                    terminalHost.closeAll()
+                    try {
+                        terminalHost.closeAll()
+                    } finally {
+                        screens.close()
+                    }
                 }
             }
         }
@@ -115,6 +121,8 @@ internal class DesktopSession(
     override fun terminalIo(id: String) = terminalHost.io(id)
 
     override fun remoteTerminalIo(remote: RemoteTerminal) = terminalSharing.view(remote)
+
+    override fun screenFrames(id: String) = terminals.frames(id)
 
     override suspend fun logout() = sync.logout()
 

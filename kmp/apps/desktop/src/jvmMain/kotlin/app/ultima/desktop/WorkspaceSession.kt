@@ -40,6 +40,9 @@ internal interface WorkspaceSession {
     /** Read-only stream of a session another device shares with this one. */
     fun remoteTerminalIo(remote: RemoteTerminal): TerminalIo
 
+    /** Pictures of an emulator shown in the emulator pane; the screen is read while collected. */
+    fun screenFrames(id: String): kotlinx.coroutines.flow.Flow<app.ultima.domain.ScreenPicture>
+
     suspend fun logout()
 
     fun close()

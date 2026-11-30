@@ -1,0 +1,244 @@
+package app.ultima.ui
+
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.focusable
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.*
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.input.key.Key
+import androidx.compose.ui.input.key.KeyEventType
+import androidx.compose.ui.input.key.isAltPressed
+import androidx.compose.ui.input.key.isCtrlPressed
+import androidx.compose.ui.input.key.isMetaPressed
+import androidx.compose.ui.input.key.key
+import androidx.compose.ui.input.key.onKeyEvent
+import androidx.compose.ui.input.key.type
+import androidx.compose.ui.input.key.utf16CodePoint
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.*
+import androidx.compose.ui.unit.dp
+import app.ultima.domain.DeviceScreen
+import app.ultima.domain.ScreenInput
+import app.ultima.domain.ScreenKey
+import app.ultima.domain.TouchPhase
+import app.ultima.presentation.EmulatorPaneState
+import app.ultima.presentation.PaneLayout
+import app.ultima.presentation.TerminalsIntent
+
+/**
+ * Draws the latest picture of an emulator's screen into the given space and reports the size of
+ * each picture, which follows a rotated screen when the emulator's listed size does not.
+ */
+typealias EmulatorPicture = @Composable (DeviceScreen, Modifier, onSize: (Int, Int) -> Unit) -> Unit
+
+/**
+ * A running Android emulator of this computer, beside the terminal (ADR-039). Ordinary Compose
+ * content: [picture] draws the latest picture of the screen and is supplied by the application,
+ * which keeps picture decoding out of this module; everything else, including turning the pointer
+ * and the keyboard into input, is here.
+ */
+@Composable
+internal fun EmulatorPane(
+    pane: EmulatorPaneState,
+    onIntent: (TerminalsIntent) -> Unit,
+    picture: EmulatorPicture,
+    modifier: Modifier = Modifier,
+) {
+    val shape = RoundedCornerShape(14.dp)
+    Surface(
+        modifier.softShadow(shape).testTag("emulator-pane"),
+        color = MaterialTheme.colorScheme.surface,
+        shape = shape,
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+    ) {
+        Column(Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            val shown = pane.shown
+            Row(
+                Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                Text(
+                    if (shown == null) "Android emulator" else "This computer · ${shown.title}",
+                    Modifier.weight(1f),
+                    style = MaterialTheme.typography.labelLarge,
+                    maxLines = 1,
+                )
+                pane.screens.filter { it != shown }.forEach { other ->
+                    AppOutlinedButton(
+                        onClick = { onIntent(TerminalsIntent.ChooseScreen(other.id)) },
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 3.dp),
+                    ) {
+                        Text("Show ${other.title}")
+                    }
+                }
+                AppOutlinedButton(
+                    onClick = {
+                        onIntent(
+                            TerminalsIntent.ArrangePane(
+                                if (pane.layout == PaneLayout.SIDE) PaneLayout.STACKED else PaneLayout.SIDE
+                            )
+                        )
+                    },
+                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 3.dp),
+                ) {
+                    Text(if (pane.layout == PaneLayout.SIDE) "Stack" else "Side by side")
+                }
+            }
+            val tools = pane.tools
+            when {
+                shown != null -> EmulatorScreen(shown, onIntent, picture, Modifier.weight(1f).fillMaxWidth())
+                tools == null || (tools.available && pane.looking) ->
+                    Text("Looking for Android emulators…", color = WorkspaceStyle.muted)
+                !tools.available ->
+                    Text(
+                        tools.message,
+                        Modifier.semantics { liveRegion = LiveRegionMode.Polite },
+                        color = MaterialTheme.colorScheme.error,
+                        style = MaterialTheme.typography.bodySmall,
+                    )
+                else ->
+                    Text(
+                        "No Android emulator is running on this computer. Start one, for example " +
+                            "in a terminal: emulator -avd <name>. A phone attached to the computer is never shown.",
+                        color = WorkspaceStyle.muted,
+                        style = MaterialTheme.typography.bodySmall,
+                    )
+            }
+            if (shown != null)
+                Row(
+                    Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    // Says once what the keyboard can do, since nothing else on the screen does.
+                    Text(
+                        "Click the screen to type. Latin letters, digits and signs only.",
+                        Modifier.weight(1f).align(Alignment.CenterVertically),
+                        color = WorkspaceStyle.muted,
+                        style = MaterialTheme.typography.bodySmall,
+                    )
+                    listOf("Back" to ScreenKey.BACK, "Home" to ScreenKey.HOME, "Recents" to ScreenKey.RECENTS)
+                        .forEach { (name, key) ->
+                            AppOutlinedButton(
+                                onClick = { onIntent(TerminalsIntent.ScreenEvent(ScreenInput.Key(key))) },
+                                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
+                            ) {
+                                Text(name)
+                            }
+                        }
+                }
+        }
+    }
+}
+
+/**
+ * The picture, kept at the emulator's shape, with the pointer and the keyboard turned into input.
+ * Keys are taken only while the picture has the focus, which a ring shows, so typing never lands
+ * in the wrong side of the split.
+ */
+@Composable
+private fun EmulatorScreen(
+    screen: DeviceScreen,
+    onIntent: (TerminalsIntent) -> Unit,
+    picture: EmulatorPicture,
+    modifier: Modifier,
+) {
+    // The shape of the latest picture; the listed size stands in until one has arrived.
+    var shape by remember(screen.id) { mutableStateOf(screen.width to screen.height) }
+    val send by rememberUpdatedState { event: ScreenInput -> onIntent(TerminalsIntent.ScreenEvent(event)) }
+    val focus = remember { FocusRequester() }
+    var focused by remember { mutableStateOf(false) }
+    Box(modifier, contentAlignment = Alignment.Center) {
+        Box(
+            Modifier.aspectRatio(shape.first.coerceAtLeast(1).toFloat() / shape.second.coerceAtLeast(1))
+                .border(
+                    2.dp,
+                    if (focused) MaterialTheme.colorScheme.primary else Color.Transparent,
+                    RoundedCornerShape(6.dp),
+                )
+                .padding(2.dp)
+                .background(Color.Black)
+                .testTag("emulator-screen")
+                .semantics {
+                    contentDescription =
+                        "${screen.title} on this computer. The picture cannot be described; " +
+                            "Back, Home and Recents are buttons below."
+                }
+                .focusRequester(focus)
+                .onFocusChanged { focused = it.isFocused }
+                .onKeyEvent { event ->
+                    if (event.type != KeyEventType.KeyDown) return@onKeyEvent false
+                    val input = keyInput(event.key, event.utf16CodePoint, event.isCtrlPressed || event.isAltPressed || event.isMetaPressed)
+                    if (input != null) send(input)
+                    input != null
+                }
+                .focusable()
+                .pointerInput(screen.id) {
+                    awaitEachGesture {
+                        fun fraction(value: Float, size: Int) = (value / size.coerceAtLeast(1)).coerceIn(0f, 1f)
+                        val down = awaitFirstDown()
+                        focus.requestFocus()
+                        var last = down.position
+                        send(ScreenInput.Touch(TouchPhase.DOWN, fraction(last.x, size.width), fraction(last.y, size.height)))
+                        while (true) {
+                            val change = awaitPointerEvent().changes.firstOrNull { it.id == down.id }
+                            if (change == null) {
+                                send(ScreenInput.Touch(TouchPhase.CANCEL, fraction(last.x, size.width), fraction(last.y, size.height)))
+                                break
+                            }
+                            last = change.position
+                            change.consume()
+                            if (!change.pressed) {
+                                send(ScreenInput.Touch(TouchPhase.UP, fraction(last.x, size.width), fraction(last.y, size.height)))
+                                break
+                            }
+                        }
+                    }
+                }
+        ) {
+            // Another emulator starts from an empty picture, never from the previous one's.
+            androidx.compose.runtime.key(screen.id) {
+                picture(screen, Modifier.fillMaxSize()) { width, height -> shape = width to height }
+            }
+        }
+    }
+}
+
+/**
+ * What a pressed key means for the emulator: one of the named keys, or the character it types.
+ * Null for a key with Ctrl, Alt or Meta, which stays a shortcut of the application.
+ */
+internal fun keyInput(key: Key, codePoint: Int, modified: Boolean): ScreenInput? {
+    if (modified) return null
+    val named =
+        when (key) {
+            Key.Enter, Key.NumPadEnter -> ScreenKey.ENTER
+            Key.Backspace -> ScreenKey.DELETE
+            Key.Escape -> ScreenKey.BACK
+            Key.DirectionUp -> ScreenKey.UP
+            Key.DirectionDown -> ScreenKey.DOWN
+            Key.DirectionLeft -> ScreenKey.LEFT
+            Key.DirectionRight -> ScreenKey.RIGHT
+            else -> null
+        }
+    if (named != null) return ScreenInput.Key(named)
+    // Only what the emulator can type; anything else would be dropped on the way.
+    return if (codePoint in 0x20..0x7E) ScreenInput.Text(codePoint.toChar().toString()) else null
+}

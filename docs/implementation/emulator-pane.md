@@ -1,6 +1,6 @@
 # Android emulator pane in Terminals
 
-2026-11-30. Architect design for ADR-039. The owner said on 2026-12-01 to implement it; steps 1 and 2 of stage 1 are done, see Done at the end. Nothing else in this file is implemented. It extends the terminal sharing of ADR-026 and the remote typing of ADR-033 and reuses their stream, relay, permission and audit patterns.
+2026-11-30. Architect design for ADR-039. The owner said on 2026-12-01 to implement it; steps 1 to 3 of stage 1 are done, see Done at the end: the pane shows and drives an emulator of the same computer. Nothing of the network part is implemented. It extends the terminal sharing of ADR-026 and the remote typing of ADR-033 and reuses their stream, relay, permission and audit patterns.
 
 ## What the user gets
 
@@ -283,3 +283,33 @@ For the later steps, from the review:
 
 - Two viewers share one touch state per emulator; the relay must let one device control at a time, or a touch needs an id.
 - Before the first picture the size comes from `wm size`, which does not follow rotation.
+
+### Stage 1, step 3: the local pane (2026-12-01)
+
+- **Terminals** has a chip **Emulator**. It opens a pane beside the terminal that shows a running emulator of this computer; a click or drag on the picture, the keyboard while the picture has the focus, and the buttons **Back**, **Home** and **Recents** go to the emulator.
+- The pane can be side by side or stacked (**Stack** / **Side by side**), and the border can be dragged. In a window narrower than 620 dp the terminal and the emulator take turns behind two tabs.
+- Emulators are looked for only while the pane is open, and a screen is read only while it is shown. Closing the pane stops both.
+- The pane says what is missing: Android tools not found, or no emulator running (with the command to start one, and that a phone is never shown).
+- `:shared:presentation`: `TerminalsPresenter` takes an optional `DeviceScreenHost`; state `EmulatorPaneState`; intents `Pane`, `ArrangePane`, `ChooseScreen`, `ScreenEvent`; `frames(id)` for the picture.
+- `:shared:ui`: new `EmulatorPane.kt`; `TerminalsScreen.kt` gains the chip, the split and the divider. The picture itself is drawn by the application through a slot, as the terminal is, so this module stays free of picture decoding.
+- `:apps:desktop`: new `EmulatorPicture.kt` (decodes off the UI thread); the session creates one `AdbScreenHost` and closes it with the workspace.
+- Tests: `TerminalsPresenterTest` (4 new), `TerminalsScreenTest` (3 new), `EmulatorPictureTest`. `./release-checks.sh clients` passes.
+
+Not done in this step, against the design above:
+
+- The split, its layout and the chosen emulator are not remembered after the application closes. They come with the settings storage in step 6.
+- No prototype update: the design was made in code and is shown in the test screenshot `kmp/shared/ui/build/reports/screens-terminals-emulator.png`.
+- Typing is Latin letters, digits and signs only (what `input text` can type); the pane says so.
+
+Not checked: the pane in the running application. The tests draw the pane with a stand-in picture; the adb host was checked against a real emulator in step 2; the two together were not run.
+
+**To check by hand before relying on it** (review finding, could not be settled by reading): keyboard focus between the native terminal and the pane. Type in the terminal, click the emulator picture and type, then click the terminal and type. Each time the keys must go where the focus ring is.
+
+Independent review of this step: no high finding. Fixed: a rotated emulator was drawn squashed (the box now takes its shape from the picture); switching emulators kept the previous picture; reopening the pane lost the choice and said "no emulator" before the first look had answered; the border position and the chosen tab reset on a layout change.
+
+Left as is:
+
+- A change of layout puts the terminal widget into a new place in the window; its content is kept by the application's widget cache, and it takes the focus again.
+- The border is moved with the pointer only.
+- Any mouse button taps; the wheel does nothing.
+- Each decoded picture is freed by the garbage collector, not at once.

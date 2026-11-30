@@ -355,4 +355,142 @@ class TerminalsPresenterTest {
         )
         running.cancelAndJoin()
     }
+
+    private class Screens : DeviceScreenHost {
+        val listed = MutableStateFlow(emptyList<DeviceScreen>())
+        override val screens = listed.asStateFlow()
+        val watchers
+            get() = listed.subscriptionCount.value
+        val inputs = mutableListOf<Pair<String, ScreenInput>>()
+        var toolChecks = 0
+        var tools = ScreenToolStatus(true, "adb 37 found")
+
+        override fun io(id: String): DeviceScreenIo? =
+            listed.value.find { it.id == id }?.let { screen ->
+                object : DeviceScreenIo {
+                    override val frames = kotlinx.coroutines.flow.flowOf(
+                        ScreenPicture(1, ScreenPictureFormat.JPEG, 1, 1, byteArrayOf(screen.id.last().code.toByte()))
+                    )
+
+                    override suspend fun input(event: ScreenInput) {
+                        inputs += screen.id to event
+                    }
+                }
+            }
+
+        override suspend fun tools(): ScreenToolStatus {
+            toolChecks++
+            return tools
+        }
+    }
+
+    private fun emulator(port: Int) = DeviceScreen("emulator-$port", "Pixel $port", 1080, 2400, true)
+
+    @Test
+    fun emulatorsAreLookedForOnlyWhileThePaneIsOpen() = runBlocking {
+        val screens = Screens()
+        screens.listed.value = listOf(emulator(5554), emulator(5556))
+        val presenter = TerminalsPresenter(Host(), screens = screens)
+        val running = launch { presenter.run() }
+        assertTrue(presenter.state.value.pane.offered)
+        kotlinx.coroutines.delay(200)
+        // Closed: no tool is asked and the list is not followed.
+        assertEquals(0, screens.watchers)
+        assertEquals(0, screens.toolChecks)
+        assertTrue(presenter.state.value.pane.screens.isEmpty())
+
+        presenter.handle(TerminalsIntent.Pane(true))
+        val open = withTimeout(5_000) { presenter.state.first { it.pane.screens.size == 2 } }.pane
+        assertEquals("emulator-5554", open.selected)
+        assertEquals(true, open.tools?.available)
+        assertEquals(1, screens.watchers)
+
+        presenter.handle(TerminalsIntent.ChooseScreen("emulator-5556"))
+        presenter.handle(TerminalsIntent.ChooseScreen("emulator-9999"))
+        assertEquals("Pixel 5556", presenter.state.value.pane.shown?.title)
+        // The chosen emulator stops: the pane falls back to the one still running.
+        screens.listed.value = listOf(emulator(5554))
+        withTimeout(5_000) { presenter.state.first { it.pane.selected == "emulator-5554" } }
+        presenter.handle(TerminalsIntent.ArrangePane(PaneLayout.STACKED))
+        assertEquals(PaneLayout.STACKED, presenter.state.value.pane.layout)
+
+        presenter.handle(TerminalsIntent.Pane(false))
+        withTimeout(5_000) { presenter.state.first { it.pane.screens.isEmpty() } }
+        withTimeout(5_000) { while (screens.watchers != 0) kotlinx.coroutines.delay(10) }
+        running.cancelAndJoin()
+    }
+
+    @Test
+    fun reopeningThePaneKeepsTheChoiceWhileTheHostLooksAgain() = runBlocking {
+        // Like the real host: the list is empty until its first look has answered.
+        val screens = Screens()
+        val presenter = TerminalsPresenter(Host(), screens = screens)
+        val running = launch { presenter.run() }
+        presenter.handle(TerminalsIntent.Pane(true))
+        withTimeout(5_000) { presenter.state.first { it.pane.looking } }
+        assertTrue(presenter.state.value.pane.screens.isEmpty())
+        screens.listed.value = listOf(emulator(5554), emulator(5556))
+        withTimeout(5_000) { presenter.state.first { it.pane.shown != null && !it.pane.looking } }
+        presenter.handle(TerminalsIntent.ChooseScreen("emulator-5556"))
+
+        presenter.handle(TerminalsIntent.Pane(false))
+        withTimeout(5_000) { presenter.state.first { it.pane.screens.isEmpty() } }
+        screens.listed.value = emptyList()
+        presenter.handle(TerminalsIntent.Pane(true))
+        withTimeout(5_000) { presenter.state.first { it.pane.looking } }
+        assertEquals("emulator-5556", presenter.state.value.pane.selected)
+        screens.listed.value = listOf(emulator(5554), emulator(5556))
+        assertEquals("Pixel 5556", withTimeout(5_000) { presenter.state.first { it.pane.shown != null } }.pane.shown?.title)
+
+        // Nothing appears: after a moment the pane stops saying that it is looking.
+        presenter.handle(TerminalsIntent.Pane(false))
+        screens.listed.value = emptyList()
+        presenter.handle(TerminalsIntent.Pane(true))
+        withTimeout(10_000) { presenter.state.first { it.pane.open && !it.pane.looking && it.pane.screens.isEmpty() && it.pane.tools != null } }
+        running.cancelAndJoin()
+    }
+
+    @Test
+    fun inputReachesOnlyTheEmulatorShownInAnOpenPane() = runBlocking {
+        val screens = Screens()
+        screens.listed.value = listOf(emulator(5554), emulator(5556))
+        val presenter = TerminalsPresenter(Host(), screens = screens)
+        val running = launch { presenter.run() }
+        val tap = ScreenInput.Key(ScreenKey.HOME)
+        // The pane is closed: nothing is listed, so nothing can be touched.
+        presenter.handle(TerminalsIntent.ScreenEvent(tap))
+        assertTrue(screens.inputs.isEmpty())
+
+        presenter.handle(TerminalsIntent.Pane(true))
+        withTimeout(5_000) { presenter.state.first { it.pane.shown != null } }
+        presenter.handle(TerminalsIntent.ScreenEvent(tap))
+        presenter.handle(TerminalsIntent.ChooseScreen("emulator-5556"))
+        presenter.handle(TerminalsIntent.ScreenEvent(ScreenInput.Text("hi")))
+        assertEquals(
+            listOf("emulator-5554" to tap, "emulator-5556" to ScreenInput.Text("hi")),
+            screens.inputs.toList(),
+        )
+        assertFalse(presenter.state.value.busy)
+        // Pictures come from the emulator asked for, and none from one that is not listed.
+        assertEquals('6'.code.toByte(), withTimeout(5_000) { presenter.frames("emulator-5556").first() }.bytes[0])
+        assertNull(kotlinx.coroutines.withTimeoutOrNull(700) { presenter.frames("emulator-9999").first() })
+        running.cancelAndJoin()
+    }
+
+    @Test
+    fun withoutAnEmulatorHostThePaneIsNotOfferedAndMissingToolsAreShown() = runBlocking {
+        val plain = TerminalsPresenter(Host())
+        plain.handle(TerminalsIntent.Pane(true))
+        assertFalse(plain.state.value.pane.offered)
+        assertFalse(plain.state.value.pane.open)
+
+        val screens = Screens().apply { tools = ScreenToolStatus(false, "Android tools were not found.") }
+        val presenter = TerminalsPresenter(Host(), screens = screens)
+        val running = launch { presenter.run() }
+        presenter.handle(TerminalsIntent.Pane(true))
+        val pane = withTimeout(5_000) { presenter.state.first { it.pane.tools != null } }.pane
+        assertEquals("Android tools were not found.", pane.tools?.message)
+        assertNull(pane.shown)
+        running.cancelAndJoin()
+    }
 }
