@@ -106,6 +106,7 @@ internal class DesktopSessionFactory : WorkspaceSessionFactory {
                 SqlTerminalSettings(database, dispatcher),
                 terminalAudit,
                 screenHost,
+                SqlDeviceScreenSettings(database, dispatcher),
                 calendar::display,
             ),
             terminalHost,

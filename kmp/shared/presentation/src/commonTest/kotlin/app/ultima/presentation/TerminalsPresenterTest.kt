@@ -382,6 +382,76 @@ class TerminalsPresenterTest {
             toolChecks++
             return tools
         }
+
+        val located = mutableListOf<String?>()
+
+        override suspend fun locate(toolsPath: String?): ScreenToolStatus {
+            located += toolsPath
+            return if (toolsPath == "/wrong") ScreenToolStatus(false, "No adb in that folder.")
+            else ScreenToolStatus(true, "Android tools found: ${toolsPath ?: "/sdk"}")
+        }
+    }
+
+    private class ScreenStore(var stored: DeviceScreenPreferences = DeviceScreenPreferences()) : DeviceScreenSettings {
+        var fail = false
+        var unreadable = false
+
+        override suspend fun load(): DeviceScreenPreferences {
+            if (unreadable) error("locked")
+            return stored
+        }
+
+        override suspend fun save(preferences: DeviceScreenPreferences) {
+            if (fail) error("disk full")
+            stored = preferences
+        }
+    }
+
+    @Test
+    fun thePaneLayoutAndTheToolsFolderAreRememberedOnThisDevice() = runBlocking {
+        val screens = Screens()
+        val store = ScreenStore(DeviceScreenPreferences(offer = true, control = true, toolsPath = "/opt/sdk", paneStacked = true, paneShare = 0.4f))
+        val presenter = TerminalsPresenter(Host(), screens = screens, screenSettings = store)
+        val running = launch { presenter.run() }
+        val pane = withTimeout(5_000) { presenter.state.first { it.pane.tools != null } }.pane
+        assertEquals(PaneLayout.STACKED, pane.layout)
+        assertEquals(0.4f, pane.share)
+        assertEquals("/opt/sdk", pane.toolsPath)
+        assertEquals(listOf<String?>("/opt/sdk"), screens.located)
+        // Restoring looks at the folder only: the pane stays closed and no tool is started.
+        assertFalse(pane.open)
+        assertEquals(0, screens.toolChecks)
+
+        presenter.handle(TerminalsIntent.ArrangePane(PaneLayout.SIDE))
+        presenter.handle(TerminalsIntent.ResizePane(5f))
+        presenter.handle(TerminalsIntent.ResizePane(Float.NaN))
+        assertEquals(SCREEN_PANE_SHARE_MAX, presenter.state.value.pane.share)
+        presenter.handle(TerminalsIntent.ToolsPath("  /wrong  "))
+        assertEquals("/wrong", presenter.state.value.pane.toolsPath)
+        assertEquals("No adb in that folder.", presenter.state.value.pane.tools?.message)
+        // The sharing choices stored for this device are kept as they were.
+        assertEquals(
+            DeviceScreenPreferences(offer = true, control = true, toolsPath = "/wrong", paneStacked = false, paneShare = SCREEN_PANE_SHARE_MAX),
+            store.stored,
+        )
+        // The sharing choices are changed elsewhere meanwhile: a drag never writes an old copy back.
+        store.stored = store.stored.copy(offer = false, control = false)
+        presenter.handle(TerminalsIntent.ResizePane(0.5f))
+        assertEquals(false to 0.5f, store.stored.offer to store.stored.paneShare)
+        // A record that cannot be read is left alone, not replaced by defaults.
+        store.unreadable = true
+        presenter.handle(TerminalsIntent.ArrangePane(PaneLayout.STACKED))
+        assertEquals(PaneLayout.STACKED, presenter.state.value.pane.layout)
+        store.unreadable = false
+        assertEquals(false, store.stored.paneStacked)
+        assertEquals("/wrong", store.stored.toolsPath)
+        // An empty field means "find them"; a store that fails still applies the choice.
+        store.fail = true
+        presenter.handle(TerminalsIntent.ToolsPath(""))
+        assertEquals("", presenter.state.value.pane.toolsPath)
+        assertNull(screens.located.last())
+        assertEquals(true, presenter.state.value.pane.tools?.available)
+        running.cancelAndJoin()
     }
 
     private fun emulator(port: Int) = DeviceScreen("emulator-$port", "Pixel $port", 1080, 2400, true)
@@ -488,7 +558,8 @@ class TerminalsPresenterTest {
         val presenter = TerminalsPresenter(Host(), screens = screens)
         val running = launch { presenter.run() }
         presenter.handle(TerminalsIntent.Pane(true))
-        val pane = withTimeout(5_000) { presenter.state.first { it.pane.tools != null } }.pane
+        // Opening the pane starts the tools once; what they answer replaces what was seen on disk.
+        val pane = withTimeout(5_000) { presenter.state.first { it.pane.tools?.available == false } }.pane
         assertEquals("Android tools were not found.", pane.tools?.message)
         assertNull(pane.shown)
         running.cancelAndJoin()

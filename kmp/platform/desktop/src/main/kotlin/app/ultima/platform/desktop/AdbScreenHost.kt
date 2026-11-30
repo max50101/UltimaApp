@@ -59,10 +59,13 @@ import kotlinx.coroutines.withContext
  * never through a shell of this computer.
  */
 class AdbScreenHost(
-    private val adb: Path? = findAdb(),
+    // Not named like the field below: inside this class's initializers the parameter would be
+    // read instead of the field, and a later change of the tools folder would go unnoticed.
+    found: Path? = findAdb(),
     /** Milliseconds of a clock that never jumps; only differences are used. */
     private val now: () -> Long = { System.nanoTime() / 1_000_000 },
 ) : DeviceScreenHost, AutoCloseable {
+    @Volatile private var adb: Path? = found
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val lock = Any()
     private val known = HashMap<String, Emulator>()
@@ -72,8 +75,8 @@ class AdbScreenHost(
                 try {
                     var listed = emptyList<DeviceScreen>()
                     while (true) {
-                        // adb not answering once is not the emulators leaving.
-                        listed = look() ?: listed
+                        // adb not answering once is not the emulators leaving; no adb at all is.
+                        listed = if (adb == null) emptyList() else look() ?: listed
                         emit(listed)
                         delay(LOOK_MILLIS)
                     }
@@ -87,16 +90,36 @@ class AdbScreenHost(
     override fun io(id: String): DeviceScreenIo? = synchronized(lock) { known[id] }
 
     override suspend fun tools(): ScreenToolStatus {
-        if (adb == null)
-            return ScreenToolStatus(
-                false,
-                "Android tools were not found. Install the Android SDK platform tools or set their folder.",
-            )
+        val tool =
+            adb
+                ?: return ScreenToolStatus(
+                    false,
+                    "Android tools were not found. Install the Android SDK platform tools or set their folder.",
+                )
         val version =
             run("version")?.toString(Charsets.UTF_8)?.lineSequence()?.firstOrNull { it.startsWith("Version ") }
-        return if (version != null) ScreenToolStatus(true, "adb ${version.removePrefix("Version ")} at $adb")
-        else ScreenToolStatus(false, "adb at $adb did not answer.")
+        return if (version != null) ScreenToolStatus(true, "adb ${version.removePrefix("Version ")} at $tool")
+        else ScreenToolStatus(false, "adb at $tool did not answer.")
     }
+
+    override suspend fun locate(toolsPath: String?): ScreenToolStatus =
+        withContext(Dispatchers.IO) {
+            val found = findAdb(toolsPath)
+            if (found != adb) {
+                adb = found
+                // What was listed belongs to the tools used before.
+                forget { true }
+            }
+            when {
+                found != null -> ScreenToolStatus(true, "Android tools found: $found")
+                toolsPath.isNullOrBlank() ->
+                    ScreenToolStatus(
+                        false,
+                        "Android tools were not found. Install the Android SDK platform tools or set their folder.",
+                    )
+                else -> ScreenToolStatus(false, "No adb in that folder. Give the SDK folder or its platform-tools folder.")
+            }
+        }
 
     override fun close() {
         scope.cancel()
@@ -304,7 +327,7 @@ class AdbScreenHost(
 
         /** One shell on the emulator for all input, without a terminal in between. */
         private fun open(): Process =
-            ProcessBuilder(checkNotNull(adb).toString(), "-s", serial, "shell", "-T")
+            ProcessBuilder((adb ?: throw IOException("adb is gone")).toString(), "-s", serial, "shell", "-T")
                 .redirectError(ProcessBuilder.Redirect.DISCARD)
                 .redirectOutput(ProcessBuilder.Redirect.DISCARD)
                 .start()

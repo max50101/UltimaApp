@@ -235,7 +235,8 @@ class AdbScreenHostTest {
             picture(Color.GREEN)
             assertEquals(2L, withTimeout(10_000) { io.frames.first() }.sequence)
             // A picture that cannot be read is skipped; the next good one arrives.
-            val waiting = launch { withTimeout(15_000) { assertEquals(3L, io.frames.first().sequence) } }
+            // A watcher that joins at once may still be handed picture 2; the next one is 3.
+            val waiting = launch { withTimeout(15_000) { assertEquals(3L, io.frames.first { it.sequence > 2 }.sequence) } }
             directory.resolve("screen.png").writeText("not a picture")
             delay(1_500)
             picture(Color.YELLOW)
@@ -243,6 +244,25 @@ class AdbScreenHostTest {
 
             watchers.forEach { it.cancel() }
             withTimeout(10_000) { while (host.io("emulator-5554") != null) delay(20) }
+        }
+    }
+
+    @Test fun anotherToolsFolderIsUsedAtOnceAndWhatWasListedIsForgotten() = runBlocking<Unit> {
+        AdbScreenHost(adb).use { host ->
+            listed(host)
+            assertNotNull(host.io("emulator-5554"))
+            // A folder without adb: said so, and nothing stays listed from the tools used before.
+            val missing = host.locate(directory.resolve("nowhere").toString())
+            assertFalse(missing.available)
+            assertNull(host.io("emulator-5554"))
+            assertFalse(host.tools().available)
+            // The list empties too, so no screen keeps showing an emulator that cannot be read.
+            withTimeout(15_000) { host.screens.first { it.isEmpty() } }
+            // The folder that holds the stand-in adb, given as a folder.
+            val found = host.locate(directory.toString())
+            assertTrue(found.available, found.message)
+            assertTrue(adb.toString() in found.message)
+            withTimeout(15_000) { while (host.io("emulator-5554") == null) delay(50) }
         }
     }
 

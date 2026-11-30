@@ -6,6 +6,10 @@ import kotlinx.coroutines.flow.StateFlow
 /** Most emulator screens one computer offers at once (ADR-039). */
 const val DEVICE_SCREEN_LIMIT = 2
 
+/** How much of the split the terminal may take; the emulator pane gets the rest. */
+const val SCREEN_PANE_SHARE_MIN = 0.25f
+const val SCREEN_PANE_SHARE_MAX = 0.8f
+
 /** Longest text one input event may carry. */
 const val SCREEN_TEXT_LIMIT = 500
 
@@ -112,7 +116,15 @@ interface DeviceScreenHost {
     /** Null once the emulator is gone. */
     fun io(id: String): DeviceScreenIo?
 
+    /** Starts the tools once to see that they answer. */
     suspend fun tools(): ScreenToolStatus
+
+    /**
+     * Uses the Android tools in [toolsPath], or finds them in the usual places when it is null.
+     * Answers from what is on disk, without starting anything. Emulators listed with the tools
+     * used before are forgotten.
+     */
+    suspend fun locate(toolsPath: String?): ScreenToolStatus
 }
 
 /** Emulator choices of this device (ADR-039). Everything is off unless chosen. */
@@ -123,6 +135,10 @@ data class DeviceScreenPreferences(
     val control: Boolean = false,
     /** Folder of the Android tools when the user set it by hand; null to find it automatically. */
     val toolsPath: String? = null,
+    /** The emulator pane below the terminal instead of beside it. */
+    val paneStacked: Boolean = false,
+    /** The terminal's part of the split, from [SCREEN_PANE_SHARE_MIN] to [SCREEN_PANE_SHARE_MAX]. */
+    val paneShare: Float = 0.6f,
 )
 
 /** Kept in the workspace's local database only: never synchronized, never in the outbox. */

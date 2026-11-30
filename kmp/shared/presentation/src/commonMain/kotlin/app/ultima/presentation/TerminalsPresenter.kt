@@ -2,6 +2,10 @@ package app.ultima.presentation
 
 import app.ultima.domain.DeviceScreen
 import app.ultima.domain.DeviceScreenHost
+import app.ultima.domain.DeviceScreenPreferences
+import app.ultima.domain.DeviceScreenSettings
+import app.ultima.domain.SCREEN_PANE_SHARE_MAX
+import app.ultima.domain.SCREEN_PANE_SHARE_MIN
 import app.ultima.domain.ScreenInput
 import app.ultima.domain.ScreenPicture
 import app.ultima.domain.ScreenToolStatus
@@ -38,6 +42,10 @@ data class EmulatorPaneState(
     val offered: Boolean = false,
     val open: Boolean = false,
     val layout: PaneLayout = PaneLayout.SIDE,
+    /** The terminal's part of the split; the pane gets the rest. */
+    val share: Float = 0.6f,
+    /** The folder of the Android tools the user set by hand; empty when they are found by themselves. */
+    val toolsPath: String = "",
     /** The running emulators of this computer; filled only while the pane is open. */
     val screens: List<DeviceScreen> = emptyList(),
     val selected: String? = null,
@@ -110,6 +118,12 @@ sealed interface TerminalsIntent {
 
     data class ArrangePane(val layout: PaneLayout) : TerminalsIntent
 
+    /** The border between terminal and pane was moved; [share] is the terminal's part. */
+    data class ResizePane(val share: Float) : TerminalsIntent
+
+    /** Where the Android tools are; blank to find them in the usual places. */
+    data class ToolsPath(val path: String) : TerminalsIntent
+
     /** Shows another running emulator in the pane. */
     data class ChooseScreen(val id: String) : TerminalsIntent
 
@@ -124,6 +138,8 @@ class TerminalsPresenter(
     private val audit: TerminalAudit? = null,
     /** Emulators of this computer for the pane beside the terminal; null where there are none. */
     private val screens: DeviceScreenHost? = null,
+    /** Remembers the pane's layout and the tools folder on this device; null keeps them for the run only. */
+    private val screenSettings: DeviceScreenSettings? = null,
     private val display: (Long) -> String = { it.toString() },
 ) {
     private val mutable =
@@ -138,7 +154,12 @@ class TerminalsPresenter(
             val loaded = stored.load()
             mutable.update { it.copy(preferences = loaded) }
         }
-        if (screens != null) launch { followScreens(screens) }
+        // On its own, so a folder that is slow to look at never holds the terminals back.
+        if (screens != null)
+            launch {
+                restorePane(screens)
+                followScreens(screens)
+            }
         // Lines are written when typing starts and ends; the shares change at the same moments.
         if (audit != null)
             launch {
@@ -168,6 +189,60 @@ class TerminalsPresenter(
                 }
             }
 
+    /** The remembered layout and tools folder. Starts no tool: the folder is only looked at. */
+    private suspend fun restorePane(host: DeviceScreenHost) =
+        paneGate.withLock {
+            val stored =
+                try {
+                    screenSettings?.load()
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (_: Exception) {
+                    null // Not readable: the defaults apply for this run.
+                } ?: DeviceScreenPreferences()
+            val tools = locate(host, stored.toolsPath)
+            mutable.update {
+                it.copy(
+                    pane =
+                        it.pane.copy(
+                            layout = if (stored.paneStacked) PaneLayout.STACKED else PaneLayout.SIDE,
+                            share = stored.paneShare,
+                            toolsPath = stored.toolsPath.orEmpty(),
+                            tools = tools,
+                        )
+                )
+            }
+        }
+
+    private suspend fun locate(host: DeviceScreenHost, path: String?): ScreenToolStatus =
+        try {
+            host.locate(path)
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            ScreenToolStatus(false, "The Android tools could not be looked for.")
+        }
+
+    /** One change of the pane's stored choices at a time, so none overtakes another. */
+    private val paneGate = Mutex()
+
+    /**
+     * Changes what is stored for this device, starting from what is stored now and not from what
+     * was read at start: the sharing choices in the same record are not this presenter's, and
+     * must not be written back from an old copy. When the record cannot be read, nothing is
+     * written, so a failure never replaces it with defaults.
+     */
+    private suspend fun remember(change: (DeviceScreenPreferences) -> DeviceScreenPreferences) {
+        val store = screenSettings ?: return
+        try {
+            store.save(change(store.load()))
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            // The choice applies until the application closes; it could not be remembered.
+        }
+    }
+
     /** Looks for emulators only while the pane is open, so a closed pane starts no tool. */
     private suspend fun followScreens(host: DeviceScreenHost) = coroutineScope {
         mutable
@@ -179,6 +254,8 @@ class TerminalsPresenter(
                     return@collectLatest
                 }
                 mutable.update { it.copy(pane = it.pane.copy(looking = true)) }
+                // Looks at the folder again first: the tools may have been installed since.
+                paneGate.withLock { locate(host, mutable.value.pane.toolsPath.ifEmpty { null }) }
                 val tools =
                     try {
                         host.tools()
@@ -221,6 +298,7 @@ class TerminalsPresenter(
     private companion object {
         /** How long an empty list after opening the pane still counts as "looking". */
         const val LOOKING_MILLIS = 4_000L
+        const val TOOLS_PATH_LIMIT = 1_000
     }
 
     suspend fun handle(intent: TerminalsIntent) {
@@ -230,7 +308,30 @@ class TerminalsPresenter(
                 return
             }
             is TerminalsIntent.ArrangePane -> {
-                mutable.update { it.copy(pane = it.pane.copy(layout = intent.layout)) }
+                paneGate.withLock {
+                    mutable.update { it.copy(pane = it.pane.copy(layout = intent.layout)) }
+                    remember { it.copy(paneStacked = intent.layout == PaneLayout.STACKED) }
+                }
+                return
+            }
+            is TerminalsIntent.ResizePane -> {
+                if (!intent.share.isFinite()) return
+                val share = intent.share.coerceIn(SCREEN_PANE_SHARE_MIN, SCREEN_PANE_SHARE_MAX)
+                paneGate.withLock {
+                    mutable.update { it.copy(pane = it.pane.copy(share = share)) }
+                    remember { it.copy(paneShare = share) }
+                }
+                return
+            }
+            is TerminalsIntent.ToolsPath -> {
+                val host = screens ?: return
+                val path = intent.path.trim().take(TOOLS_PATH_LIMIT)
+                // Under the gate, so the host, the screen and the store end on the same folder.
+                paneGate.withLock {
+                    val tools = locate(host, path.ifEmpty { null })
+                    mutable.update { it.copy(pane = it.pane.copy(toolsPath = path, tools = tools)) }
+                    remember { it.copy(toolsPath = path.ifEmpty { null }) }
+                }
                 return
             }
             is TerminalsIntent.ChooseScreen -> {

@@ -397,6 +397,44 @@ private fun FeaturesPane(
             )
         )
         GroupNote("Terminals that are already open keep their current sharing.")
+        if (terminals.pane.offered) {
+            GroupLabel("Android emulator beside the terminal")
+            var folder by remember(terminals.pane.toolsPath) { mutableStateOf(terminals.pane.toolsPath) }
+            SettingsGroup(
+                listOf {
+                    SettingsRow(
+                        "Android tools location",
+                        terminals.pane.tools?.message ?: "Found by themselves when the field is empty.",
+                        lead = { SettingsTile(WorkspaceDestination.TERMINALS, Color(0xFF71829D)) },
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            OutlinedTextField(
+                                folder,
+                                { folder = it },
+                                Modifier.width(260.dp).testTag("emulator-tools-path").semantics {
+                                    contentDescription = "Folder of the Android SDK or its platform-tools"
+                                },
+                                singleLine = true,
+                                placeholder = { Text("Found automatically") },
+                                textStyle = MaterialTheme.typography.bodySmall,
+                            )
+                            AppOutlinedButton(
+                                onClick = { onTerminals(TerminalsIntent.ToolsPath(folder)) },
+                                enabled = folder.trim() != terminals.pane.toolsPath,
+                            ) {
+                                Text("Use")
+                            }
+                        }
+                    }
+                }
+            )
+            GroupNote(
+                "Used to show a running Android emulator of this computer in Terminals. Leave the field empty to look in ANDROID_HOME, the default SDK folder and PATH. Nothing is started until you open the emulator pane."
+            )
+        }
         GroupLabel("Typing from other devices")
         if (terminals.audit.isEmpty())
             GroupNote("Nothing yet. When and how much was typed is kept on this device; never what was typed.")

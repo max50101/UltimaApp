@@ -1,6 +1,6 @@
 # Android emulator pane in Terminals
 
-2026-11-30. Architect design for ADR-039. The owner said on 2026-12-01 to implement it; steps 1 to 3 of stage 1 are done, see Done at the end: the pane shows and drives an emulator of the same computer. Nothing of the network part is implemented. It extends the terminal sharing of ADR-026 and the remote typing of ADR-033 and reuses their stream, relay, permission and audit patterns.
+2026-11-30. Architect design for ADR-039. The owner said on 2026-12-01 to implement it; the local part of stage 1 is done, see Done at the end: the pane shows and drives an emulator of the same computer and remembers its layout. Nothing of the network part is implemented; the next step of the revised order is the decoder spike. It extends the terminal sharing of ADR-026 and the remote typing of ADR-033 and reuses their stream, relay, permission and audit patterns.
 
 ## What the user gets
 
@@ -313,3 +313,18 @@ Left as is:
 - The border is moved with the pointer only.
 - Any mouse button taps; the wheel does nothing.
 - Each decoded picture is freed by the garbage collector, not at once.
+
+### Stage 1: the pane's memory and the tools folder (2026-12-01)
+
+The part of "permissions" in the revised order that has a use before anything is shared.
+
+- **Remembered on this device:** side by side or stacked, and where the border is. Not remembered: that the pane was open. It starts closed, so the application starts no adb process by itself.
+- **Settings → Features → Android emulator beside the terminal:** the row **Android tools location** shows what was found, takes a folder (the SDK or its `platform-tools`) and applies it at once; an empty field means "find them". Shown only where emulators can be shown and Terminals is not hidden.
+- Stored in the existing local table `device_setting` (keys `emulator.*`), so no migration was needed. Never synchronized.
+- `:shared:data`, new `SqlDeviceScreenSettings.kt`. `DeviceScreenHost.locate(toolsPath)` looks for the tools on disk without starting them; `AdbScreenHost` can change its adb while running and forgets what the previous one listed.
+- **Not built yet, on purpose:** the two switches "Show this computer's Android emulators to my devices" and "Let my devices control them". Their values have a place in the store and read as off; the switches come with the step that makes them do something, so no switch is shown that changes nothing.
+- Tests: `DeviceScreenSettingsTest`, one more case each in `TerminalsPresenterTest`, `AdbScreenHostTest` and `SettingsScreenTest`. `./release-checks.sh clients` passes.
+
+Independent review: no high finding. Fixed: after a wrong folder an emulator stayed listed without a picture (the list now empties when there is no adb); the store was written from a copy read at start, which would later have written old sharing choices back (each change now starts from what is stored, and writes nothing when that cannot be read); two changes at once could end on different folders (one at a time now); a folder slow to look at held the terminals back at start. A defect found by the new test while fixing: inside the host a constructor parameter hid the field of the same name, so a changed tools folder went unnoticed by the list.
+
+Left as is: `~` in the folder is not expanded; the status line names the full path, which stays on this device.

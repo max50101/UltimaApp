@@ -39,6 +39,8 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.*
 import androidx.compose.ui.unit.dp
 import app.ultima.domain.RelayState
+import app.ultima.domain.SCREEN_PANE_SHARE_MAX
+import app.ultima.domain.SCREEN_PANE_SHARE_MIN
 import app.ultima.domain.RemoteTerminal
 import app.ultima.domain.TERMINAL_SESSION_LIMIT
 import app.ultima.domain.TERMINAL_TITLE_LIMIT
@@ -236,7 +238,9 @@ fun TerminalsScreen(
                     }
             }
             // Kept outside the branches below, so a change of layout does not reset them.
-            var share by remember { mutableStateOf(0.6f) }
+            // Follows the remembered border; while it is dragged the pointer decides.
+            var share by remember(state.pane.share) { mutableStateOf(state.pane.share) }
+            val keepShare = { onIntent(TerminalsIntent.ResizePane(share)) }
             var showEmulator by remember { mutableStateOf(true) }
             if (!state.pane.open) terminal(Modifier.fillMaxWidth().weight(1f))
             else
@@ -265,14 +269,14 @@ fun TerminalsScreen(
                             val total = constraints.maxWidth.coerceAtLeast(1)
                             Row(Modifier.fillMaxSize()) {
                                 terminal(Modifier.fillMaxHeight().weight(share))
-                                SplitDivider(vertical = true) { share = (share + it / total).coerceIn(0.25f, 0.8f) }
+                                SplitDivider(vertical = true, keepShare) { share = (share + it / total).coerceIn(SCREEN_PANE_SHARE_MIN, SCREEN_PANE_SHARE_MAX) }
                                 emulator(Modifier.fillMaxHeight().weight(1f - share))
                             }
                         } else {
                             val total = constraints.maxHeight.coerceAtLeast(1)
                             Column(Modifier.fillMaxSize()) {
                                 terminal(Modifier.fillMaxWidth().weight(share))
-                                SplitDivider(vertical = false) { share = (share + it / total).coerceIn(0.25f, 0.8f) }
+                                SplitDivider(vertical = false, keepShare) { share = (share + it / total).coerceIn(SCREEN_PANE_SHARE_MIN, SCREEN_PANE_SHARE_MAX) }
                                 emulator(Modifier.fillMaxWidth().weight(1f - share))
                             }
                         }
@@ -284,14 +288,15 @@ fun TerminalsScreen(
 
 /** The bar between the two parts of the split; dragging it moves the border. */
 @Composable
-private fun SplitDivider(vertical: Boolean, onDrag: (Float) -> Unit) {
+private fun SplitDivider(vertical: Boolean, onDone: () -> Unit, onDrag: (Float) -> Unit) {
     val drag by rememberUpdatedState(onDrag)
+    val done by rememberUpdatedState(onDone)
     Box(
         (if (vertical) Modifier.fillMaxHeight().width(12.dp) else Modifier.fillMaxWidth().height(12.dp))
             .testTag("split-divider")
             .semantics { contentDescription = "Border between the terminal and the emulator. Drag to move it." }
             .pointerInput(vertical) {
-                detectDragGestures { change, amount ->
+                detectDragGestures(onDragEnd = { done() }) { change, amount ->
                     change.consume()
                     drag(if (vertical) amount.x else amount.y)
                 }
