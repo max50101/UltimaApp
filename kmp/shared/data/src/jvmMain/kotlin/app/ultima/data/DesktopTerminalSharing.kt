@@ -36,6 +36,8 @@ class DesktopTerminalSharing(
     private val sync: SqlServerSync,
     private val transport: SyncTransport,
     private val audit: TerminalAudit? = null,
+    /** Other features that take part in the one stream this class keeps (ADR-039). */
+    private val parts: List<RelayPart> = emptyList(),
     private val now: () -> Long = System::currentTimeMillis,
     /** How long sessions listed before a reconnect are kept while their source may still return. */
     private val graceMillis: Long = 10_000,
@@ -91,15 +93,15 @@ class DesktopTerminalSharing(
      * publish and withdrawal go ahead of everything else and are never dropped, so turning typing
      * off or stopping a share always reaches the server.
      */
-    private class Line(val frames: Channel<TerminalFrame>) {
+    private class Line(val frames: Channel<TerminalFrame>) : RelayLine {
         val waiting = java.util.concurrent.atomic.AtomicInteger()
         val control = Channel<TerminalFrame>(Channel.UNLIMITED)
 
-        fun control(frame: TerminalFrame) {
+        override fun control(frame: TerminalFrame) {
             control.trySend(frame)
         }
 
-        fun offer(frame: TerminalFrame): Boolean =
+        override fun offer(frame: TerminalFrame): Boolean =
             frames.trySend(frame).isSuccess.also { if (it) waiting.incrementAndGet() }
 
         suspend fun send(frame: TerminalFrame) {
@@ -501,6 +503,20 @@ class DesktopTerminalSharing(
                 }
                 // Size, title and ended shells are passed on when they happen.
                 launch { host.sessions.collect { follow(it) } }
+                // The other features on this stream; each ends with it.
+                val agreed = minOf(wanted, hello.protocol)
+                parts.forEach { part ->
+                    launch {
+                        // A fault in another feature must not end the stream terminals depend on.
+                        try {
+                            part.serve(agreed, line)
+                        } catch (cancelled: CancellationException) {
+                            throw cancelled
+                        } catch (_: Exception) {
+                            // That feature is out for this stream; the next stream serves it again.
+                        }
+                    }
+                }
                 // Sources may reconnect a little later than this device; then the list settles.
                 launch {
                     delay(graceMillis)
@@ -548,6 +564,15 @@ class DesktopTerminalSharing(
                             }
                         else -> Unit
                     }
+                    // After terminal sharing, so the other features see the same order of frames.
+                    for (part in parts)
+                        try {
+                            part.received(frame)
+                        } catch (cancelled: CancellationException) {
+                            throw cancelled
+                        } catch (_: Exception) {
+                            // See above: the stream goes on.
+                        }
                 }
                 // The server closed the stream: stop the writer, the watcher and every pump.
                 coroutineContext.cancelChildren()

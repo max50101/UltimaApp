@@ -1,6 +1,6 @@
 # Android emulator pane in Terminals
 
-2026-11-30. Architect design for ADR-039. The owner said on 2026-12-01 to implement it; the local part of stage 1 is done, see Done at the end: the pane shows and drives an emulator of the same computer and remembers its layout. Nothing of the network part is implemented; the owner chose FFmpeg after the decoder spike, and the pane now shows the emulator's video locally (see "Local video" at the end). The next step is the network part. It extends the terminal sharing of ADR-026 and the remote typing of ADR-033 and reuses their stream, relay, permission and audit patterns.
+2026-11-30. Architect design for ADR-039. The owner said on 2026-12-01 to implement it; the local part of stage 1 is done, see Done at the end: the pane shows and drives an emulator of the same computer and remembers its layout. Nothing of the network part is implemented; the owner chose FFmpeg after the decoder spike, and the pane now shows the emulator's video locally (see "Local video" at the end). The network part has begun: the stream can now carry a second feature (see "Network part" at the end). It extends the terminal sharing of ADR-026 and the remote typing of ADR-033 and reuses their stream, relay, permission and audit patterns.
 
 ## What the user gets
 
@@ -416,3 +416,16 @@ Known and left:
 - **Each picture is copied three times** on its way to the screen (about 4.6 MB each at 720×1600). Most are skipped when the screen is slower than the stream; to measure in the running application.
 - **Touches are still sent when the finger lifts** (tap or swipe). The emulator takes single touch events in about 0.1 s, so following the finger live is possible and not done yet.
 - **For streams from other devices** (next step): FFmpeg 6.1.1 is from 2023 and will read data that came through the server; the size limit and the refusal of damaged frames are in place, an upgrade should be considered before the network part is offered.
+
+## Network part
+
+### Step 1: a second feature on the one stream (2026-12-01)
+
+Step 4 of the revised order begins with what the design called the stream ownership refactoring. No behaviour of terminal sharing changes.
+
+- The server keeps one stream per device and replaces an older one, so screens cannot have a stream of their own. `DesktopTerminalSharing` keeps owning the stream, its reconnects and its queue, and takes a list of `RelayPart`s (new, `RelayPart.kt`): each is served when a stream opens, with the protocol agreed for it and a `RelayLine` to send on, is cancelled when the stream ends, and is handed every frame that arrives after terminal sharing has dealt with it.
+- This is smaller than moving the stream out of the class, which the design proposed: the 800 lines of reconnect, grace period and typing logic stay where their tests are. What the design wanted from the move, that a sibling component handles screens on the same stream, is what the hook gives.
+- A fault in a part does not end the stream.
+- Test: `TerminalSharingTest.anotherFeatureTakesPartInTheOneStreamAndIsServedAgainAfterAReconnect`, against the real relay with PostgreSQL: what a part sends reaches the server, arriving frames reach the part in order, a part that throws leaves the stream up, and after a broken connection the part is served again. `python3 backend/scripts/test-postgres.py --clients` and `./release-checks.sh clients` pass.
+
+Open before the next step, for the owner: the design says video travels as binary frames. The stream, the client transport and the relay carry JSON text frames only today, so binary frames mean a second frame path through all three. Sending each video frame as base64 inside a text frame, as terminal output already is, needs none of that and costs a third more data: about 4 instead of 3 Mbit/s at the measured rate, on the home network. Proposed: text frames first, binary when the public server (ADR-031) makes the data rate matter.

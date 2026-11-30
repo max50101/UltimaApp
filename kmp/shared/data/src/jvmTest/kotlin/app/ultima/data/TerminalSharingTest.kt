@@ -328,6 +328,96 @@ class TerminalSharingTest {
         }
     }
 
+    /** Offers one made-up session on every stream it is served on, and keeps what it is told. */
+    private class Part(private val recipients: List<String>) : RelayPart {
+        val served = java.util.concurrent.CopyOnWriteArrayList<Int>()
+        val ended = AtomicInteger()
+        val seen = java.util.concurrent.CopyOnWriteArrayList<TerminalFrame>()
+
+        override suspend fun serve(protocol: Int, line: RelayLine) {
+            served += protocol
+            line.control(Publish("part-1", "From another feature", 80, 24, recipients))
+            try {
+                awaitCancellation()
+            } finally {
+                ended.incrementAndGet()
+            }
+        }
+
+        override suspend fun received(frame: TerminalFrame) {
+            if (frame is Failure && frame.code == "break_the_part") error("a fault in this feature")
+            seen += frame
+        }
+    }
+
+    @Test
+    fun anotherFeatureTakesPartInTheOneStreamAndIsServedAgainAfterAReconnect() = runBlocking<Unit> {
+        org.junit.Assume.assumeTrue("Dedicated PostgreSQL required", System.getenv("ULTIMA_TEST_DATABASE_URL") != null)
+        val url = requireNotNull(System.getenv("ULTIMA_TEST_DATABASE_URL"))
+        val user = requireNotNull(System.getenv("ULTIMA_TEST_DATABASE_USER"))
+        val password = requireNotNull(System.getenv("ULTIMA_TEST_DATABASE_PASSWORD"))
+        val schema = "terminal_" + UUID.randomUUID().toString().replace("-", "")
+        Flyway.configure().dataSource(url, user, password).schemas(schema).defaultSchema(schema).load().migrate()
+        val store = PgStore(url + (if ('?' in url) "&" else "?") + "currentSchema=$schema", user, password)
+        val server = embeddedServer(Netty, port = 0, host = "127.0.0.1") { foundation(store) }.start()
+        try {
+            val connection =
+                ServerConnection("http://127.0.0.1:${server.engine.resolvedConnectors().first().port}", allowLoopbackHttp = true)
+            DesktopSyncTransport().use { transport ->
+                val line = Line(transport)
+                Client(line).use { first ->
+                    Client(transport).use { second ->
+                        val identities = IdentityService(store)
+                        assertTrue(first.sync.pair(connection, identities.bootstrap("Personal").code, "Desktop", true, false))
+                        val ticket = first.sync.createPairing()
+                        assertFalse(second.sync.pair(connection, ticket, "Laptop", true, false))
+                        first.sync.confirmPairing(first.sync.devices().second.single().id)
+                        assertTrue(second.sync.pair(connection, ticket, "Laptop", true, false))
+                        first.sync.refreshInbox()
+                        val (viewer, viewerToken) = requireNotNull(second.sync.terminalAccess.first())
+
+                        val host = Host()
+                        val part = Part(listOf(viewer.deviceId))
+                        val sharing = DesktopTerminalSharing(host, first.sync, line, null, listOf(part)) { 20 }
+                        val running = launch { sharing.run() }
+                        until("online") { sharing.status.value.relay == RelayState.ONLINE }
+                        // Served once, with the protocol agreed for this stream.
+                        until("served") { part.served.size == 1 }
+                        assertEquals(TERMINAL_PROTOCOL_INPUT, part.served.single())
+
+                        transport.terminalStream(connection, viewerToken) { stream ->
+                            assertEquals(Hello(TERMINAL_PROTOCOL), stream.next())
+                            // What the part sent went out on the terminal stream and reached the server.
+                            until("offered") { stream.await<Directory>().sources.any { it.sessionId == "part-1" } }
+
+                            // Frames that arrive are handed to the part as well, in order.
+                            line.inject(Failure("made_up_one"))
+                            // A fault in the part does not end the stream or stop later frames.
+                            line.inject(Failure("break_the_part"))
+                            line.inject(Failure("made_up_two"))
+                            until("told") { part.seen.filterIsInstance<Failure>().map { it.code } == listOf("made_up_one", "made_up_two") }
+                            // Terminal sharing itself goes on as before.
+                            assertEquals(RelayState.ONLINE, sharing.status.value.relay)
+
+                            // The stream breaks: the part's turn ends, and on the next stream it is
+                            // served again and offers its session again.
+                            line.cut()
+                            until("ended") { part.ended.get() == 1 }
+                            // The server forgets what this device offered when its stream ends.
+                            until("withdrawn") { stream.await<Directory>().sources.none { it.sessionId == "part-1" } }
+                            until("served again") { part.served.size == 2 }
+                            until("offered again") { stream.await<Directory>().sources.any { it.sessionId == "part-1" } }
+                        }
+                        running.cancelAndJoin()
+                        assertEquals(2, part.ended.get())
+                    }
+                }
+            }
+        } finally {
+            server.stop(0, 1000)
+        }
+    }
+
     @Test
     fun aSecondDeviceWatchesReadOnlyAndRecoversAfterTheConnectionBreaks() = runBlocking<Unit> {
         org.junit.Assume.assumeTrue("Dedicated PostgreSQL required", System.getenv("ULTIMA_TEST_DATABASE_URL") != null)
