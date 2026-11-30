@@ -1,6 +1,6 @@
 # Android emulator pane in Terminals
 
-2026-11-30. Architect design for ADR-039. The owner said on 2026-12-01 to implement it; the local part of stage 1 is done, see Done at the end: the pane shows and drives an emulator of the same computer and remembers its layout. Nothing of the network part is implemented; the next step of the revised order is the decoder spike. It extends the terminal sharing of ADR-026 and the remote typing of ADR-033 and reuses their stream, relay, permission and audit patterns.
+2026-11-30. Architect design for ADR-039. The owner said on 2026-12-01 to implement it; the local part of stage 1 is done, see Done at the end: the pane shows and drives an emulator of the same computer and remembers its layout. Nothing of the network part is implemented; the decoder spike is done (see "Decoder spike results" at the end) and waits for the owner's choice of decoder. It extends the terminal sharing of ADR-026 and the remote typing of ADR-033 and reuses their stream, relay, permission and audit patterns.
 
 ## What the user gets
 
@@ -328,3 +328,52 @@ The part of "permissions" in the revised order that has a use before anything is
 Independent review: no high finding. Fixed: after a wrong folder an emulator stayed listed without a picture (the list now empties when there is no adb); the store was written from a copy read at start, which would later have written old sharing choices back (each change now starts from what is stored, and writes nothing when that cannot be read); two changes at once could end on different folders (one at a time now); a folder slow to look at held the terminals back at start. A defect found by the new test while fixing: inside the host a constructor parameter hid the field of the same name, so a changed tools folder went unnoticed by the list.
 
 Left as is: `~` in the folder is not expanded; the status line names the full path, which stays on this device.
+
+## Decoder spike results
+
+2026-12-01, development PC (elementary OS, 12 CPU threads, Java 21). Throwaway programs outside the repository; no project file other than this one changed. Libraries were fetched from Maven Central into a temporary folder with the owner's word. Input: two 10-second recordings of the test emulator (`Medium_Phone_API_37.0`, started with `-no-window -read-only`) while its notification shade was opened and closed. **The Mac was not measured.**
+
+The emulator's stream: H.264 Constrained Baseline, one key frame at the start and none after it (83 frames at 720×1600, 111 at 1080×2400 in 10 seconds, sent only while the screen changes).
+
+| | JCodec 0.2.5 | FFmpeg 6.1.1 through bytedeco 1.5.10 |
+|---|---|---|
+| Kind | Pure Java, no native part | Native libraries, one set per platform |
+| Size added to the package | 2.1 MB, the same for every platform | 24 MB Linux x86-64; 18.5 MB macOS arm64; 21.6 MB macOS x86-64 (the Mac bundle carries both) |
+| Decode, 720×1600, per frame | median 14 ms, 95th percentile 18 ms | median 1.0 ms, 95th percentile 1.8 ms |
+| To RGB, 720×1600, per frame | 3.2 ms | 0.3 ms |
+| Decode, 1080×2400, per frame | median 28 ms, 95th percentile 43 ms | median 2.4 ms, 95th percentile 5.3 ms |
+| To RGB, 1080×2400, per frame | 7.5 ms | 0.7 ms |
+| Frames per second it can keep up with, one thread | about 58 at 720×1600, about 27 at 1080×2400 | several hundred |
+| First use | No start cost measured beyond the first frames (first run up to 95 ms for one frame) | 0.24 s to load the native libraries |
+| Licence | FreeBSD (two-clause BSD), from its published project file | The library reports "LGPL version 3 or later" |
+| Maintenance | Last release June 2019 | Current |
+| A broken stream | A Java exception (seen once in the spike, from the harness reusing a buffer) | A native decoder: a fault there can take the application down |
+
+Correctness of JCodec: frames 0, 40 and 82 of the 720×1600 recording were compared with the same frames from FFmpeg. They agree to 46.5 to 49.8 dB (PSNR) after conversion to RGB, which is no visible difference. The two convert colours slightly differently, so the comparison cannot show whether the small drop at the last frame is drift; a longer recording should be compared in the acceptance run.
+
+Restart and first frame, which the design had left open:
+
+| Check | Result |
+|---|---|
+| A recording started on a **still** screen | First bytes and the key frame after 0.10 s, three times in a row; the key frame is about 40 KB at 720×1600 |
+| A recording started, then movement after 1.5 s | Frames follow 0.10 to 0.18 s after the input command was sent |
+| Key frames while recording | Only the first one |
+
+Consequences for the design:
+
+- **A restart is cheap.** Giving a late viewer a key frame, or recovering a viewer that fell behind, costs about a tenth of a second. The rule "restart at most once per second" stands.
+- **No screenshot is needed for the first picture.** The recording itself delivers a full picture at once, also when nothing moves. Screenshots stay only as what a viewer without a decoder would use; with a decoder in every client they are not needed for video at all.
+- **A viewer that joins late cannot use the running stream**, because there is no second key frame; the restart is the only way, as assumed.
+
+### Recommendation
+
+JCodec for the desktop application, at 720 pixels wide.
+
+- Nothing native: the same 2 MB for Linux and macOS, no per-platform packaging, and a broken stream ends in an exception instead of a fault in native code. The stream comes through the server, so this matters.
+- Fast enough: 17 ms a frame at 720×1600 leaves room for 30 frames a second on one thread. At the emulator's full 1080×2400 it would not, so the source records at 720 wide, which is also what the data-rate measurements used.
+- The stream is Constrained Baseline, the simplest profile, which is what an old decoder handles best. If a future emulator sends another profile, the pane must say so and fall back to still pictures; the stage 1 path stays for that.
+- Risks to accept: the library has had no release since 2019, so defects in it are ours to work around; not measured on the Mac (pure Java, so it is expected to work, at unknown speed); correctness checked on three frames only.
+
+FFmpeg remains the alternative when speed at full resolution matters more than package size and the licence terms of LGPL 3 are acceptable for distribution.
+
+To run the same measurement on the Mac: copy the two recordings and the two small programs from the spike folder, and run `java -cp "lib/*" JcodecSpike.java rec720.h264 rec1080.h264`. The owner's word on the dependency is needed before any of it enters the project.
