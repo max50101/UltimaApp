@@ -18,6 +18,13 @@ const val TERMINAL_PROTOCOL = 1
 /** The newest protocol: typing into a shared session (ADR-033). */
 const val TERMINAL_PROTOCOL_INPUT = 2
 
+/**
+ * Protocol 3 (ADR-039): the screen of an Android emulator on the same stream. The offer, the
+ * watching and the input are JSON frames like the others; the video itself travels as binary
+ * frames, see [ScreenVideoFrame]. A peer of an older protocol is never sent anything about screens.
+ */
+const val TERMINAL_PROTOCOL_SCREENS = 3
+
 const val TERMINAL_STREAM_PATH = "/v1/terminals/stream"
 
 /** Sessions one source device may publish at once. */
@@ -33,6 +40,20 @@ const val TERMINAL_SNAPSHOT_MAX_BYTES = 256 * 1024
 /** Decoded size limit of one [TerminalFrame.Input], and typed bytes one viewer may send per second and session. */
 const val TERMINAL_INPUT_MAX_BYTES = 4 * 1024
 const val TERMINAL_INPUT_BYTES_PER_SECOND = 64 * 1024
+
+/** Emulator screens one source device may offer at once, and viewers one screen may have. */
+const val SCREEN_MAX_PUBLISHED = 2
+const val SCREEN_MAX_VIEWERS = 4
+
+/** Size limit of one video frame's data, and video bytes one screen may send per second. */
+const val SCREEN_VIDEO_MAX_BYTES = 400 * 1024
+const val SCREEN_VIDEO_BYTES_PER_SECOND = 2 * 1024 * 1024
+
+/** Input events one viewer may send to one screen per second, and the size limit of typed text. */
+const val SCREEN_INPUT_EVENTS_PER_SECOND = 120
+const val SCREEN_TEXT_MAX_CHARS = 500
+const val SCREEN_ID_MAX_CHARS = 64
+const val SCREEN_MAX_SIDE = 8192
 
 const val TERMINAL_FRAME_MAX_BYTES = 512 * 1024
 const val TERMINAL_PING_SECONDS = 15
@@ -63,6 +84,19 @@ data class TerminalSource(
     val input: Boolean = false,
 )
 
+/** One emulator screen the receiving device is allowed to watch (protocol 3). */
+@Serializable
+data class ScreenSource(
+    val sourceDeviceId: String,
+    val sourceName: String,
+    val screenId: String,
+    val title: String,
+    val width: Int,
+    val height: Int,
+    /** This device may tap, swipe and type while watching. */
+    val control: Boolean = false,
+)
+
 @Serializable
 sealed interface TerminalFrame {
     /** Client to relay, always first. */
@@ -77,7 +111,11 @@ sealed interface TerminalFrame {
     /** Relay to client: every session this device may view; sent again on each change. */
     @Serializable
     @SerialName("directory")
-    data class Directory(val sources: List<TerminalSource>) : TerminalFrame
+    data class Directory(
+        val sources: List<TerminalSource>,
+        /** Protocol 3: the emulator screens this device may watch. */
+        val screens: List<ScreenSource> = emptyList(),
+    ) : TerminalFrame
 
     /** Source to relay: share or re-share a session with these devices of the same account. */
     @Serializable
@@ -172,6 +210,78 @@ sealed interface TerminalFrame {
     data class Closed(val sourceDeviceId: String, val sessionId: String, val reason: String) :
         TerminalFrame
 
+    /** Protocol 3, source to relay: offer or re-offer an emulator screen to these devices of the same account. */
+    @Serializable
+    @SerialName("screen_publish")
+    data class ScreenPublish(
+        val screenId: String,
+        val title: String,
+        val width: Int,
+        val height: Int,
+        val recipients: List<String>,
+        /** Recipients that are watching may control the emulator. Off unless the source allows it. */
+        val control: Boolean = false,
+    ) : TerminalFrame
+
+    @Serializable @SerialName("screen_unpublish") data class ScreenUnpublish(val screenId: String) : TerminalFrame
+
+    /** Protocol 3, viewer to relay. Start and stop watching a screen. */
+    @Serializable
+    @SerialName("screen_attach")
+    data class ScreenAttach(val sourceDeviceId: String, val screenId: String) : TerminalFrame
+
+    @Serializable
+    @SerialName("screen_detach")
+    data class ScreenDetach(val sourceDeviceId: String, val screenId: String) : TerminalFrame
+
+    /** Relay to source: record while somebody watches; a newcomer needs a key frame. */
+    @Serializable
+    @SerialName("screen_viewer_attached")
+    data class ScreenViewerAttached(val screenId: String, val viewerDeviceId: String) : TerminalFrame
+
+    @Serializable
+    @SerialName("screen_viewer_detached")
+    data class ScreenViewerDetached(val screenId: String, val viewerDeviceId: String) : TerminalFrame
+
+    /**
+     * A new key frame is needed. A viewer sends it, with [sourceDeviceId], when it could not use a
+     * frame; the relay passes it to the source and sends it by itself when a viewer fell behind.
+     * The source leaves [sourceDeviceId] aside.
+     */
+    @Serializable
+    @SerialName("screen_key_request")
+    data class ScreenKeyRequest(val screenId: String, val sourceDeviceId: String = "") : TerminalFrame
+
+    /**
+     * Protocol 3, viewer to relay to source: one touch, key or piece of text. [kind] is `touch`
+     * (with [phase] `down`, `move`, `up` or `cancel` and [x], [y] as fractions of the screen),
+     * `key` (with [key] from the fixed list) or `text` (with [text]). The relay passes it on only
+     * from an attached recipient of a screen whose source allows control, and fills
+     * [viewerDeviceId]; a viewer leaves it empty.
+     */
+    @Serializable
+    @SerialName("screen_input")
+    data class ScreenInput(
+        val sourceDeviceId: String,
+        val screenId: String,
+        val kind: String,
+        val phase: String = "",
+        val x: Float = 0f,
+        val y: Float = 0f,
+        val key: String = "",
+        val text: String = "",
+        val viewerDeviceId: String = "",
+    ) : TerminalFrame
+
+    /**
+     * Relay to viewer. [reason]: `unpublished`, `source_offline`, `access_removed`, or
+     * `viewer_slow` for a viewer that kept falling behind and may attach again.
+     */
+    @Serializable
+    @SerialName("screen_closed")
+    data class ScreenClosed(val sourceDeviceId: String, val screenId: String, val reason: String) :
+        TerminalFrame
+
     /**
      * `unsupported_protocol`, `limit_exceeded`, `forbidden` or `invalid_frame`; protocol 2 adds
      * `input_refused` for typed bytes that were not passed on, so the stream stays open.
@@ -196,3 +306,78 @@ fun terminalPayloadBytes(data: String): Int {
     val padding = data.takeLast(2).count { it == '=' }
     return data.length / 4 * 3 - padding
 }
+
+/** The phases and keys a [TerminalFrame.ScreenInput] may name; anything else is refused. */
+val SCREEN_TOUCH_PHASES = setOf("down", "move", "up", "cancel")
+val SCREEN_KEYS =
+    setOf("back", "home", "recents", "power", "volume_up", "volume_down", "enter", "delete", "up", "down", "left", "right")
+
+/** True for an input event a screen could carry out; checked by the relay and again by the source. */
+fun TerminalFrame.ScreenInput.wellFormed(): Boolean =
+    when (kind) {
+        "touch" -> phase in SCREEN_TOUCH_PHASES && x in 0f..1f && y in 0f..1f
+        "key" -> key in SCREEN_KEYS
+        "text" -> text.isNotEmpty() && text.length <= SCREEN_TEXT_MAX_CHARS
+        else -> false
+    }
+
+/**
+ * One frame of a screen's video as a binary frame of the stream (protocol 3). The video is not
+ * text, and at this rate packing it into JSON would cost a third more data and the work of
+ * encoding it twice.
+ *
+ * Layout: one byte with the value 1 (the kind of binary frame), one byte of flags (bit 0: key
+ * frame), eight bytes of [sequence] with the highest byte first, one byte with the length of
+ * [sourceDeviceId] and its bytes, one byte with the length of [screenId] and its bytes, then the
+ * frame's [data] to the end. A source leaves [sourceDeviceId] empty; the relay fills it in.
+ */
+class ScreenVideoFrame(
+    val sourceDeviceId: String,
+    val screenId: String,
+    val sequence: Long,
+    val keyFrame: Boolean,
+    val data: ByteArray,
+) {
+    fun encode(): ByteArray {
+        val source = sourceDeviceId.encodeToByteArray()
+        val screen = screenId.encodeToByteArray()
+        require(source.size <= 255 && screen.size <= 255)
+        val out = ByteArray(12 + source.size + screen.size + data.size)
+        out[0] = SCREEN_VIDEO_KIND
+        out[1] = if (keyFrame) 1 else 0
+        for (index in 0 until 8) out[2 + index] = (sequence ushr (56 - 8 * index)).toByte()
+        out[10] = source.size.toByte()
+        source.copyInto(out, 11)
+        out[11 + source.size] = screen.size.toByte()
+        screen.copyInto(out, 12 + source.size)
+        data.copyInto(out, 12 + source.size + screen.size)
+        return out
+    }
+}
+
+private const val SCREEN_VIDEO_KIND: Byte = 1
+
+/** Null for anything that is not a well-formed video frame within the limits. */
+fun decodeScreenVideoFrame(bytes: ByteArray): ScreenVideoFrame? {
+    if (bytes.size < 12 || bytes[0] != SCREEN_VIDEO_KIND || bytes[1].toInt() !in 0..1) return null
+    var sequence = 0L
+    for (index in 0 until 8) sequence = (sequence shl 8) or (bytes[2 + index].toLong() and 0xff)
+    val sourceLength = bytes[10].toInt() and 0xff
+    if (sourceLength > SCREEN_ID_MAX_CHARS || bytes.size < 12 + sourceLength) return null
+    val screenLength = bytes[11 + sourceLength].toInt() and 0xff
+    val start = 12 + sourceLength + screenLength
+    if (screenLength !in 1..SCREEN_ID_MAX_CHARS || bytes.size <= start) return null
+    if (sequence < 0 || bytes.size - start > SCREEN_VIDEO_MAX_BYTES) return null
+    return try {
+        ScreenVideoFrame(
+            bytes.decodeToString(11, 11 + sourceLength, throwOnInvalidSequence = true),
+            bytes.decodeToString(12 + sourceLength, start, throwOnInvalidSequence = true),
+            sequence,
+            bytes[1].toInt() == 1,
+            bytes.copyOfRange(start, bytes.size),
+        )
+    } catch (_: CharacterCodingException) {
+        null
+    }
+}
+

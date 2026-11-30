@@ -162,6 +162,10 @@ class TerminalSharingTest {
                                         if (slowMillis > 0) delay(slowMillis)
                                         stream.send(frame)
                                     }
+
+                                    override val binary = stream.binary
+
+                                    override suspend fun sendBinary(bytes: ByteArray) = stream.sendBinary(bytes)
                                 }
                             )
                             copy.cancel()
@@ -347,6 +351,125 @@ class TerminalSharingTest {
         override suspend fun received(frame: TerminalFrame) {
             if (frame is Failure && frame.code == "break_the_part") error("a fault in this feature")
             seen += frame
+        }
+    }
+
+    /** Offers a screen and sends video on it, as the emulator side will. */
+    private class Showing(private val recipients: List<String>) : RelayPart {
+        override val protocol = TERMINAL_PROTOCOL_SCREENS
+        val served = java.util.concurrent.CopyOnWriteArrayList<Int>()
+        val asked = AtomicInteger()
+        @Volatile var line: RelayLine? = null
+
+        override suspend fun serve(protocol: Int, line: RelayLine) {
+            served += protocol
+            if (protocol < TERMINAL_PROTOCOL_SCREENS) awaitCancellation()
+            line.control(ScreenPublish("emulator-5554", "Pixel", 1080, 2400, recipients))
+            this.line = line
+            try {
+                awaitCancellation()
+            } finally {
+                this.line = null
+            }
+        }
+
+        override suspend fun received(frame: TerminalFrame) {
+            if (frame is ScreenKeyRequest) asked.incrementAndGet()
+        }
+    }
+
+    /** Watches the first screen it is offered and keeps the video that arrives. */
+    private class Watching : RelayPart {
+        override val protocol = TERMINAL_PROTOCOL_SCREENS
+        val video = java.util.concurrent.CopyOnWriteArrayList<ScreenVideoFrame>()
+        @Volatile private var line: RelayLine? = null
+        @Volatile private var attached = false
+
+        override suspend fun serve(protocol: Int, line: RelayLine) {
+            this.line = line
+            attached = false
+            awaitCancellation()
+        }
+
+        override suspend fun received(frame: TerminalFrame) {
+            val screen = (frame as? Directory)?.screens?.firstOrNull() ?: return
+            if (attached) return
+            attached = true
+            line?.control(ScreenAttach(screen.sourceDeviceId, screen.screenId))
+        }
+
+        override suspend fun receivedBinary(bytes: ByteArray) {
+            decodeScreenVideoFrame(bytes)?.let { video += it }
+        }
+    }
+
+    @Test
+    fun videoTravelsFromOnePartToAnotherAndAnOlderServerLeavesScreensOff() = runBlocking<Unit> {
+        org.junit.Assume.assumeTrue("Dedicated PostgreSQL required", System.getenv("ULTIMA_TEST_DATABASE_URL") != null)
+        val url = requireNotNull(System.getenv("ULTIMA_TEST_DATABASE_URL"))
+        val user = requireNotNull(System.getenv("ULTIMA_TEST_DATABASE_USER"))
+        val password = requireNotNull(System.getenv("ULTIMA_TEST_DATABASE_PASSWORD"))
+        val schema = "terminal_" + UUID.randomUUID().toString().replace("-", "")
+        Flyway.configure().dataSource(url, user, password).schemas(schema).defaultSchema(schema).load().migrate()
+        val store = PgStore(url + (if ('?' in url) "&" else "?") + "currentSchema=$schema", user, password)
+        val server = embeddedServer(Netty, port = 0, host = "127.0.0.1") { foundation(store) }.start()
+        try {
+            val connection =
+                ServerConnection("http://127.0.0.1:${server.engine.resolvedConnectors().first().port}", allowLoopbackHttp = true)
+            DesktopSyncTransport().use { transport ->
+                val line = Line(transport).apply { newest = TERMINAL_PROTOCOL_SCREENS }
+                Client(line).use { first ->
+                    Client(transport).use { second ->
+                        val identities = IdentityService(store)
+                        assertTrue(first.sync.pair(connection, identities.bootstrap("Personal").code, "Desktop", true, false))
+                        val ticket = first.sync.createPairing()
+                        assertFalse(second.sync.pair(connection, ticket, "Laptop", true, false))
+                        first.sync.confirmPairing(first.sync.devices().second.single().id)
+                        assertTrue(second.sync.pair(connection, ticket, "Laptop", true, false))
+                        first.sync.refreshInbox()
+                        val (viewer, _) = requireNotNull(second.sync.terminalAccess.first())
+                        val source = requireNotNull(first.sync.status().account)
+
+                        val showing = Showing(listOf(viewer.deviceId))
+                        val watching = Watching()
+                        val sender = DesktopTerminalSharing(Host(), first.sync, line, null, listOf(showing)) { 20 }
+                        val receiver = DesktopTerminalSharing(Host(), second.sync, transport, null, listOf(watching)) { 20 }
+                        val running = listOf(launch { sender.run() }, launch { receiver.run() })
+                        until("both online") { sender.status.value.relay == RelayState.ONLINE && receiver.status.value.relay == RelayState.ONLINE }
+                        // The newest protocol was asked for and agreed.
+                        assertEquals(listOf(TERMINAL_PROTOCOL_SCREENS), line.asked.toList())
+                        until("served") { showing.served.toList() == listOf(TERMINAL_PROTOCOL_SCREENS) }
+
+                        // Video goes out as binary frames; the watcher gets it once it has a key frame.
+                        val data = ByteArray(20_000) { it.toByte() }
+                        var sequence = 0L
+                        until("video arrives") {
+                            val out = requireNotNull(showing.line)
+                            sequence++
+                            assertTrue(out.offerBinary(ScreenVideoFrame("", "emulator-5554", sequence, sequence % 5 == 1L, data).encode()))
+                            delay(30)
+                            watching.video.size >= 6
+                        }
+                        val got = watching.video.toList()
+                        assertTrue(got.first().keyFrame, "the first frame a watcher gets is a key frame")
+                        assertTrue(got.all { it.sourceDeviceId == source.deviceId && it.screenId == "emulator-5554" && it.data.contentEquals(data) })
+                        assertEquals(got.map { it.sequence }.sorted(), got.map { it.sequence })
+                        // Terminal sharing on both sides is untouched by the video.
+                        assertEquals(RelayState.ONLINE, sender.status.value.relay)
+
+                        // A server that knows only typing: the stream steps down and screens stay off.
+                        line.newest = TERMINAL_PROTOCOL_INPUT
+                        line.cut()
+                        until("served on the older protocol") { showing.served.lastOrNull() == TERMINAL_PROTOCOL_INPUT }
+                        assertEquals(listOf(TERMINAL_PROTOCOL_SCREENS, TERMINAL_PROTOCOL_INPUT), line.asked.toList().takeLast(2))
+                        until("online again") { sender.status.value.relay == RelayState.ONLINE }
+                        assertNull(showing.line)
+                        running.forEach { it.cancelAndJoin() }
+                    }
+                }
+            }
+        } finally {
+            server.stop(0, 1000)
         }
     }
 

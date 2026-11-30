@@ -19,6 +19,7 @@ import io.ktor.websocket.readText
 import kotlin.time.Duration.Companion.seconds
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.selects.select
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.SerializationException
 
@@ -61,7 +62,7 @@ internal fun Route.terminalRoutes(context: RequestContext, relay: TerminalRelay)
                     null
                 }
             if (protocol == null) return@webSocket refuse("invalid_frame")
-            if (protocol !in TERMINAL_PROTOCOL..TERMINAL_PROTOCOL_INPUT)
+            if (protocol !in TERMINAL_PROTOCOL..TERMINAL_PROTOCOL_SCREENS)
                 return@webSocket refuse("unsupported_protocol")
             val connection =
                 try {
@@ -71,11 +72,27 @@ internal fun Route.terminalRoutes(context: RequestContext, relay: TerminalRelay)
                 }
             try {
                 launch {
-                    for (frame in connection.outbound) send(Frame.Text(frame.encode()))
+                    // Terminal and control frames first; video only when none of them waits.
+                    while (true) {
+                        val text = connection.outbound.tryReceive()
+                        if (text.isClosed) break
+                        val frame =
+                            text.getOrNull()?.let { Frame.Text(it.encode()) }
+                                ?: select<Frame?> {
+                                    connection.outbound.onReceiveCatching { it.getOrNull()?.let { frame -> Frame.Text(frame.encode()) } }
+                                    connection.video.onReceiveCatching { it.getOrNull()?.let { bytes -> Frame.Binary(true, bytes) } }
+                                }
+                                ?: break
+                        send(frame)
+                    }
                     // The relay closed this stream: replaced, revoked or server stopping.
                     close(CloseReason(CloseReason.Codes.NORMAL, "closed"))
                 }
                 for (frame in incoming) {
+                    if (frame is Frame.Binary) {
+                        relay.handleVideo(connection, frame.data)
+                        continue
+                    }
                     if (frame !is Frame.Text) continue
                     val parsed =
                         try {

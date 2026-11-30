@@ -428,4 +428,34 @@ Step 4 of the revised order begins with what the design called the stream owners
 - A fault in a part does not end the stream.
 - Test: `TerminalSharingTest.anotherFeatureTakesPartInTheOneStreamAndIsServedAgainAfterAReconnect`, against the real relay with PostgreSQL: what a part sends reaches the server, arriving frames reach the part in order, a part that throws leaves the stream up, and after a broken connection the part is served again. `python3 backend/scripts/test-postgres.py --clients` and `./release-checks.sh clients` pass.
 
-Open before the next step, for the owner: the design says video travels as binary frames. The stream, the client transport and the relay carry JSON text frames only today, so binary frames mean a second frame path through all three. Sending each video frame as base64 inside a text frame, as terminal output already is, needs none of that and costs a third more data: about 4 instead of 3 Mbit/s at the measured rate, on the home network. Proposed: text frames first, binary when the public server (ADR-031) makes the data rate matter.
+Asked of the owner before the next step: binary frames as the design says, or base64 inside text frames, which would have needed no second frame path and cost a third more data. **Owner decision, 2026-12-01: binary frames.**
+
+### Step 2: protocol 3, binary video frames and the relay (2026-12-01)
+
+Nothing offers or shows a remote screen yet; this step is the wire and the server. Terminal sharing behaves as before.
+
+- **Protocol 3** (`TERMINAL_PROTOCOL_SCREENS`). New text frames: `ScreenPublish` and `ScreenUnpublish`, `ScreenAttach` and `ScreenDetach`, `ScreenViewerAttached` and `ScreenViewerDetached`, `ScreenKeyRequest`, `ScreenInput`, `ScreenClosed`; `Directory` gains the screens a device may watch. A peer of protocol 1 or 2 is never told of screens. A client asks for the newest protocol its features need and steps down one at a time when the server refuses, so an older server keeps terminals and typing.
+- **Video as binary frames** (`ScreenVideoFrame`): a kind byte, a flag for a key frame, the frame's number, the source device, the screen and the data. The relay fills in the source device; a source cannot name another.
+- **Relay rules** (`TerminalRelay`), per screen:
+  - Offering, watching and input follow the terminal rules: same account, named recipients only, input only from a recipient that is watching and only while the source allows control. Input is checked for shape and passed on with only the fields of its kind.
+  - **Key frames.** A viewer that joins gets nothing before a key frame. A viewer whose queue is full loses what waited and gets nothing until the next key frame; the source is asked for one, at most once a second, and asked again as long as somebody waits. A viewer that asks itself (it could not decode) is treated the same. A viewer that overflows five times in twenty seconds is told to leave, so one slow device cannot make the source start over for everybody.
+  - **Video has its own queue per device,** behind text on the way out. Video cannot push out a terminal frame, and a terminal flood cannot grow a video backlog.
+  - Limits: two screens a device, four viewers a screen, 400 KiB a frame, 2 MiB of video a second and screen, 120 input events a second and viewer.
+  - Nothing is stored or logged.
+- **Client plumbing:** the stream, the transport and the sending line carry binary frames; a `RelayPart` names the protocol it needs and receives binary frames.
+- Tests: `ScreenRelayTest` (8, no database), one more in `TerminalStreamTest` (the real route with binary frames, nothing logged), `TerminalFrameTest` (3 new: the frames, the binary form, input shapes), `TerminalSharingTest` (video from one part to another through the real relay, and an older server leaving screens off). `python3 backend/scripts/test-postgres.py --clients` passes with 68 server tests and none skipped; `./release-checks.sh clients` passes.
+
+Independent review: no way around the account, recipient or control rules found. Fixed before the commit:
+
+| # | Finding | Fix |
+|---|---|---|
+| 1 | A key-frame request that came within a second of the last one was dropped for good, leaving a viewer with a frozen picture | The relay asks again with every frame somebody cannot use, so a request is made later instead of never |
+| 2 | Telling a source could end its stream while the relay walked its list of screens, which broke off the handling of another device's frame and could leave a revocation half done | The lists are copied before they are walked |
+| 3 | One slow viewer made the source restart its recording every second for all | A viewer that keeps overflowing is told to leave |
+| 4 | A device that also watches a terminal and stops reading had its queue emptied for a terminal resync, losing screen frames it cannot ask for again | With a screen involved the stream ends and the device connects anew |
+| 5 | Attaching again while watching went around the limit on key-frame requests | It counts as a request |
+| 6 | Unused fields of an input event were passed on | Only the fields of its kind are |
+
+Left as is: a client's reader drops a video frame when nobody takes it fast enough, so the viewing side (next step) must go by the frames' numbers and ask for a key frame after a gap. The protocol's `ScreenInput` frame and the domain's `ScreenInput` share a name; where both are used one is imported under another.
+
+Next: the sharing component on both sides (a `RelayPart` that offers this computer's emulators and shows another computer's), the two switches in Settings, the source's indicator and log, the remote pane, then acceptance PC to Mac. The server must be rebuilt before any client offers a screen.

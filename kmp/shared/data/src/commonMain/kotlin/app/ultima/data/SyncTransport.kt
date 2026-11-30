@@ -219,7 +219,19 @@ interface TerminalStream {
     val incoming: ReceiveChannel<TerminalFrame>
 
     suspend fun send(frame: TerminalFrame)
+
+    /**
+     * Binary frames that arrived (protocol 3: video, ADR-039). A frame that finds the queue full
+     * is dropped, so a reader must go by the frames' own numbers and ask for a key frame after a
+     * gap. Closed at once where a stream carries none.
+     */
+    val binary: ReceiveChannel<ByteArray>
+        get() = NO_BINARY
+
+    suspend fun sendBinary(bytes: ByteArray) {}
 }
+
+private val NO_BINARY: ReceiveChannel<ByteArray> = kotlinx.coroutines.channels.Channel<ByteArray>().also { it.close() }
 
 /** The certificate fingerprint the join request was sent over, as 64 lowercase hexadecimal digits. */
 data class RecordedJoin(val certificateFingerprint: String, val ticket: AccountJoinTicket)

@@ -25,8 +25,16 @@ internal class TerminalConnection(val principal: Principal, val protocol: Int = 
     val deviceId = principal.deviceId.toString()
     val outbound = Channel<TerminalFrame>(OUTBOUND_FRAMES)
 
+    /**
+     * Video frames for this device as a viewer (protocol 3), already encoded. Kept apart from
+     * [outbound] so that video can never push a terminal frame out, and the other way round.
+     */
+    val video = Channel<ByteArray>(VIDEO_FRAMES)
+
     private companion object {
         const val OUTBOUND_FRAMES = 64
+        /** About a second of video; a viewer further behind than that waits for a key frame. */
+        const val VIDEO_FRAMES = 30
     }
 }
 
@@ -69,16 +77,44 @@ internal class TerminalRelay(
         }
     }
 
+    /** An emulator screen a source offers (ADR-039). */
+    private class Screen(
+        val accountId: UUID,
+        val sourceName: String,
+        var title: String,
+        var width: Int,
+        var height: Int,
+        var recipients: Set<String>,
+        var control: Boolean,
+    ) {
+        /** Viewer to "nothing is of use to it until the next key frame". A newcomer starts so. */
+        val viewers = HashMap<String, Boolean>()
+        /** When the source was last asked for a key frame; null before the first time. */
+        var asked: Long? = null
+        /** Start of the current one-second window and the video bytes sent in it. */
+        val sent = longArrayOf(0, 0)
+        /** Per viewer: start of the current one-second window and input events in it. */
+        val events = HashMap<String, LongArray>()
+        /** Per viewer: start of the current window and how often its queue overflowed in it. */
+        val overflows = HashMap<String, LongArray>()
+
+        fun leaves(viewer: String) {
+            events.remove(viewer)
+            overflows.remove(viewer)
+        }
+    }
+
     private val gate = Mutex()
     private val connections = HashMap<String, TerminalConnection>()
     private val sessions = LinkedHashMap<Key, Shared>()
+    private val screens = LinkedHashMap<Key, Screen>()
 
     private suspend fun devices(principal: Principal) =
         withContext(Dispatchers.IO) { access.activeDevices(principal) }
 
     /** A second stream from the same device replaces the first. */
     suspend fun connect(principal: Principal, protocol: Int = TERMINAL_PROTOCOL): TerminalConnection {
-        require(protocol in TERMINAL_PROTOCOL..TERMINAL_PROTOCOL_INPUT)
+        require(protocol in TERMINAL_PROTOCOL..TERMINAL_PROTOCOL_SCREENS)
         devices(principal)
         val connection = TerminalConnection(principal, protocol)
         gate.withLock {
@@ -99,6 +135,12 @@ internal class TerminalRelay(
             connections[deviceId]?.let { remove(it, "source_offline") }
             val accounts = mutableSetOf<UUID>()
             sessions.values
+                .filter { deviceId in it.recipients }
+                .forEach {
+                    it.recipients -= deviceId
+                    accounts += it.accountId
+                }
+            screens.values
                 .filter { deviceId in it.recipients }
                 .forEach {
                     it.recipients -= deviceId
@@ -178,8 +220,247 @@ internal class TerminalRelay(
                             send(it, ViewerDetached(key.sessionId, connection.deviceId))
                         }
                 }
+            is ScreenPublish -> publishScreen(connection, frame)
+            is ScreenUnpublish ->
+                gate.withLock {
+                    val key = Key(connection.deviceId, frame.screenId)
+                    screens.remove(key)?.let {
+                        closedScreen(key, it, "unpublished")
+                        pushDirectories(it.accountId)
+                    }
+                }
+            is ScreenAttach -> attachScreen(connection, frame)
+            is ScreenDetach ->
+                gate.withLock {
+                    val key = Key(frame.sourceDeviceId, frame.screenId)
+                    val screen = screens[key] ?: return@withLock
+                    screen.leaves(connection.deviceId)
+                    if (screen.viewers.remove(connection.deviceId) != null)
+                        connections[key.sourceDeviceId]?.let {
+                            send(it, ScreenViewerDetached(key.sessionId, connection.deviceId))
+                        }
+                }
+            is ScreenKeyRequest ->
+                gate.withLock {
+                    // Only a viewer that is watching may ask, and it then waits for that key frame.
+                    val key = Key(frame.sourceDeviceId, frame.screenId)
+                    val screen = screens[key] ?: return@withLock
+                    if (connection.deviceId !in screen.viewers) return@withLock
+                    screen.viewers[connection.deviceId] = true
+                    askForKeyFrame(key, screen)
+                }
+            is ScreenInput -> gate.withLock { screenInput(connection, frame) }
             else -> gate.withLock { send(connection, Failure("invalid_frame")) }
         }
+    }
+
+    /**
+     * A video frame from a source. It goes to every viewer that can use it: one that waits for a
+     * key frame gets nothing else, and one whose queue is full is made to wait for the next key
+     * frame, which the source is asked for. Nothing is stored or logged.
+     */
+    suspend fun handleVideo(connection: TerminalConnection, bytes: ByteArray) {
+        val frame = decodeScreenVideoFrame(bytes)
+        gate.withLock {
+            if (connection.protocol < TERMINAL_PROTOCOL_SCREENS || frame == null || frame.sourceDeviceId.isNotEmpty())
+                return send(connection, Failure("invalid_frame"))
+            val key = Key(connection.deviceId, frame.screenId)
+            val screen = screens[key] ?: return
+            val at = now()
+            if (at - screen.sent[0] !in 0 until 1000) {
+                screen.sent[0] = at
+                screen.sent[1] = 0
+            }
+            if (screen.sent[1] + frame.data.size > SCREEN_VIDEO_BYTES_PER_SECOND) {
+                // What follows builds on the frame that is dropped here.
+                screen.viewers.keys.toList().forEach { screen.viewers[it] = true }
+                return send(connection, Failure("limit_exceeded"))
+            }
+            screen.sent[1] += frame.data.size
+            if (screen.viewers.isEmpty()) return
+            val forwarded =
+                ScreenVideoFrame(connection.deviceId, frame.screenId, frame.sequence, frame.keyFrame, frame.data).encode()
+            for ((viewer, waiting) in screen.viewers.toList()) {
+                if (waiting && !frame.keyFrame) continue
+                val to = connections[viewer] ?: continue
+                if (to.video.trySend(forwarded).isSuccess) {
+                    screen.viewers[viewer] = false
+                    continue
+                }
+                if (to.video.isClosedForSend) continue
+                // Too slow: what waits for it is of no use any more, on any screen it watches.
+                while (to.video.tryReceive().isSuccess) Unit
+                // A copy: telling a source may end its stream, which changes the map.
+                for ((other, watched) in screens.entries.toList()) {
+                    if (viewer !in watched.viewers) continue
+                    watched.viewers[viewer] = true
+                    if (other != key) askForKeyFrame(other, watched)
+                }
+                // A viewer that keeps falling behind would make the source start its recording
+                // over and over for everybody; it is told to leave instead.
+                val window = screen.overflows.getOrPut(viewer) { longArrayOf(at, 0) }
+                if (at - window[0] !in 0 until SLOW_WINDOW_MILLIS) {
+                    window[0] = at
+                    window[1] = 0
+                }
+                if (++window[1] >= SLOW_OVERFLOWS) {
+                    screen.viewers -= viewer
+                    screen.leaves(viewer)
+                    send(to, ScreenClosed(key.sourceDeviceId, key.sessionId, "viewer_slow"))
+                    send(connection, ScreenViewerDetached(key.sessionId, viewer))
+                } else if (frame.keyFrame && to.video.trySend(forwarded).isSuccess) {
+                    // The queue is empty now, and a key frame is what it was waiting for.
+                    screen.viewers[viewer] = false
+                }
+            }
+            // Asked again with every frame somebody cannot use, so a request that came too soon
+            // after the last one is made later instead of never.
+            if (screen.viewers.values.any { it }) askForKeyFrame(key, screen)
+        }
+    }
+
+    /** At most about once a second per screen; the source restarts its recording for it. */
+    private fun askForKeyFrame(key: Key, screen: Screen) {
+        val at = now()
+        screen.asked?.let { if (at - it in 0 until KEY_REQUEST_MILLIS) return }
+        screen.asked = at
+        connections[key.sourceDeviceId]?.let { send(it, ScreenKeyRequest(key.sessionId)) }
+    }
+
+    /**
+     * Input goes only to the source of the screen, only from a recipient of the same account that
+     * is watching now, and only while the source allows control. Called with the gate held.
+     */
+    private fun screenInput(connection: TerminalConnection, frame: ScreenInput) {
+        if (connection.protocol < TERMINAL_PROTOCOL_SCREENS || !frame.wellFormed())
+            return send(connection, Failure("invalid_frame"))
+        val screen = screens[Key(frame.sourceDeviceId, frame.screenId)]
+        if (
+            screen == null ||
+                !screen.control ||
+                screen.accountId != connection.principal.accountId ||
+                connection.deviceId !in screen.recipients ||
+                connection.deviceId !in screen.viewers
+        )
+            return send(connection, Failure("input_refused"))
+        val at = now()
+        val window = screen.events.getOrPut(connection.deviceId) { longArrayOf(at, 0) }
+        if (at - window[0] !in 0 until 1000) {
+            window[0] = at
+            window[1] = 0
+        }
+        if (window[1] >= SCREEN_INPUT_EVENTS_PER_SECOND) return send(connection, Failure("input_refused"))
+        window[1]++
+        // Only the fields its kind has are passed on, so nothing rides along in an unused one.
+        val passed =
+            when (frame.kind) {
+                "touch" -> ScreenInput(frame.sourceDeviceId, frame.screenId, "touch", phase = frame.phase, x = frame.x, y = frame.y)
+                "key" -> ScreenInput(frame.sourceDeviceId, frame.screenId, "key", key = frame.key)
+                else -> ScreenInput(frame.sourceDeviceId, frame.screenId, "text", text = frame.text)
+            }
+        connections[frame.sourceDeviceId]?.let { send(it, passed.copy(viewerDeviceId = connection.deviceId)) }
+    }
+
+    private suspend fun publishScreen(connection: TerminalConnection, frame: ScreenPublish) {
+        val recipients = frame.recipients.toSet()
+        if (
+            connection.protocol < TERMINAL_PROTOCOL_SCREENS ||
+                // In bytes, as the video frames carry it.
+                frame.screenId.encodeToByteArray().size !in 1..SCREEN_ID_MAX_CHARS ||
+                frame.title.length !in 1..TERMINAL_TITLE_MAX_CHARS ||
+                frame.width !in 1..SCREEN_MAX_SIDE ||
+                frame.height !in 1..SCREEN_MAX_SIDE ||
+                recipients.isEmpty() ||
+                recipients.size != frame.recipients.size ||
+                recipients.size > 32
+        )
+            return gate.withLock { send(connection, Failure("invalid_frame")) }
+        val active = devices(connection.principal)
+        gate.withLock {
+            if (connections[connection.deviceId] !== connection) return
+            val key = Key(connection.deviceId, frame.screenId)
+            if (connection.deviceId in recipients || !active.keys.containsAll(recipients)) {
+                // As for terminals: an offer the source can no longer change is withdrawn whole.
+                screens.remove(key)?.let {
+                    closedScreen(key, it, "unpublished")
+                    pushDirectories(it.accountId)
+                }
+                return send(connection, Failure("forbidden"))
+            }
+            val existing = screens[key]
+            if (
+                existing == null &&
+                    screens.keys.count { it.sourceDeviceId == connection.deviceId } >= SCREEN_MAX_PUBLISHED
+            )
+                return send(connection, Failure("limit_exceeded"))
+            val screen =
+                existing
+                    ?: Screen(
+                            connection.principal.accountId,
+                            active[connection.deviceId].orEmpty(),
+                            frame.title,
+                            frame.width,
+                            frame.height,
+                            recipients,
+                            frame.control,
+                        )
+                        .also { screens[key] = it }
+            screen.title = frame.title
+            screen.width = frame.width
+            screen.height = frame.height
+            screen.recipients = recipients
+            screen.control = frame.control
+            screen.events.keys.retainAll(recipients)
+            screen.overflows.keys.retainAll(recipients)
+            screen.viewers.keys
+                .filter { it !in recipients }
+                .forEach { viewer ->
+                    screen.viewers -= viewer
+                    connections[viewer]?.let {
+                        send(it, ScreenClosed(key.sourceDeviceId, key.sessionId, "access_removed"))
+                    }
+                    send(connection, ScreenViewerDetached(key.sessionId, viewer))
+                }
+            pushDirectories(screen.accountId)
+        }
+    }
+
+    private suspend fun attachScreen(connection: TerminalConnection, frame: ScreenAttach) {
+        devices(connection.principal)
+        gate.withLock {
+            if (connections[connection.deviceId] !== connection) return
+            val key = Key(frame.sourceDeviceId, frame.screenId)
+            val screen = screens[key]
+            if (
+                connection.protocol < TERMINAL_PROTOCOL_SCREENS ||
+                    screen == null ||
+                    screen.accountId != connection.principal.accountId ||
+                    connection.deviceId !in screen.recipients
+            )
+                return send(connection, Failure("forbidden"))
+            if (connection.deviceId !in screen.viewers && screen.viewers.size >= SCREEN_MAX_VIEWERS)
+                return send(connection, Failure("limit_exceeded"))
+            // Waits for a key frame, which the source makes when it hears of the newcomer. One
+            // that is watching already only asks again, no more often than anybody may.
+            val watching = connection.deviceId in screen.viewers
+            screen.viewers[connection.deviceId] = true
+            if (watching) askForKeyFrame(key, screen)
+            else {
+                // Hearing of a newcomer is a request for a key frame already; the frames still
+                // on their way from the old recording need not ask a second time.
+                screen.asked = now()
+                connections[key.sourceDeviceId]?.let {
+                    send(it, ScreenViewerAttached(key.sessionId, connection.deviceId))
+                }
+            }
+        }
+    }
+
+    private fun closedScreen(key: Key, screen: Screen, reason: String) {
+        screen.viewers.keys.toList().forEach { viewer ->
+            connections[viewer]?.let { send(it, ScreenClosed(key.sourceDeviceId, key.sessionId, reason)) }
+        }
+        screen.viewers.clear()
     }
 
     /**
@@ -311,7 +592,26 @@ internal class TerminalRelay(
                         shared.rows,
                         input = shared.input && connection.protocol >= TERMINAL_PROTOCOL_INPUT,
                     )
-                }
+                },
+            // Only to a device that knows what a screen is.
+            if (connection.protocol < TERMINAL_PROTOCOL_SCREENS) emptyList()
+            else
+                screens
+                    .filter { (_, screen) ->
+                        screen.accountId == connection.principal.accountId &&
+                            connection.deviceId in screen.recipients
+                    }
+                    .map { (key, screen) ->
+                        ScreenSource(
+                            key.sourceDeviceId,
+                            screen.sourceName,
+                            key.sessionId,
+                            screen.title,
+                            screen.width,
+                            screen.height,
+                            screen.control,
+                        )
+                    },
         )
 
     private fun pushDirectories(accountId: UUID) =
@@ -329,13 +629,26 @@ internal class TerminalRelay(
     /** Ends one stream and everything that depended on it. A replaced stream only closes. */
     private fun remove(connection: TerminalConnection, reason: String) {
         connection.outbound.close()
+        connection.video.close()
         if (connections[connection.deviceId] !== connection) return
         connections.remove(connection.deviceId)
         val published = sessions.filterKeys { it.sourceDeviceId == connection.deviceId }
         published.keys.forEach(sessions::remove)
         published.forEach { (key, shared) -> closed(key, shared, reason) }
-        if (published.isNotEmpty()) pushDirectories(connection.principal.accountId)
+        val offered = screens.filterKeys { it.sourceDeviceId == connection.deviceId }
+        offered.keys.forEach(screens::remove)
+        offered.forEach { (key, screen) -> closedScreen(key, screen, reason) }
+        if (published.isNotEmpty() || offered.isNotEmpty()) pushDirectories(connection.principal.accountId)
         stopViewing(connection)
+        // Screens it watched: the source stops recording when nobody is left. A copy, because
+        // telling a source may end its stream, which changes the map.
+        for ((key, screen) in screens.entries.toList()) {
+            screen.leaves(connection.deviceId)
+            if (screen.viewers.remove(connection.deviceId) != null)
+                connections[key.sourceDeviceId]?.let {
+                    send(it, ScreenViewerDetached(key.sessionId, connection.deviceId))
+                }
+        }
     }
 
     private fun stopViewing(connection: TerminalConnection): List<Key> {
@@ -350,12 +663,24 @@ internal class TerminalRelay(
         return watched
     }
 
+    private companion object {
+        const val KEY_REQUEST_MILLIS = 1_000L
+        /** A viewer whose queue overflows this often within the window is told to leave. */
+        const val SLOW_OVERFLOWS = 5
+        const val SLOW_WINDOW_MILLIS = 20_000L
+    }
+
     /** Never suspends. A full buffer cuts a viewer off for a resync, or ends any other stream. */
     private fun send(connection: TerminalConnection, frame: TerminalFrame) {
         if (connection.outbound.trySend(frame).isSuccess || connection.outbound.isClosedForSend)
             return
         val watched = stopViewing(connection)
-        if (watched.isEmpty()) return remove(connection, "source_offline")
+        // Starting over from a new terminal snapshot is only safe when nothing else was waiting
+        // in the queue: a device that offers or watches a screen would lose frames it cannot
+        // ask for again, so its stream ends and it connects anew.
+        val screened =
+            screens.any { (key, screen) -> key.sourceDeviceId == connection.deviceId || connection.deviceId in screen.viewers }
+        if (watched.isEmpty() || screened) return remove(connection, "source_offline")
         while (connection.outbound.tryReceive().isSuccess) Unit
         watched.forEach {
             connection.outbound.trySend(Resync(it.sourceDeviceId, it.sessionId))

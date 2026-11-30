@@ -96,6 +96,10 @@ class DesktopTerminalSharing(
     private class Line(val frames: Channel<TerminalFrame>) : RelayLine {
         val waiting = java.util.concurrent.atomic.AtomicInteger()
         val control = Channel<TerminalFrame>(Channel.UNLIMITED)
+        /** Video of the other features; sent only when no text frame waits. */
+        val binary = Channel<ByteArray>(BINARY_FRAMES)
+
+        override fun offerBinary(bytes: ByteArray): Boolean = binary.trySend(bytes).isSuccess
 
         override fun control(frame: TerminalFrame) {
             control.trySend(frame)
@@ -404,8 +408,9 @@ class DesktopTerminalSharing(
 
     private suspend fun connect(account: LinkedAccount, token: String) {
         var attempt = 0
-        // An older server refuses protocol 2; then this credential stays view-only.
-        var wanted = TERMINAL_PROTOCOL_INPUT
+        // An older server refuses a newer protocol; then the next older one is asked for, and what
+        // needs the newer one stays off: typing below protocol 2, screens below protocol 3.
+        var wanted = maxOf(TERMINAL_PROTOCOL_INPUT, parts.maxOfOrNull { it.protocol } ?: 0)
         while (true) {
             wake.tryReceive()
             change { relay = RelayState.CONNECTING }
@@ -417,7 +422,7 @@ class DesktopTerminalSharing(
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (_: OlderRelay) {
-                wanted = TERMINAL_PROTOCOL
+                wanted -= 1
                 continue
             } catch (failure: TransportFailure) {
                 if (failure.status == 404) {
@@ -441,7 +446,7 @@ class DesktopTerminalSharing(
         }
     }
 
-    private class OlderRelay : Exception("The server does not carry typing")
+    private class OlderRelay : Exception("The server does not know this protocol")
 
     private suspend fun serve(stream: TerminalStream, wanted: Int, self: String) {
         val hello = stream.incoming.receiveCatching().getOrNull()
@@ -478,13 +483,21 @@ class DesktopTerminalSharing(
                             stream.send(control)
                             continue
                         }
-                        val (frame, counted) =
-                            select<Pair<TerminalFrame, Boolean>> {
-                                line.control.onReceive { it to false }
-                                frames.onReceive { it to true }
+                        val text = frames.tryReceive().getOrNull()
+                        if (text != null) {
+                            stream.send(text)
+                            line.waiting.decrementAndGet()
+                            continue
+                        }
+                        // Nothing waits: whichever comes first, text before video.
+                        select<Unit> {
+                            line.control.onReceive { stream.send(it) }
+                            frames.onReceive {
+                                stream.send(it)
+                                line.waiting.decrementAndGet()
                             }
-                        stream.send(frame)
-                        if (counted) line.waiting.decrementAndGet()
+                            line.binary.onReceive { stream.sendBinary(it) }
+                        }
                     }
                 }
                 // Keys typed here into remote terminals, below the server's rate so none is refused.
@@ -503,6 +516,17 @@ class DesktopTerminalSharing(
                 }
                 // Size, title and ended shells are passed on when they happen.
                 launch { host.sessions.collect { follow(it) } }
+                launch {
+                    for (bytes in stream.binary)
+                        for (part in parts)
+                            try {
+                                part.receivedBinary(bytes)
+                            } catch (cancelled: CancellationException) {
+                                throw cancelled
+                            } catch (_: Exception) {
+                                // A fault in another feature must not end the stream.
+                            }
+                }
                 // The other features on this stream; each ends with it.
                 val agreed = minOf(wanted, hello.protocol)
                 parts.forEach { part ->
@@ -595,6 +619,7 @@ class DesktopTerminalSharing(
             }
             frames.close()
             line.control.close()
+            line.binary.close()
             // Keys not sent on this connection are not sent on the next one.
             while (keysOut.tryReceive().isSuccess) Unit
             queued.set(0)
@@ -804,6 +829,8 @@ class DesktopTerminalSharing(
 
     private companion object {
         const val OUTBOUND_FRAMES = 256
+        /** About a second of video; more than that is dropped rather than sent late. */
+        const val BINARY_FRAMES = 30
         /** About 0.5 MiB of output waiting for the socket counts as falling behind. */
         const val BEHIND_FRAMES = 64
         const val CLEAR_FRAMES = 2

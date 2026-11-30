@@ -24,6 +24,15 @@ class TerminalFrameTest {
                 Resync("d1", "s1"),
                 Closed("d1", "s1", "unpublished"),
                 Failure("forbidden"),
+                ScreenPublish("emulator-5554", "Pixel", 1080, 2400, listOf("d2"), control = true),
+                ScreenUnpublish("emulator-5554"),
+                ScreenAttach("d1", "emulator-5554"),
+                ScreenDetach("d1", "emulator-5554"),
+                ScreenViewerAttached("emulator-5554", "d2"),
+                ScreenViewerDetached("emulator-5554", "d2"),
+                ScreenKeyRequest("emulator-5554", "d1"),
+                ScreenInput("d1", "emulator-5554", "touch", phase = "down", x = 0.5f, y = 0.25f, viewerDeviceId = "d2"),
+                ScreenClosed("d1", "emulator-5554", "unpublished"),
             )
         assertEquals(frames, frames.map { decodeTerminalFrame(it.encode()) })
         assertEquals(frames.size, frames.map { it::class }.toSet().size)
@@ -52,5 +61,57 @@ class TerminalFrameTest {
         assertEquals(1, terminalPayloadBytes("aA=="))
         assertEquals(3, terminalPayloadBytes("YWJj"))
         assertEquals(-1, terminalPayloadBytes("abc"))
+    }
+
+    @Test
+    fun aDirectoryWithScreensIsReadByAnOlderPeerAndOneWithoutByANewer() {
+        val screens = listOf(ScreenSource("d1", "Desktop", "emulator-5554", "Pixel", 1080, 2400, control = true))
+        val text = Directory(emptyList(), screens).encode()
+        assertEquals(Directory(emptyList(), screens), decodeTerminalFrame(text))
+        // What a protocol 2 relay sends has no screens at all.
+        assertEquals(Directory(emptyList()), decodeTerminalFrame("""{"type":"directory","sources":[]}"""))
+    }
+
+    @Test
+    fun aVideoFrameSurvivesItsBinaryFormAndAnythingElseIsRefused() {
+        val data = ByteArray(1000) { (it * 7).toByte() }
+        for (source in listOf("", "0b5e8a52-55a5-4f0c-9b0e-3c1a7a6f2f11"))
+            for (key in listOf(true, false)) {
+                val frame = ScreenVideoFrame(source, "emulator-5554", 123_456_789_012L, key, data)
+                val read = assertNotNull(decodeScreenVideoFrame(frame.encode()))
+                assertEquals(listOf(source, "emulator-5554", 123_456_789_012L, key), listOf(read.sourceDeviceId, read.screenId, read.sequence, read.keyFrame))
+                assertContentEquals(data, read.data)
+            }
+        val good = ScreenVideoFrame("", "emulator-5554", 1, true, data).encode()
+        // Too short, another kind, unknown flags, no data, a length that points past the end.
+        assertNull(decodeScreenVideoFrame(ByteArray(0)))
+        assertNull(decodeScreenVideoFrame(good.copyOf(11)))
+        assertNull(decodeScreenVideoFrame(good.copyOf().also { it[0] = 2 }))
+        assertNull(decodeScreenVideoFrame(good.copyOf().also { it[1] = 4 }))
+        assertNull(decodeScreenVideoFrame(good.copyOf(12 + "emulator-5554".length)))
+        assertNull(decodeScreenVideoFrame(good.copyOf().also { it[10] = 200.toByte() }))
+        assertNull(decodeScreenVideoFrame(good.copyOf().also { it[11] = 0 }))
+        // A negative number, a name that is not text, data over the limit.
+        assertNull(decodeScreenVideoFrame(good.copyOf().also { it[2] = 0x80.toByte() }))
+        assertNull(decodeScreenVideoFrame(good.copyOf().also { it[12] = 0xff.toByte() }))
+        assertNull(decodeScreenVideoFrame(ScreenVideoFrame("", "s", 1, true, ByteArray(SCREEN_VIDEO_MAX_BYTES + 1)).encode()))
+        assertNotNull(decodeScreenVideoFrame(ScreenVideoFrame("", "s", 1, true, ByteArray(SCREEN_VIDEO_MAX_BYTES)).encode()))
+    }
+
+    @Test
+    fun screenInputIsWellFormedOnlyForWhatAScreenCanCarryOut() {
+        fun touch(phase: String, x: Float, y: Float) = ScreenInput("d1", "s", "touch", phase = phase, x = x, y = y)
+        assertTrue(SCREEN_TOUCH_PHASES.all { touch(it, 0f, 1f).wellFormed() })
+        assertTrue(SCREEN_KEYS.all { ScreenInput("d1", "s", "key", key = it).wellFormed() })
+        assertTrue(ScreenInput("d1", "s", "text", text = "a").wellFormed())
+        for (bad in
+            listOf(
+                touch("hover", 0f, 0f), touch("down", -0.1f, 0f), touch("down", 0f, 1.1f),
+                touch("down", Float.NaN, 0f), touch("down", 0f, Float.POSITIVE_INFINITY),
+                ScreenInput("d1", "s", "key", key = "reboot"), ScreenInput("d1", "s", "key"),
+                ScreenInput("d1", "s", "text"), ScreenInput("d1", "s", "text", text = "x".repeat(SCREEN_TEXT_MAX_CHARS + 1)),
+                ScreenInput("d1", "s", "shell", text = "id"), ScreenInput("d1", "s", ""),
+            ))
+            assertFalse(bad.wellFormed(), bad.toString())
     }
 }
