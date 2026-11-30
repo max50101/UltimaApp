@@ -1,0 +1,254 @@
+# Android emulator pane in Terminals
+
+2026-11-30. Architect design for ADR-039. The owner said on 2026-12-01 to implement it; step 1 of stage 1 is done, see Done at the end. Nothing else in this file is implemented. It extends the terminal sharing of ADR-026 and the remote typing of ADR-033 and reuses their stream, relay, permission and audit patterns.
+
+## What the user gets
+
+In **Terminals** a button splits the screen. One side keeps the terminal, the other shows a running Android emulator of the chosen computer, and the user can tap, swipe and type into it.
+
+```
+┌ Terminals ───────────────────────────────────────────────────────────┐
+│ [PC: build] [PC: logs] [+]                         [ Split ▾ ] [ ⚙ ] │
+├──────────────────────────────────────┬───────────────────────────────┤
+│                                      │ PC · Pixel_10_Pro ▾   2 fps   │
+│  $ ./gradlew installDebug            │ ┌───────────────────────────┐ │
+│  > Task :app:installDebug            │ │                           │ │
+│  Installed on 1 device.              │ │      emulator screen      │ │
+│  $ _                                 │ │                           │ │
+│                                      │ └───────────────────────────┘ │
+│                                      │  ◁ Back   ○ Home   □ Recents  │
+└──────────────────────────────────────┴───────────────────────────────┘
+```
+
+- The divider can be dragged; the split can be side by side or stacked; the emulator pane can be closed. The choice is remembered per device.
+- On a narrow window or a phone the two parts become two tabs instead of a split.
+- The pane header names the computer and the emulator, and shows "view only" when control is not allowed there.
+- The emulator pane is ordinary Compose content (a picture), so menus and dialogs draw over it normally. Only the terminal side keeps the native-widget rule from the spike. The two never overlap.
+
+## Measurements on the development PC
+
+Read-only, 2026-11-30, emulator `emulator-5554` (API 37, 1080×2400), adb 37.0.1:
+
+| Check | Result |
+|---|---|
+| One screenshot through `adb exec-out screencap -p` | 0.39 to 0.42 s, about 770 KB PNG |
+| Live video through `adb exec-out screenrecord --output-format=h264 -`, 3 s | 465 KB, about 1.2 Mbit/s |
+| Tools present | `adb`, `emulator`, the `android` CLI; `ffmpeg` also happens to be installed |
+
+Consequences: still pictures cannot exceed about 2.5 per second, and a PNG is larger than the relay's 512 KiB frame limit, so pictures must be scaled and re-encoded on the source. Smooth motion needs the video path.
+
+## Permissions (source computer, Settings → Terminals on this device)
+
+Per device, stored in the workspace's local database, never synchronized, all off by default:
+
+| Setting | Effect |
+|---|---|
+| **Show this computer's Android emulators to my devices** | Running emulators appear on the account's other devices. Nothing is captured until one of them opens the pane. |
+| **Let my devices control them** | Taps, swipes, keys and text are accepted. Needs the first setting. |
+| **Android tools location** | Found automatically (`ANDROID_HOME`, `ANDROID_SDK_ROOT`, the default SDK folders on Linux and macOS, then `PATH`); can be set by hand. Shows the adb version found, or what is missing. |
+
+No prompt per use, because the computer is unattended (same reasoning as ADR-033). While an emulator is watched or controlled, the source shows it in Terminals with the device name. A local log records each watching and control period (device, emulator name, start, end, number of input events), never pictures or typed text; it joins the existing terminal log and its bound.
+
+Everything ends at once when a setting is switched off, the emulator stops, the workspace logs out, the app closes or the device is revoked.
+
+## Scope
+
+- Emulators only: adb serials of the form `emulator-<port>`. A physical phone attached to the computer is never listed. (This PC has one attached over wireless adb; it must stay invisible.)
+- No starting or stopping of emulators. A shared terminal with typing already does that: `emulator -avd <name> -no-window`.
+- No sound, no clipboard transfer, no file drop, no rotation control in stage 1.
+- At most two emulators offered per computer and four watchers per emulator.
+
+## Design
+
+### Contracts (`:shared:domain`)
+
+Parallel to the terminal contracts, so local and remote look the same to the screen:
+
+- `DeviceScreen(id, title, width, height, running)`.
+- `DeviceScreenIo`: `frames: Flow<ScreenPicture>` (encoded picture plus its size and a sequence number; a late collector gets the latest picture first) and `input(event: ScreenInput)`.
+- `ScreenInput`: touch down, move, up with coordinates as fractions of the screen; a key from a fixed list (Back, Home, Recents, Power, volume, Enter, Delete, arrows); text.
+- `DeviceScreenHost`: `screens: StateFlow<List<DeviceScreen>>`, `io(id)`, and tool status.
+- Preferences and audit kinds added next to the terminal ones.
+
+Flows and suspend functions throughout, no callbacks.
+
+### Source adapter (`:platform:desktop`, Linux and macOS)
+
+`AdbScreenHost`:
+
+- Finds adb; lists emulators by following adb's device list; reads each emulator's name and screen size.
+- **Capture runs only while someone collects `frames`.** Stage 1: screenshot, scale so the longer side is at most 1280, encode as JPEG with the JDK, target under 150 KB. Skip sending when the picture did not change.
+- **Input** through one long-lived `adb shell` per emulator instead of a process per event. Fractions are converted to pixels on the source. Every value that reaches the shell is a number or an entry of the fixed key list. Text goes through one escaping function with its own tests; anything it cannot represent is dropped. This is the only place viewer data meets a shell.
+- adb is called with an argument list, never through a host shell.
+
+### Wire and relay (`:shared:protocol`, `:server`)
+
+The existing stream (one per device) carries a new kind of shared item; a second stream is not possible because the relay replaces an older stream of the same device. Protocol version 3; older peers simply do not see screens.
+
+| Frame | Direction | Content |
+|---|---|---|
+| `ScreenPublish` / `ScreenUnpublish` | source → relay | id, title, size, control allowed, recipients |
+| `ScreenPicture` | source → relay → viewer | sequence number, format, picture |
+| `ScreenInput` | viewer → relay → source | one input event |
+| `Directory` | relay → device | gains the list of screens |
+| attach, detach, viewer attached/detached, closed | as for terminals | gain the item kind |
+
+Relay rules:
+
+- Same account and recipient checks as terminals; `ScreenInput` is forwarded only from an attached recipient while the source published the screen with control allowed. The source checks its own setting again.
+- **Latest picture wins.** For each viewer the relay holds at most one waiting picture per screen and replaces it when a newer one arrives. A slow viewer sees fewer pictures, never a growing delay, and terminal frames are not pushed out by pictures.
+- Limits: picture at most 256 KiB, input events rate limited per viewer, nothing logged, nothing stored.
+
+Stage 1 keeps the existing text frames with base64. A binary frame format is decided in stage 2, where the data rate makes it matter.
+
+### Client relay component (`:shared:data`)
+
+The stream is owned by `DesktopTerminalSharing` today. Screens need the same stream, so the stream ownership is separated from the terminal logic first, as a refactoring step with no behaviour change, and a sibling component handles screens. Reconnect, republish and "keep watching through a reconnect" behave as for terminals.
+
+### Presentation and UI
+
+- `TerminalsPresenter` state gains the screens list, the pane's selection and the split layout; intents for open, close, choose, layout and input.
+- `TerminalsScreen`: split container with divider and the tab fallback; the pane is a Compose image with pointer and key handling that produces `ScreenInput`. Keys go to the pane only while it has focus, shown by a visible focus ring, so typing never lands in the wrong side.
+- Accessibility: the pane has a name and state ("Pixel_10_Pro on PC, view only"); Back, Home and Recents are real buttons reachable by keyboard; the picture itself cannot be described to a screen reader, which is stated in the design notes.
+- Settings group as described above.
+- Design the split, the pane and the settings in `docs/design/prototype.html` first.
+
+## Stages
+
+**Stage 1 — pictures, no new dependency**
+
+1. Domain contracts and the text-escaping function with tests.
+2. `AdbScreenHost` with a fake adb for tests; a manual run against a real emulator.
+3. Local pane: split view showing an emulator of the same computer. Useful by itself and proves capture and input before any network work.
+4. Stream ownership refactoring.
+5. Protocol 3, relay rules and tests: not a recipient, control not allowed, latest-picture-wins with a stalled viewer, terminal frames unaffected, revocation.
+6. Sharing component, settings, source indicator and log.
+7. Remote pane, acceptance PC → Mac: pictures per second, tap-to-picture delay, a reconnect, both settings switched off mid-use.
+
+Expected result: about two pictures per second. Enough to see an install, read a screen and tap through an app; not enough for scrolling or animation.
+
+**Stage 2 — smooth**
+
+Starts with a spike, outside the repository, that measures three candidates on the PC and the Mac:
+
+| Candidate | For | Against |
+|---|---|---|
+| Emulator video (H.264) sent as is, decoded on the viewer | Lowest data rate, smooth | Needs a decoder on every viewer: system ones on iOS and Android, but a new heavy dependency or an external tool on the desktop app |
+| Same video turned into pictures on the source by a system `ffmpeg` when present | Viewers stay as in stage 1; no bundled dependency | Needs `ffmpeg` on the source, higher data rate, added delay |
+| The emulator's own control interface | Fast pictures and proper touch input, what the IDE uses | New dependencies; details must be confirmed in the spike, not assumed here |
+
+The spike reports pictures per second, delay from tap to change, data rate and CPU load, and whether the recording time limit of `screenrecord` can be lifted on current emulators. The choice, any dependency and the binary frame format are then recorded as an amendment to ADR-039.
+
+## Stage 2 spike results
+
+2026-11-30, development PC (elementary OS, X11, 12 CPU threads), adb 37.0.1, emulator 37.2.12, system `ffmpeg` 6.1.1. Throwaway scripts outside the repository; no project file other than this one changed. Screen changes were produced with the notification shade, which leaves the emulator as it was. **The Mac was not measured.**
+
+| Check | Result |
+|---|---|
+| `screenrecord --time-limit 0` | Accepted; the three-minute limit can be lifted on this emulator. |
+| Raw H.264 from the emulator: delay from a screen change to the first bytes on the PC | 68 to 179 ms over 8 changes. |
+| Raw H.264 data rate during animation, 720×1600 at a 4 Mbit/s setting | 2.3 to 3.2 Mbit/s (one run reached 6 Mbit/s for a second). |
+| Video turned into JPEG pictures by `ffmpeg` on the source: delay from a screen change to a finished picture | 79 to 139 ms once running. |
+| Pictures per second during a continuous 4 s movement | 14 to 16. |
+| Picture size and data rate, 720×1600 | 36 KB and 4.4 Mbit/s at higher quality; 26 KB and 3.4 Mbit/s at lower quality. |
+| Picture size and data rate, 1080×2400 | 59 KB and 6.7 Mbit/s. |
+| CPU for `adb` plus `ffmpeg` | About 8 ms per picture at 720×1600, 17 ms at 1080×2400. |
+| An emulator started with `-no-window -read-only` | Booted in 16 s and delivered video and screenshots normally. |
+| The emulator's own control interface | Not measured. It listens on a local port and requires a signed token; a client needs new libraries on the source. |
+| Decoding H.264 on the viewer | Not measured; it needs a decoder library in the desktop application. |
+
+Two findings that shape the design:
+
+- **Nothing is sent while the screen is still, and the converter needs data before its first picture.** With a still screen the first picture took about 7 s. The first and any still picture must therefore come from a screenshot (stage 1 path), with video taking over when the screen moves. Tuning the converter's start is implementer work; two attempts with low-delay options made it worse, not better.
+- **Pictures cost little more than video here.** At these settings the JPEG stream is about 3.4 to 4.4 Mbit/s against 2.3 to 3.2 Mbit/s for the video itself. That difference does not justify a decoder in every viewer on a home network.
+
+One unexplained event: the owner's running emulator disappeared during the first raw-video test, with no crash record. A second emulator went through the same tests five times without a problem. Whether the test caused it is not known; the acceptance run must watch for it.
+
+### Recommendation
+
+Use the video turned into pictures on the source, with the screenshot path for the first and still pictures:
+
+- Viewers stay exactly as in stage 1 (they show JPEG pictures), so the desktop, iOS and Android clients need nothing new and no library is bundled.
+- The source needs a system `ffmpeg`. Settings show whether it was found; without it the pane works at the stage 1 speed of about two pictures per second.
+- Default 720 pixels wide at the lower quality: about 15 pictures per second, 3 to 4 Mbit/s, roughly a tenth of a second behind the emulator before the network.
+- Pictures at this rate must not travel as base64 text. Stage 2 adds binary frames for pictures to the stream; this is the protocol change to design next.
+- Sending the video itself stays possible later for the public server (ADR-031), where data rate costs money.
+
+Because stage 1 is the fallback of this design and not a throwaway step, both stages are built; the order becomes: stage 1 local pane, then the video path locally, then the network part once with binary picture frames.
+
+## Owner decision, 2026-11-30: send the video itself
+
+The owner chose real video over pictures made on the source. This replaces the recommendation above. The spike numbers stay valid: the emulator's H.264 arrives 68 to 179 ms after a screen change at 2.3 to 3.2 Mbit/s for 720×1600.
+
+What it gains: the lowest data rate (it can be set lower than measured), a higher frame rate than the 15 pictures per second of the converted path, no `ffmpeg` needed on the source, and a stream that is already right for a public server (ADR-031).
+
+What it changes in this design:
+
+- **Every viewer needs an H.264 decoder.** iOS and Android have one in the system. The desktop application (Linux and macOS, both on the JVM) has none; this is the open point below.
+- **Frames are no longer independent.** "Latest picture wins" cannot be used: dropping a frame damages every following one until the next key frame. The relay rule becomes: when a viewer falls behind, drop everything for that viewer up to the next key frame and tell the source; the source restarts the recording for a fresh key frame when asked, at most once per second.
+- **Joining late.** A viewer that opens the pane needs the stream parameters and a key frame first. The source keeps the parameters and restarts the recording when a new viewer attaches. `screenrecord` cannot be asked for a key frame while running; the cost of a restart must be measured.
+- **Still screen.** No frames arrive while nothing moves. The viewer keeps the last decoded frame. Whether the recording sends a first frame immediately on start was not isolated in the spike and must be checked; if not, the first picture comes from a screenshot.
+- **Wire.** Binary frames on the stream carrying H.264 access units with a key-frame flag and a sequence number; protocol version 3 as planned. Limits per unit and per second replace the picture limits.
+- **Stage 1 (screenshots) stays** as the first step and as what is shown before the first key frame; it is no longer a long-term mode.
+
+### Open point: the decoder in the desktop application
+
+| Option | For | Against |
+|---|---|---|
+| A decoding library bundled with the application | Nothing to install on the viewing computer | New dependency with native parts for each platform, larger package, licence to check before it is accepted (as was done for the terminal library) |
+| A system `ffmpeg` on the viewing computer, run as a separate program | No bundled dependency; same pattern as other system tools the app uses | The user must install it on every viewing desktop, including the Mac; the start delay seen in the spike (about 7 s on a still screen) must be solved |
+| The operating system's own decoder, called directly | No bundle, hardware decoding | Two separate native integrations (Linux, macOS) to write and maintain; the most work |
+
+Architect's preference: the bundled library, because the owner's goal throughout has been that nothing needs setting up on the device that connects. It needs a second short spike before it is accepted: decode the recorded emulator stream inside a Compose window on Linux and on the Mac, and report frames per second, delay, package size and the licence of the exact artifacts.
+
+### Revised order
+
+1. Stage 1 as written (contracts, adb host, local pane with screenshots, permissions).
+2. Decoder spike on Linux and macOS; owner accepts the dependency or picks another option.
+3. Local video: recording, decoder, pane; measure restart cost and first-frame behaviour.
+4. Stream refactoring, protocol 3 with binary video frames, relay key-frame rule, tests with a stalled viewer and a late joiner.
+5. Remote pane and acceptance PC → Mac.
+
+## Risks and assumptions
+
+- **Remote control of the emulator is a new way into the computer.** The escaping function, the fixed key list and the double enforcement are the protection; they need the reviewer role and tests that try shell characters in text.
+- **Private content.** An emulator can show signed-in accounts and messages. The settings text must say that everything visible in the emulator is sent to the user's other devices through the server.
+- **Speed of stage 1 may disappoint.** Two pictures per second is the measured ceiling of the screenshot path on this PC. If that is not acceptable even as a first step, start with the stage 2 spike instead.
+- **Tap delay** in stage 1 is at least one capture interval (about half a second).
+- **Assumed, not verified:** the same capture speed on the Mac; adb behaviour with several emulators; that a long-lived `adb shell` accepts input commands fast enough; emulator behaviour with `-no-window` for capture.
+- **iOS and Android viewers** show pictures with no extra work in stage 1; they come with those clients.
+- **Public server (ADR-031):** pictures and control passing through an internet-facing server must be reviewed again before the feature is offered there.
+
+## New and changed files (expected)
+
+| Module | Files |
+|---|---|
+| `:shared:domain` | new `DeviceScreens.kt` |
+| `:platform:desktop` | new `AdbScreenHost.kt`, `AdbTools.kt` |
+| `:shared:protocol` | `Terminals.kt` extended |
+| `:server` | `TerminalRelay.kt` and routes extended; no migration |
+| `:shared:data` | stream ownership split out; new screen sharing component; local settings and log storage (SQLite migration) |
+| `:shared:presentation`, `:shared:ui` | presenter, `TerminalsScreen`, new pane composable, settings group |
+| `:apps:desktop` | wiring |
+
+## Done
+
+### Stage 1, step 1: contracts and text escaping (2026-12-01)
+
+- `:shared:domain`, new `DeviceScreens.kt`: `DeviceScreen`, `ScreenPicture`, `ScreenInput` (touch with a phase and fractions, a key from the fixed list `ScreenKey`, text), `DeviceScreenIo` (`frames` as a flow, `input` as a suspend function), `DeviceScreenHost`, `ScreenToolStatus`, `DeviceScreenPreferences` and `DeviceScreenSettings`. `ScreenInput.acceptable` rejects a position outside the screen or not a number and an empty or oversized text.
+- `:platform:desktop`, new `AdbTools.kt`: `adbTextArguments(text)` turns typed text into single-quoted shell words for `input text`. Only printable ASCII is kept; a quote is written as `'\''`; a percent sign is never followed by "s" in one piece, because `input text` reads "%s" as a space; pieces hold at most 200 characters.
+- Differences from the design above: the touch phases gained `CANCEL` (review). The log kinds are not added yet: they come with the log in step 6, so that no stored value or screen has to know them before they are used.
+- Tests: `DeviceScreensTest` (3), `AdbToolsTest` (6). The words are handed to a real `/bin/sh` on the build machine, as a command line and as lines on standard input; shell syntax in the text runs nothing. `./release-checks.sh clients` passes.
+- Not checked: Android's own shell (`mksh`) and the real `input text`; both come with the manual run of step 2.
+
+Independent review of this step: no break-out found. Fixed: who decides about control (a screen of this computer always takes input; the sharing side checks the setting), the missing `CANCEL` phase, `input` documented as queueing, tests for words written as lines of a shell and for the piece boundary.
+
+For step 2, from the review:
+
+- Start the shell with `adb shell -T`, so no terminal line handling applies.
+- Never write `input text` without a word (a text with nothing typeable gives no piece); keep all pieces of one text together so touches do not land between them.
+- Give each `input` line its own empty standard input, so it cannot read lines meant for the shell.
+- Never pass an id from a viewer to `adb -s`; look it up in `screens`. A reused emulator port can be another emulator.
+- A position of exactly 1 must become the last pixel, not one past it.
+- The relay limits text by bytes, not characters.
+- The picture type has no key-frame flag; the video stage will extend it.

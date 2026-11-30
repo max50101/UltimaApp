@@ -1,0 +1,133 @@
+package app.ultima.domain
+
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.StateFlow
+
+/** Most emulator screens one computer offers at once (ADR-039). */
+const val DEVICE_SCREEN_LIMIT = 2
+
+/** Longest text one input event may carry. */
+const val SCREEN_TEXT_LIMIT = 500
+
+/** A running Android emulator of a computer: its screen can be shown and, when allowed, used. */
+data class DeviceScreen(
+    val id: String,
+    val title: String,
+    val width: Int,
+    val height: Int,
+    val running: Boolean,
+)
+
+enum class ScreenPictureFormat {
+    JPEG
+}
+
+/**
+ * One encoded picture of a screen. [sequence] grows with every picture of that screen, so a
+ * receiver can tell a newer picture from an older one that arrived late.
+ */
+class ScreenPicture(
+    val sequence: Long,
+    val format: ScreenPictureFormat,
+    val width: Int,
+    val height: Int,
+    val bytes: ByteArray,
+)
+
+enum class TouchPhase {
+    DOWN,
+    MOVE,
+    UP,
+    /** The touch ended without counting as a tap or a swipe, for example when the viewer left. */
+    CANCEL,
+}
+
+/** The only keys a viewer can send; anything else has no name here and cannot be asked for. */
+enum class ScreenKey {
+    BACK,
+    HOME,
+    RECENTS,
+    POWER,
+    VOLUME_UP,
+    VOLUME_DOWN,
+    ENTER,
+    DELETE,
+    UP,
+    DOWN,
+    LEFT,
+    RIGHT,
+}
+
+/** What a viewer does to a screen. Positions are fractions of the screen, not pixels. */
+sealed interface ScreenInput {
+    /**
+     * [x] and [y] run from 0 at the left and top edge to 1 at the right and bottom edge; the
+     * screen's owner turns them into pixels and keeps the result inside the screen.
+     */
+    data class Touch(val phase: TouchPhase, val x: Float, val y: Float) : ScreenInput
+
+    data class Key(val key: ScreenKey) : ScreenInput
+
+    data class Text(val text: String) : ScreenInput
+
+    /**
+     * False for an event no screen can carry out: a position outside the screen or not a number,
+     * an empty or oversized text. Checked wherever an event arrives from another device.
+     */
+    val acceptable: Boolean
+        get() =
+            when (this) {
+                is Touch -> x in 0f..1f && y in 0f..1f
+                is Key -> true
+                is Text -> text.isNotEmpty() && text.length <= SCREEN_TEXT_LIMIT
+            }
+}
+
+/** Pictures of and input to one screen, the same for a screen of this computer and of another. */
+interface DeviceScreenIo {
+    /**
+     * Each collection first receives the latest picture, then every new one. The screen is read
+     * only while someone collects; a slow collector misses pictures instead of delaying them.
+     */
+    val frames: Flow<ScreenPicture>
+
+    /**
+     * Queues the event and returns; it does not wait for the screen to react. An event that is not
+     * [ScreenInput.acceptable] is ignored. A screen of this computer always takes input: whether
+     * another device may control it is decided by the sharing side before it calls this. A touch
+     * left down when its sender goes away is ended by whoever forwarded it, with
+     * [TouchPhase.CANCEL].
+     */
+    suspend fun input(event: ScreenInput)
+}
+
+/** Whether the tools that read an emulator's screen were found, and what is missing if not. */
+data class ScreenToolStatus(val available: Boolean, val message: String)
+
+/** Emulator screens of the computer this application runs on; nothing here uses the network. */
+interface DeviceScreenHost {
+    /** A new value whenever an emulator starts, stops or changes its screen size. */
+    val screens: StateFlow<List<DeviceScreen>>
+
+    /** Null once the emulator is gone. */
+    fun io(id: String): DeviceScreenIo?
+
+    suspend fun tools(): ScreenToolStatus
+}
+
+/** Emulator choices of this device (ADR-039). Everything is off unless chosen. */
+data class DeviceScreenPreferences(
+    /** This computer's running emulators are offered to the account's other devices. */
+    val offer: Boolean = false,
+    /** Those devices may tap, swipe and type. Needs [offer]. */
+    val control: Boolean = false,
+    /** Folder of the Android tools when the user set it by hand; null to find it automatically. */
+    val toolsPath: String? = null,
+)
+
+/** Kept in the workspace's local database only: never synchronized, never in the outbox. */
+interface DeviceScreenSettings {
+    suspend fun load(): DeviceScreenPreferences
+
+    suspend fun save(preferences: DeviceScreenPreferences)
+}
