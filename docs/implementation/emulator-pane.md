@@ -1,6 +1,6 @@
 # Android emulator pane in Terminals
 
-2026-11-30. Architect design for ADR-039. The owner said on 2026-12-01 to implement it; step 1 of stage 1 is done, see Done at the end. Nothing else in this file is implemented. It extends the terminal sharing of ADR-026 and the remote typing of ADR-033 and reuses their stream, relay, permission and audit patterns.
+2026-11-30. Architect design for ADR-039. The owner said on 2026-12-01 to implement it; steps 1 and 2 of stage 1 are done, see Done at the end. Nothing else in this file is implemented. It extends the terminal sharing of ADR-026 and the remote typing of ADR-033 and reuses their stream, relay, permission and audit patterns.
 
 ## What the user gets
 
@@ -252,3 +252,34 @@ For step 2, from the review:
 - A position of exactly 1 must become the last pixel, not one past it.
 - The relay limits text by bytes, not characters.
 - The picture type has no key-frame flag; the video stage will extend it.
+
+### Stage 1, step 2: the adb host (2026-12-01)
+
+- `:platform:desktop`, new `AdbScreenHost.kt`: finds adb, lists the running emulators, reads a screen while it is watched and sends input through one shell per emulator.
+- **Only emulators.** A serial is taken only when it is exactly `emulator-<port>` in state `device`. `io(id)` is a lookup in what the host listed itself; no id from outside reaches adb. adb is always called with an argument list.
+- **Nothing runs unasked.** Emulators are looked for every 3 seconds while the list is collected; when nobody collects it, everything is forgotten. A screen is captured only while its pictures are collected.
+- **Pictures.** Screenshot, scaled to at most 1280 on the longer side, JPEG, at most 150 KB (smaller and coarser until it fits). An unchanged screen is not sent again. The sequence number keeps counting across a pause.
+- **Input.** A touch becomes one command when the finger lifts: a tap, or a swipe that lasts as long as the touch did (which also gives a long press). Keys are the fixed list. Text goes through `adbTextArguments`. A full queue drops the event.
+- Tests: `AdbScreenHostTest` (9 with a script standing in for adb, 1 opt-in against a real emulator with `ULTIMA_EMULATOR_TEST=true`). `./release-checks.sh clients` passes.
+
+Manual run, 2026-12-01, development PC, emulator `Medium_Phone_API_37.0` (API 37, 1080×2400) started with `-no-window -read-only` and stopped afterwards; the phone attached to the PC was never addressed:
+
+| Check | Result |
+|---|---|
+| The quoted words written as lines into `adb shell -T` (Android's `mksh`) | Each arrived as itself, including a quote, a trailing backslash, `$(id)`, backticks and a leading dash |
+| `input text` in a real text field | `'it'\''s 100%'` then `'sure a b'` typed `it's 100%sure a b`; `%s` typed a space; a leading dash was typed |
+| One screenshot | 0.5 to 0.6 s, about 1 MB as PNG |
+| The host's first picture | 576×1280 JPEG, 48 KB, 0.7 s after asking |
+| Pictures after a swipe | 3 within about 2 s |
+| `input keyevent`, `input tap` through the open shell | 0.01 to 0.03 s |
+| `input swipe` of 300 ms | 0.9 s |
+| `input motionevent DOWN` / `UP` | about 0.1 s each |
+
+`input motionevent` is fast enough to follow a finger; stage 1 keeps the simpler tap and swipe, and live dragging can use it later.
+
+Independent review of this step: no way to another device or into a shell found. Fixed: a failed `adb devices` no longer forgets every emulator; the pictures of a forgotten emulator end instead of waiting for ever; a picture that cannot be read no longer stops the pictures; the sequence number no longer restarts; emulators are forgotten when the list is not watched, and an emulator whose name or size changed on the same port is treated as a new one; the size limit is enforced; a tap allows the finger a fiftieth of the screen; adb is only taken from an absolute folder; no temporary files per picture.
+
+For the later steps, from the review:
+
+- Two viewers share one touch state per emulator; the relay must let one device control at a time, or a touch needs an id.
+- Before the first picture the size comes from `wm size`, which does not follow rotation.

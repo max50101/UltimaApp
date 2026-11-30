@@ -15,6 +15,10 @@ tasks.withType<org.gradle.api.tasks.testing.Test>().configureEach {
     val flatpakCheck = providers.environmentVariable("ULTIMA_FLATPAK_FOCUS_TEST").orElse("false")
     inputs.property("flatpakFocusCheck", flatpakCheck)
     environment("ULTIMA_FLATPAK_FOCUS_TEST", flatpakCheck.get())
+    val emulatorCheck = providers.environmentVariable("ULTIMA_EMULATOR_TEST").orElse("false")
+    inputs.property("emulatorCheck", emulatorCheck)
+    environment("ULTIMA_EMULATOR_TEST", emulatorCheck.get())
+    outputs.upToDateWhen { emulatorCheck.get() != "true" }
     outputs.upToDateWhen { flatpakCheck.get() != "true" }
     outputs.upToDateWhen { nativeCheck.get() != "true" }
 }
