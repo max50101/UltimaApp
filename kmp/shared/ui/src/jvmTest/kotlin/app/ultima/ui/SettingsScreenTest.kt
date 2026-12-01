@@ -186,8 +186,28 @@ class SettingsScreenTest {
             onNodeWithText("No adb in that folder.").assertExists()
             onNodeWithText("Use").assertIsNotEnabled()
 
+            // Without a way to other devices there is nothing to switch on.
+            onNodeWithTag("emulator-offer").assertDoesNotExist()
+
+            // Showing to other devices is off until chosen, and control is offered only with it.
+            events.clear()
+            terminals = terminals.copy(pane = terminals.pane.copy(sharing = true))
+            val offer = onNodeWithTag("emulator-offer")
+            val control = onNodeWithTag("emulator-control")
+            offer.performScrollTo().assertIsOff()
+            control.performScrollTo().assertIsOff().assertIsNotEnabled()
+            onNodeWithText("signed-in accounts and messages included", substring = true).assertExists()
+            offer.performClick()
+            assertEquals(listOf<TerminalsIntent>(TerminalsIntent.OfferScreens(true)), events)
+            terminals = terminals.copy(pane = terminals.pane.copy(offer = true))
+            offer.assertIsOn()
+            control.assertIsEnabled().performClick()
+            assertEquals(TerminalsIntent.ControlScreens(true), events.last())
+            onNodeWithText("A phone attached to this computer is never shown.", substring = true).assertExists()
+
             // Where this application cannot show emulators, the setting is not there.
             terminals = TerminalsState()
             onNodeWithTag("emulator-tools-path").assertDoesNotExist()
+            onNodeWithTag("emulator-offer").assertDoesNotExist()
         }
 }

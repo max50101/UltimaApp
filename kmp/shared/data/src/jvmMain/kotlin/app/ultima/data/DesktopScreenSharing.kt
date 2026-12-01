@@ -66,6 +66,10 @@ class DesktopScreenSharing(
     private val now: () -> Long = System::currentTimeMillis,
     private val devicesMillis: Long = 10_000,
 ) : ScreenSharing, RelayPart {
+    /** With the devices the account has paired, as the server stream of [sync] sees them. */
+    constructor(host: DeviceScreenHost, sync: SqlServerSync, audit: TerminalAudit? = null) :
+        this(host, { sync.pairedDevices() }, audit)
+
     override val protocol = TERMINAL_PROTOCOL_SCREENS
 
     private class Viewer(val name: String, val since: Long) {

@@ -217,6 +217,18 @@ fun TerminalsScreen(
                 )
             }
             TerminalStatusLine(state, current, onIntent)
+            // Shown whichever terminal is open and whether or not the pane is: somebody else
+            // looking at this computer's emulator is never something to find out later.
+            if (state.pane.watched.isNotEmpty())
+                Text(
+                    "An Android emulator of this computer is shown to " +
+                        state.pane.watched.values.flatten().distinct().joinToString() +
+                        (if (state.pane.control) ", which can control it." else ", view only.") +
+                        " Switch it off in Settings, Features.",
+                    Modifier.testTag("emulator-watched").semantics { liveRegion = LiveRegionMode.Polite },
+                    color = MaterialTheme.colorScheme.primary,
+                    style = MaterialTheme.typography.bodySmall,
+                )
             val terminal: @Composable (Modifier) -> Unit = { modifier ->
                 if (viewing != null)
                     TerminalFrame(modifier) {

@@ -8,6 +8,8 @@ import javax.imageio.ImageIO
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
+import kotlin.test.assertTrue
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.withTimeout
 
@@ -87,6 +89,36 @@ class EmulatorPictureTest {
         val shown = withTimeout(2_500) { emulatorPictures(source).first() }
         assertEquals(64 to 128, shown.width to shown.height)
         assertEquals(4, asked)
+        Unit
+    }
+
+    @Test
+    fun anEmulatorOfAnotherDeviceSaysWhyThereIsNoPictureAndTriesAgain() = kotlinx.coroutines.runBlocking {
+        var asked = 0
+        var collections = 0
+        val source =
+            EmulatorSource(
+                // Frames no decoder can read, as long as anybody listens.
+                video = kotlinx.coroutines.flow.flow {
+                    collections++
+                    var n = 0L
+                    while (true) {
+                        emit(app.ultima.domain.ScreenVideoUnit(++n, false, ByteArray(200) { 9 }))
+                        kotlinx.coroutines.delay(20)
+                    }
+                },
+                stills = kotlinx.coroutines.flow.emptyFlow(),
+                requestKeyFrame = { asked++ },
+                hasStills = false,
+            )
+        // No still pictures to fall back on: the pane is told, and video is begun again.
+        val views = mutableListOf<EmulatorView>()
+        val watching = launch { emulatorViews(source).collect { views += it } }
+        withTimeout(20_000) { while (collections < 2) kotlinx.coroutines.delay(50) }
+        watching.cancel()
+        assertEquals("The video could not be read. Trying again…", views.first().note)
+        assertTrue(views.all { it.picture == null })
+        assertTrue(asked >= 4)
         Unit
     }
 }

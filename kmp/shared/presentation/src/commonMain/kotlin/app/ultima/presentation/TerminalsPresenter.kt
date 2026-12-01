@@ -4,6 +4,10 @@ import app.ultima.domain.DeviceScreen
 import app.ultima.domain.DeviceScreenHost
 import app.ultima.domain.DeviceScreenPreferences
 import app.ultima.domain.DeviceScreenSettings
+import app.ultima.domain.DeviceScreenIo
+import app.ultima.domain.RemoteScreen
+import app.ultima.domain.ScreenSharing
+import app.ultima.domain.ScreenSharingStatus
 import app.ultima.domain.SCREEN_PANE_SHARE_MAX
 import app.ultima.domain.SCREEN_PANE_SHARE_MIN
 import app.ultima.domain.ScreenInput
@@ -37,6 +41,21 @@ enum class PaneLayout {
     STACKED,
 }
 
+/**
+ * One emulator the pane can show: of this computer ([owner] null) or of another device of the
+ * account. [key] tells them apart; an emulator of this computer has its own id as the key.
+ */
+data class PaneScreen(
+    val key: String,
+    val title: String,
+    val width: Int,
+    val height: Int,
+    /** The name of the device it runs on; null for this computer. */
+    val owner: String? = null,
+    /** Taps, swipes and keys are passed on. Always for this computer's own emulators. */
+    val control: Boolean = true,
+)
+
 /** The emulator pane beside the terminal (ADR-039). */
 data class EmulatorPaneState(
     /** False where this application cannot show emulators at all; the pane is then not offered. */
@@ -54,10 +73,30 @@ data class EmulatorPaneState(
     val tools: ScreenToolStatus? = null,
     /** True from opening the pane until the first look at the running emulators has answered. */
     val looking: Boolean = false,
+    /** Emulators other devices of the account offer to this one. */
+    val remote: List<RemoteScreen> = emptyList(),
+    /** This computer's emulators that another device watches now: emulator id to the device names. */
+    val watched: Map<String, List<String>> = emptyMap(),
+    /** This device's choice: its running emulators are shown to the account's other devices. */
+    val offer: Boolean = false,
+    /** This device's choice: those devices may tap, swipe and type. Needs [offer]. */
+    val control: Boolean = false,
+    /** False where emulators cannot be shown to or from other devices at all. */
+    val sharing: Boolean = false,
 ) {
-    val shown
-        get() = screens.find { it.id == selected }
+    /** Everything the pane can show, this computer's emulators first. */
+    val items: List<PaneScreen>
+        get() =
+            screens.map { PaneScreen(it.id, it.title, it.width, it.height) } +
+                remote.map { PaneScreen(remoteKey(it), it.title, it.width, it.height, it.sourceName, it.control) }
+
+    /** [selected] holds the key of what is shown. */
+    val shown: PaneScreen?
+        get() = items.find { it.key == selected }
 }
+
+/** The pane's key of an emulator on another device; a local emulator id never begins like this. */
+fun remoteKey(screen: RemoteScreen) = "remote:${screen.sourceDeviceId}:${screen.id}"
 
 data class TerminalsState(
     val sessions: List<TerminalSession> = emptyList(),
@@ -125,6 +164,12 @@ sealed interface TerminalsIntent {
     /** Where the Android tools are; blank to find them in the usual places. */
     data class ToolsPath(val path: String) : TerminalsIntent
 
+    /** Whether this computer's running emulators are shown to the account's other devices. */
+    data class OfferScreens(val enabled: Boolean) : TerminalsIntent
+
+    /** Whether those devices may tap, swipe and type. Needs [OfferScreens]. */
+    data class ControlScreens(val enabled: Boolean) : TerminalsIntent
+
     /** Shows another running emulator in the pane. */
     data class ChooseScreen(val id: String) : TerminalsIntent
 
@@ -141,10 +186,14 @@ class TerminalsPresenter(
     private val screens: DeviceScreenHost? = null,
     /** Remembers the pane's layout and the tools folder on this device; null keeps them for the run only. */
     private val screenSettings: DeviceScreenSettings? = null,
+    /** Shows this computer's emulators to other devices and theirs here; null where there is no server stream. */
+    private val screenSharing: ScreenSharing? = null,
     private val display: (Long) -> String = { it.toString() },
 ) {
     private val mutable =
-        MutableStateFlow(TerminalsState(pane = EmulatorPaneState(offered = screens != null)))
+        MutableStateFlow(
+            TerminalsState(pane = EmulatorPaneState(offered = screens != null, sharing = screens != null && screenSharing != null))
+        )
     val state = mutable.asStateFlow()
     private val gate = Mutex()
 
@@ -155,6 +204,7 @@ class TerminalsPresenter(
             val loaded = stored.load()
             mutable.update { it.copy(preferences = loaded) }
         }
+        if (screenSharing != null) launch { screenSharing.status.collect(::showShared) }
         // On its own, so a folder that is slow to look at never holds the terminals back.
         if (screens != null)
             launch {
@@ -164,8 +214,11 @@ class TerminalsPresenter(
         // Lines are written when typing starts and ends; the shares change at the same moments.
         if (audit != null)
             launch {
-                (sharing?.status ?: flowOf(TerminalSharingStatus()))
-                    .map { it.shares }
+                // Also when a device begins or stops watching an emulator: that is logged too.
+                combine(
+                        (sharing?.status ?: flowOf(TerminalSharingStatus())).map { it.shares },
+                        (screenSharing?.status ?: flowOf(ScreenSharingStatus())).map { it.watched },
+                    ) { shares, watched -> shares to watched }
                     .distinctUntilChanged()
                     .collect { loadAudit() }
             }
@@ -175,64 +228,86 @@ class TerminalsPresenter(
             .collect { (sessions, shared) -> show(sessions, shared) }
     }
 
-    /**
-     * Pictures of an emulator in the pane, for as long as they are collected. When the emulator
-     * stops and one starts again under the same id, its pictures follow without a new call.
-     */
-    fun frames(id: String): Flow<ScreenPicture> =
-        if (screens == null) emptyFlow()
-        else
-            flow {
-                while (true) {
-                    // Ends when the emulator is forgotten; then wait for one to be listed again.
-                    screens.io(id)?.frames?.let { emitAll(it) }
-                    delay(500)
-                }
-            }
-
-    /**
-     * The video of an emulator in the pane, for as long as it is collected; like [frames] it
-     * follows an emulator that stops and starts again under the same id.
-     */
-    fun video(id: String): Flow<ScreenVideoUnit> =
-        if (screens == null) emptyFlow()
-        else
-            flow {
-                while (true) {
-                    screens.io(id)?.video?.let { emitAll(it) }
-                    delay(500)
-                }
-            }
-
-    /** For a picture that could not be decoded: asks the emulator's recording to start afresh. */
-    fun requestKeyFrame(id: String) {
-        screens?.io(id)?.requestKeyFrame()
+    /** The screen behind a pane key: an emulator of this computer, or one another device offers. */
+    private fun io(key: String): DeviceScreenIo? {
+        val remote = mutable.value.pane.remote.find { remoteKey(it) == key }
+        return if (remote != null) screenSharing?.view(remote) else if (key.startsWith("remote:")) null else screens?.io(key)
     }
 
-    /** The remembered layout and tools folder. Starts no tool: the folder is only looked at. */
-    private suspend fun restorePane(host: DeviceScreenHost) =
-        paneGate.withLock {
-            val stored =
-                try {
-                    screenSettings?.load()
-                } catch (cancelled: CancellationException) {
-                    throw cancelled
-                } catch (_: Exception) {
-                    null // Not readable: the defaults apply for this run.
-                } ?: DeviceScreenPreferences()
-            val tools = locate(host, stored.toolsPath)
-            mutable.update {
-                it.copy(
-                    pane =
-                        it.pane.copy(
-                            layout = if (stored.paneStacked) PaneLayout.STACKED else PaneLayout.SIDE,
-                            share = stored.paneShare,
-                            toolsPath = stored.toolsPath.orEmpty(),
-                            tools = tools,
-                        )
-                )
+    /**
+     * Still pictures of an emulator in the pane, for as long as they are collected. When the
+     * emulator stops and one starts again under the same key, its pictures follow without a new
+     * call. An emulator of another device has none.
+     */
+    fun frames(key: String): Flow<ScreenPicture> =
+        flow {
+            while (true) {
+                // Ends when the emulator is forgotten; then wait for one to be listed again.
+                io(key)?.frames?.let { emitAll(it) }
+                delay(500)
             }
         }
+
+    /** The video of an emulator in the pane, for as long as it is collected; follows it like [frames]. */
+    fun video(key: String): Flow<ScreenVideoUnit> =
+        flow {
+            while (true) {
+                io(key)?.video?.let { emitAll(it) }
+                delay(500)
+            }
+        }
+
+    /** For a picture that could not be decoded: asks the emulator's recording to start afresh. */
+    fun requestKeyFrame(key: String) {
+        io(key)?.requestKeyFrame()
+    }
+
+    /** What other devices offer and who watches this computer's emulators. */
+    private fun showShared(shared: ScreenSharingStatus) {
+        mutable.update { state ->
+            val pane = state.pane.copy(remote = shared.remote, watched = shared.watched)
+            // Something another device offers is shown by itself only in an open pane that shows
+            // nothing. A closed pane keeps the user's choice, so reopening never lands on
+            // another device's emulator in place of the one chosen before.
+            state.copy(
+                pane =
+                    if (!pane.open || pane.shown != null || pane.looking) pane
+                    else pane.copy(selected = pane.items.firstOrNull()?.key ?: pane.selected)
+            )
+        }
+    }
+
+    /** The remembered layout, sharing choices and tools folder. Starts no tool: the folder is only looked at. */
+    private suspend fun restorePane(host: DeviceScreenHost) {
+        val stored =
+            paneGate.withLock {
+                val stored =
+                    try {
+                        screenSettings?.load()
+                    } catch (cancelled: CancellationException) {
+                        throw cancelled
+                    } catch (_: Exception) {
+                        null // Not readable: the defaults apply for this run.
+                    } ?: DeviceScreenPreferences()
+                mutable.update {
+                    it.copy(
+                        pane =
+                            it.pane.copy(
+                                layout = if (stored.paneStacked) PaneLayout.STACKED else PaneLayout.SIDE,
+                                share = stored.paneShare,
+                                toolsPath = stored.toolsPath.orEmpty(),
+                                offer = stored.offer,
+                                control = stored.offer && stored.control,
+                            )
+                    )
+                }
+                allow(stored.offer, stored.control)
+                stored
+            }
+        // Outside the gate: a folder that is slow to look at must not hold a switch back.
+        val tools = locate(host, stored.toolsPath)
+        mutable.update { state -> state.copy(pane = if (state.pane.toolsPath == stored.toolsPath.orEmpty()) state.pane.copy(tools = tools) else state.pane) }
+    }
 
     private suspend fun locate(host: DeviceScreenHost, path: String?): ScreenToolStatus =
         try {
@@ -242,6 +317,16 @@ class TerminalsPresenter(
         } catch (_: Exception) {
             ScreenToolStatus(false, "The Android tools could not be looked for.")
         }
+
+    private suspend fun allow(offer: Boolean, control: Boolean) {
+        try {
+            screenSharing?.allow(offer, offer && control)
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            // Not applied; the switches show what was asked for and the next change tries again.
+        }
+    }
 
     /** One change of the pane's stored choices at a time, so none overtakes another. */
     private val paneGate = Mutex()
@@ -290,7 +375,11 @@ class TerminalsPresenter(
                 // looking for a moment before it says that no emulator runs.
                 val settled = launch {
                     delay(LOOKING_MILLIS)
-                    mutable.update { it.copy(pane = it.pane.copy(looking = false)) }
+                    // No emulator of this computer turned up; one another device offers is shown.
+                    mutable.update {
+                        val pane = it.pane.copy(looking = false)
+                        it.copy(pane = if (pane.shown != null) pane else pane.copy(selected = pane.items.firstOrNull()?.key ?: pane.selected))
+                    }
                 }
                 host.screens.collect { listed ->
                     if (listed.isNotEmpty()) settled.cancel()
@@ -302,12 +391,14 @@ class TerminalsPresenter(
                                 pane.copy(
                                     screens = listed,
                                     looking = looking,
-                                    // Keeps the choice while that emulator runs, else the first.
+                                    // Keeps the choice while that emulator is there, on this computer
+                                    // or another device, else the first.
                                     selected =
                                         if (looking) pane.selected
                                         else
-                                            pane.selected?.takeIf { id -> listed.any { it.id == id } }
-                                                ?: listed.firstOrNull()?.id,
+                                            pane.selected?.takeIf { key ->
+                                                listed.any { it.id == key } || pane.remote.any { remoteKey(it) == key }
+                                            } ?: listed.firstOrNull()?.id ?: pane.remote.firstOrNull()?.let(::remoteKey),
                                 )
                         )
                     }
@@ -356,18 +447,34 @@ class TerminalsPresenter(
             }
             is TerminalsIntent.ChooseScreen -> {
                 mutable.update { state ->
-                    if (state.pane.screens.any { it.id == intent.id })
+                    if (state.pane.items.any { it.key == intent.id })
                         state.copy(pane = state.pane.copy(selected = intent.id))
                     else state
                 }
                 return
             }
+            is TerminalsIntent.OfferScreens, is TerminalsIntent.ControlScreens -> {
+                if (screenSharing == null) return
+                paneGate.withLock {
+                    val pane = mutable.value.pane
+                    val offer = if (intent is TerminalsIntent.OfferScreens) intent.enabled else pane.offer
+                    // Control never without the offer; switching the offer off switches it off too.
+                    val control =
+                        offer && if (intent is TerminalsIntent.ControlScreens) intent.enabled else pane.control
+                    mutable.update { it.copy(pane = it.pane.copy(offer = offer, control = control)) }
+                    // Applied before it is remembered: switching off must take effect at once.
+                    allow(offer, control)
+                    remember { it.copy(offer = offer, control = control) }
+                }
+                return
+            }
             is TerminalsIntent.ScreenEvent -> {
-                // Only the emulator the pane shows can be touched, and only while the pane is open.
+                // Only the emulator the pane shows can be touched, and only while the pane is open
+                // and, for another device's emulator, while that device allows it.
                 val pane = mutable.value.pane
-                val shown = pane.shown?.takeIf { pane.open } ?: return
+                val shown = pane.shown?.takeIf { pane.open && it.control } ?: return
                 try {
-                    screens?.io(shown.id)?.input(intent.event)
+                    io(shown.key)?.input(intent.event)
                 } catch (cancelled: CancellationException) {
                     throw cancelled
                 } catch (_: Exception) {

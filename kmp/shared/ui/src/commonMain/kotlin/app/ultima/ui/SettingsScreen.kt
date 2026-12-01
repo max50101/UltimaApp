@@ -432,8 +432,50 @@ private fun FeaturesPane(
                 }
             )
             GroupNote(
-                "Used to show a running Android emulator of this computer in Terminals. Leave the field empty to look in ANDROID_HOME, the default SDK folder and PATH. Nothing is started until you open the emulator pane."
+                "Used to show a running Android emulator of this computer in Terminals. Leave the field empty to look in ANDROID_HOME, the default SDK folder and PATH. Nothing is started until you open the emulator pane or show emulators to your devices."
             )
+            if (terminals.pane.sharing) {
+                SettingsGroup(
+                    listOf(
+                        {
+                            SettingsRow(
+                                "Show this computer's Android emulators to my devices",
+                                "Off: an emulator is seen on this computer only. On: running emulators are listed on the other devices paired to your account, and one is recorded while a device watches it. Everything visible in the emulator, signed-in accounts and messages included, then passes through your server.",
+                                lead = { SettingsTile(WorkspaceDestination.TERMINALS, Color(0xFF71829D)) },
+                            ) {
+                                Switch(
+                                    terminals.pane.offer,
+                                    { onTerminals(TerminalsIntent.OfferScreens(it)) },
+                                    modifier =
+                                        Modifier.testTag("emulator-offer").semantics {
+                                            contentDescription = "Show this computer's Android emulators to my devices"
+                                        },
+                                )
+                            }
+                        },
+                        {
+                            SettingsRow(
+                                "Let my devices control them",
+                                "Only while emulators are shown. On: a device that is watching can tap, swipe and type in the emulator, as if at this computer. Whoever runs your server could do the same.",
+                                lead = { SettingsTile(WorkspaceDestination.TERMINALS, Color(0xFF71829D)) },
+                            ) {
+                                Switch(
+                                    terminals.pane.control,
+                                    { onTerminals(TerminalsIntent.ControlScreens(it)) },
+                                    enabled = terminals.pane.offer,
+                                    modifier =
+                                        Modifier.testTag("emulator-control").semantics {
+                                            contentDescription = "Let my devices control this computer's Android emulators"
+                                        },
+                                )
+                            }
+                        },
+                    )
+                )
+                GroupNote(
+                    "A phone attached to this computer is never shown. Terminals shows who is watching, and the log below keeps who watched and who controlled, never a picture and never what was typed."
+                )
+            }
         }
         GroupLabel("Typing from other devices")
         if (terminals.audit.isEmpty())

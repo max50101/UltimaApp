@@ -34,11 +34,11 @@ import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.*
 import androidx.compose.ui.unit.dp
-import app.ultima.domain.DeviceScreen
 import app.ultima.domain.ScreenInput
 import app.ultima.domain.ScreenKey
 import app.ultima.domain.TouchPhase
 import app.ultima.presentation.EmulatorPaneState
+import app.ultima.presentation.PaneScreen
 import app.ultima.presentation.PaneLayout
 import app.ultima.presentation.TerminalsIntent
 
@@ -46,10 +46,11 @@ import app.ultima.presentation.TerminalsIntent
  * Draws the latest picture of an emulator's screen into the given space and reports the size of
  * each picture, which follows a rotated screen when the emulator's listed size does not.
  */
-typealias EmulatorPicture = @Composable (DeviceScreen, Modifier, onSize: (Int, Int) -> Unit) -> Unit
+typealias EmulatorPicture = @Composable (PaneScreen, Modifier, onSize: (Int, Int) -> Unit) -> Unit
 
 /**
- * A running Android emulator of this computer, beside the terminal (ADR-039). Ordinary Compose
+ * A running Android emulator beside the terminal (ADR-039): one of this computer, or one another
+ * device of the account offers, which may be view-only. Ordinary Compose
  * content: [picture] draws the latest picture of the screen and is supplied by the application,
  * which keeps picture decoding out of this module; everything else, including turning the pointer
  * and the keyboard into input, is here.
@@ -76,17 +77,20 @@ internal fun EmulatorPane(
                 horizontalArrangement = Arrangement.spacedBy(6.dp),
             ) {
                 Text(
-                    if (shown == null) "Android emulator" else "This computer · ${shown.title}",
+                    if (shown == null) "Android emulator" else "${shown.owner ?: "This computer"} · ${shown.title}",
                     Modifier.weight(1f),
                     style = MaterialTheme.typography.labelLarge,
                     maxLines = 1,
                 )
-                pane.screens.filter { it != shown }.forEach { other ->
+                if (shown != null && !shown.control) ScreenBadge("View only")
+                pane.items.filter { it != shown }.forEach { other ->
                     AppOutlinedButton(
-                        onClick = { onIntent(TerminalsIntent.ChooseScreen(other.id)) },
+                        onClick = { onIntent(TerminalsIntent.ChooseScreen(other.key)) },
                         contentPadding = PaddingValues(horizontal = 10.dp, vertical = 3.dp),
                     ) {
-                        Text("Show ${other.title}")
+                        // With emulators of other devices in the list, this computer's own is named too.
+                        val whose = other.owner ?: "This computer".takeIf { pane.remote.isNotEmpty() }
+                        Text("Show ${whose?.let { "$it: " }.orEmpty()}${other.title}")
                     }
                 }
                 AppOutlinedButton(
@@ -101,6 +105,15 @@ internal fun EmulatorPane(
                 ) {
                     Text(if (pane.layout == PaneLayout.SIDE) "Stack" else "Side by side")
                 }
+            }
+            // Somebody else is looking at this computer's emulator right now.
+            shown?.takeIf { it.owner == null }?.let { pane.watched[it.key] }?.takeIf { it.isNotEmpty() }?.let { names ->
+                Text(
+                    "Shown to ${names.joinToString()} now" + if (pane.control) ", which can control it." else ", view only.",
+                    Modifier.semantics { liveRegion = LiveRegionMode.Polite },
+                    color = MaterialTheme.colorScheme.primary,
+                    style = MaterialTheme.typography.bodySmall,
+                )
             }
             val tools = pane.tools
             when {
@@ -129,7 +142,8 @@ internal fun EmulatorPane(
                 ) {
                     // Says once what the keyboard can do, since nothing else on the screen does.
                     Text(
-                        "Click the screen to type. Latin letters, digits and signs only.",
+                        if (shown.control) "Click the screen to type. Latin letters, digits and signs only."
+                        else "View only: ${shown.owner ?: "its computer"} does not let other devices control this emulator.",
                         Modifier.weight(1f).align(Alignment.CenterVertically),
                         color = WorkspaceStyle.muted,
                         style = MaterialTheme.typography.bodySmall,
@@ -138,6 +152,7 @@ internal fun EmulatorPane(
                         .forEach { (name, key) ->
                             AppOutlinedButton(
                                 onClick = { onIntent(TerminalsIntent.ScreenEvent(ScreenInput.Key(key))) },
+                                enabled = shown.control,
                                 contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
                             ) {
                                 Text(name)
@@ -155,13 +170,15 @@ internal fun EmulatorPane(
  */
 @Composable
 private fun EmulatorScreen(
-    screen: DeviceScreen,
+    screen: PaneScreen,
     onIntent: (TerminalsIntent) -> Unit,
     picture: EmulatorPicture,
     modifier: Modifier,
 ) {
     // The shape of the latest picture; the listed size stands in until one has arrived.
-    var shape by remember(screen.id) { mutableStateOf(screen.width to screen.height) }
+    var shape by remember(screen.key) { mutableStateOf(screen.width to screen.height) }
+    // A view-only screen takes neither the pointer nor the keyboard, and so never the focus.
+    val interactive = screen.control
     val send by rememberUpdatedState { event: ScreenInput -> onIntent(TerminalsIntent.ScreenEvent(event)) }
     val focus = remember { FocusRequester() }
     var focused by remember { mutableStateOf(false) }
@@ -178,19 +195,21 @@ private fun EmulatorScreen(
                 .testTag("emulator-screen")
                 .semantics {
                     contentDescription =
-                        "${screen.title} on this computer. The picture cannot be described; " +
-                            "Back, Home and Recents are buttons below."
+                        "${screen.title} on ${screen.owner ?: "this computer"}${if (interactive) "" else ", view only"}. " +
+                            "The picture cannot be described" +
+                            if (interactive) "; Back, Home and Recents are buttons below." else "."
                 }
                 .focusRequester(focus)
                 .onFocusChanged { focused = it.isFocused }
                 .onKeyEvent { event ->
-                    if (event.type != KeyEventType.KeyDown) return@onKeyEvent false
+                    if (!interactive || event.type != KeyEventType.KeyDown) return@onKeyEvent false
                     val input = keyInput(event.key, event.utf16CodePoint, event.isCtrlPressed || event.isAltPressed || event.isMetaPressed)
                     if (input != null) send(input)
                     input != null
                 }
-                .focusable()
-                .pointerInput(screen.id) {
+                .focusable(interactive)
+                .pointerInput(screen.key, interactive) {
+                    if (!interactive) return@pointerInput
                     awaitEachGesture {
                         fun fraction(value: Float, size: Int) = (value / size.coerceAtLeast(1)).coerceIn(0f, 1f)
                         val down = awaitFirstDown()
@@ -214,7 +233,7 @@ private fun EmulatorScreen(
                 }
         ) {
             // Another emulator starts from an empty picture, never from the previous one's.
-            androidx.compose.runtime.key(screen.id) {
+            androidx.compose.runtime.key(screen.key) {
                 picture(screen, Modifier.fillMaxSize()) { width, height -> shape = width to height }
             }
         }

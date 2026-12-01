@@ -1,6 +1,6 @@
 # Android emulator pane in Terminals
 
-2026-11-30. Architect design for ADR-039. The owner said on 2026-12-01 to implement it; the local part of stage 1 is done, see Done at the end: the pane shows and drives an emulator of the same computer and remembers its layout. Nothing of the network part is implemented; the owner chose FFmpeg after the decoder spike, and the pane now shows the emulator's video locally (see "Local video" at the end). The network part has begun: the stream can now carry a second feature (see "Network part" at the end). It extends the terminal sharing of ADR-026 and the remote typing of ADR-033 and reuses their stream, relay, permission and audit patterns.
+2026-11-30. Architect design for ADR-039. The owner said on 2026-12-01 to implement it; the local part of stage 1 is done, see Done at the end: the pane shows and drives an emulator of the same computer and remembers its layout. Nothing of the network part is implemented; the owner chose FFmpeg after the decoder spike, and the pane now shows the emulator's video locally (see "Local video" at the end). The network part is implemented (see "Network part" at the end); the server has to be rebuilt before it can be used, and acceptance between two computers is open. It extends the terminal sharing of ADR-026 and the remote typing of ADR-033 and reuses their stream, relay, permission and audit patterns.
 
 ## What the user gets
 
@@ -486,3 +486,30 @@ Independent review: every guarantee above was checked against the code and found
 Left as is: a refusal by the server shows in Terminals with the wording for terminals ("A device this terminal was shared with…"), also when it was about a screen. After a reconnect the list of offered screens is empty for a moment, where terminals keep theirs for ten seconds. On a screen that does not change, a key-frame request that came too soon is made only when the next frame arrives.
 
 Next: the two switches in Settings, the remote screens in the pane (presenter and screen), the source's indicator, wiring into the desktop application; then the server rebuild and acceptance PC to Mac.
+
+### Step 4: in the application (2026-12-01)
+
+Everything is wired. Nothing of it was run in the application or between two computers.
+
+- **Settings → Features → Android emulator beside the terminal** has the two switches of the design, both off: **Show this computer's Android emulators to my devices** and **Let my devices control them**, the second usable only with the first. The text says that everything visible in the emulator then passes through the server, and that whoever runs the server could control it too. Stored on this device only; applied when the workspace opens; switching off is applied before it is stored.
+- **The pane** lists this computer's emulators and those other devices offer. One of another device is named by that device ("Mac · Pixel_10_Pro"), marked **View only** when it is, and then takes neither pointer nor keys nor the three buttons, in the screen and again in the presenter. A local emulator and one of another device with the same id are different screens with different keys. A pane that is closed chooses nothing by itself; an open pane with nothing to show takes what another device offers.
+- **Who is watching.** While another device watches this computer's emulator, Terminals says so with the device's name and whether it can control, whichever terminal is open and whether or not the pane is; the pane says it too.
+- **No picture is explained.** "Waiting for the picture…", "Video cannot be shown on this computer: its video decoder did not load." (an emulator of another device has no still pictures to fall back on), and "The video could not be read. Trying again…", after which video starts over with a new decoder.
+- **Hiding Terminals** switches the offer off and closes the pane, as it stops shared terminals. It is watched as state, so it also holds for a choice stored earlier.
+- `:apps:desktop`: one `AdbScreenHost` and one `DesktopScreenSharing` per workspace session; the latter is a part of the terminal stream.
+- Tests: `TerminalsPresenterTest` (2 new), `TerminalsScreenTest` (2 new), `SettingsScreenTest` (extended), `EmulatorPictureTest` (1 new). `./release-checks.sh clients` and `python3 backend/scripts/test-postgres.py --clients` pass.
+
+Independent review: no high finding. Fixed: an emulator of another device could stay blank or frozen without a word; hiding Terminals did not reliably stop the offer (it was checked only on certain actions and not for a stored choice); a closed pane could change the user's choice to another device's emulator, where a click would then land; a switch could wait behind a slow look at the tools folder; a Settings sentence that had become untrue; the chooser not naming this computer next to other devices.
+
+Left as is:
+
+- No test covers the rule for a hidden Terminals feature; it sits in the session, which the tests replace.
+- When storing "off" fails, the offer returns at the next start without a message.
+- A device id with a colon would make a pane key ambiguous; ids are UUIDs.
+- Touches are still sent when the finger lifts, also to another device's emulator.
+
+### What is open
+
+1. **Server rebuild.** The running server knows protocol 2. Until it is rebuilt, clients step down to it and screens stay off; terminals and typing are unaffected. No database migration is involved.
+2. **Acceptance PC to Mac** (step 5 of the revised order), with new builds on both: switch the offer on at the PC; the Mac lists the emulator and shows its video; frames per second and the delay from a tap to the picture; view-only, then control; switch control and the offer off while the Mac watches; a reconnect; the log on the PC; Terminals on the PC naming the Mac while it watches. On the Mac: whether the FFmpeg native part loads at all.
+3. **By hand on one computer:** keyboard focus between the native terminal and the pane; processor load and memory while video plays.
