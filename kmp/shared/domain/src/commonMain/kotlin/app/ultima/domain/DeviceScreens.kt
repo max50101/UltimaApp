@@ -171,3 +171,47 @@ interface DeviceScreenSettings {
 
     suspend fun save(preferences: DeviceScreenPreferences)
 }
+
+/** An emulator screen another device of the account offers to this one (ADR-039). */
+data class RemoteScreen(
+    val sourceDeviceId: String,
+    val sourceName: String,
+    val id: String,
+    val title: String,
+    val width: Int,
+    val height: Int,
+    /** This device may tap, swipe and type while watching. */
+    val control: Boolean,
+)
+
+data class ScreenSharingStatus(
+    /** Screens other devices offer to this one. */
+    val remote: List<RemoteScreen> = emptyList(),
+    /** This device's own screens that are watched now: screen id to the names of the devices watching. */
+    val watched: Map<String, List<String>> = emptyMap(),
+    /** False while the server is too old for screens or there is no connection. */
+    val available: Boolean = false,
+)
+
+/**
+ * Showing this computer's emulators to the account's other devices and watching theirs. Takes
+ * part in the stream terminal sharing keeps; nothing is stored, and nothing is captured until a
+ * device watches.
+ */
+interface ScreenSharing {
+    val status: StateFlow<ScreenSharingStatus>
+
+    /**
+     * The choices of this device: whether its running emulators are offered, and whether the
+     * devices they are offered to may control them. Both off stops everything at once.
+     */
+    suspend fun allow(offer: Boolean, control: Boolean)
+
+    /**
+     * Access to a remote screen. Collecting [DeviceScreenIo.video] starts watching and cancelling
+     * it stops; the flow ends when the screen is withdrawn. Input reaches the source only while
+     * watching and while the screen allows control. A remote screen has no still pictures.
+     */
+    fun view(remote: RemoteScreen): DeviceScreenIo
+}
+

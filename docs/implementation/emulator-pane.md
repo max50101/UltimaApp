@@ -459,3 +459,30 @@ Independent review: no way around the account, recipient or control rules found.
 Left as is: a client's reader drops a video frame when nobody takes it fast enough, so the viewing side (next step) must go by the frames' numbers and ask for a key frame after a gap. The protocol's `ScreenInput` frame and the domain's `ScreenInput` share a name; where both are used one is imported under another.
 
 Next: the sharing component on both sides (a `RelayPart` that offers this computer's emulators and shows another computer's), the two switches in Settings, the source's indicator and log, the remote pane, then acceptance PC to Mac. The server must be rebuilt before any client offers a screen.
+
+### Step 3: the sharing component on both sides (2026-12-01)
+
+Not wired into the application yet: there is no switch and no remote pane. This step is the component and its proof against the real server.
+
+- `:shared:domain`: `RemoteScreen`, `ScreenSharingStatus`, `ScreenSharing` (`allow(offer, control)`, `view(remote)`); the log kinds `SCREEN_WATCHED` and `SCREEN_CONTROLLED`.
+- `:shared:data`, new `DesktopScreenSharing.kt`, a `RelayPart`:
+  - **As a source.** Offers this computer's running emulators to the account's other devices only while the user allows it; while it is not allowed the emulators are not even looked for. A screen is recorded only while a device watches, and recording stops when the last one leaves, the offer is withdrawn or the stream ends. Input is carried out only while this device allows control, from a device that is watching now and is a recipient, whatever the server sends; a movement or a lift without a touch of that device's own is nothing; a finger left down is lifted off when its device leaves or control is switched off. A frame that cannot be sent means nothing more is sent until a new key frame.
+  - **As a viewer.** Lists what others offer. A screen's video ends whenever the screen is not offered to this device (withdrawn, connection lost, too slow) and can be collected again. A jump in the frame numbers or a full queue means nothing is taken until the next key frame, which is asked for at most once a second.
+  - **Log.** Who watched and who controlled, from when to when, and how many touches, keys and texts; a swipe counts once. Never a picture, never what was typed. Written after the state change, so the database never holds the stream up.
+- **Local migration `21.sqm`:** the log table allowed three kinds by a check; it is made anew with five and its rows copied. Schema version 22. As with every schema change, an older build refuses a workspace a newer one has opened.
+- Tests: `TerminalSharingTest.anEmulatorIsOfferedWatchedAndControlledOnlyAsTheSourceAllows`, two devices through the real relay with PostgreSQL: nothing offered by default; offered view-only; recording only while watched; a lost frame; input refused without control, carried out with it, and never in another device's name; the touch cancelled when the viewer leaves and when control is switched off; the log; withdrawal ending the video; a broken stream and watching again; an older server. `TerminalAuditTest` covers the two kinds. `python3 backend/scripts/test-postgres.py --clients` and `./release-checks.sh clients` pass.
+
+Independent review: every guarantee above was checked against the code and found present. Fixed before the commit:
+
+| # | Finding | Fix |
+|---|---|---|
+| 1 | A change of the switches could cancel a step half done, leaving a recording running or an offer the server never heard withdrawn | State changes are finished even when their caller is cancelled; an offer that ends always stops its recording |
+| 2 | Input was checked in one step and carried out in the next, so it could arrive just after control was switched off | Checked and carried out in one step |
+| 3 | After a reconnect a viewer's video could hang without frames | Video ends when the screen is not offered; it is collected again when it is |
+| 4 | An offer the server took back (a device revoked since the list was read) was never made again | On the server's refusal all offers are forgotten and made again with the next look at the devices |
+| 5 | The log was written while the state was locked, so a slow database could hold up the stream | Written afterwards |
+| 6 | Movements were counted as touches; a lift without a touch was passed on | A swipe counts once; only a touch that device began is continued |
+
+Left as is: a refusal by the server shows in Terminals with the wording for terminals ("A device this terminal was shared with…"), also when it was about a screen. After a reconnect the list of offered screens is empty for a moment, where terminals keep theirs for ten seconds. On a screen that does not change, a key-frame request that came too soon is made only when the next frame arrives.
+
+Next: the two switches in Settings, the remote screens in the pane (presenter and screen), the source's indicator, wiring into the desktop application; then the server rebuild and acceptance PC to Mac.

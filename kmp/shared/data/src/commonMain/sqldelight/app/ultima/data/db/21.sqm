@@ -1,0 +1,16 @@
+-- ADR-039: the local log also keeps when another device watched or controlled an emulator of
+-- this computer. SQLite cannot change a CHECK, so the table is made anew and its rows copied.
+CREATE TABLE terminal_audit_new (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    kind TEXT NOT NULL CHECK (kind IN ('allowed', 'stopped', 'typing', 'screen_watched', 'screen_controlled')),
+    started_at INTEGER NOT NULL,
+    ended_at INTEGER NOT NULL,
+    session_title TEXT NOT NULL,
+    device_id TEXT,
+    device_name TEXT,
+    bytes INTEGER NOT NULL DEFAULT 0
+);
+INSERT INTO terminal_audit_new(id, kind, started_at, ended_at, session_title, device_id, device_name, bytes)
+SELECT id, kind, started_at, ended_at, session_title, device_id, device_name, bytes FROM terminal_audit;
+DROP TABLE terminal_audit;
+ALTER TABLE terminal_audit_new RENAME TO terminal_audit;

@@ -511,6 +511,11 @@ class TerminalsPresenter(
             TerminalAuditKind.TYPING ->
                 "${display(entry.startedAt)} – ${display(entry.endedAt)} · ${entry.deviceName ?: "A paired device"} typed " +
                     "${entry.bytes} ${if (entry.bytes == 1L) "byte" else "bytes"} in $title"
+            TerminalAuditKind.SCREEN_WATCHED ->
+                "${display(entry.startedAt)} – ${display(entry.endedAt)} · ${entry.deviceName ?: "A paired device"} watched the emulator $title"
+            TerminalAuditKind.SCREEN_CONTROLLED ->
+                "${display(entry.startedAt)} – ${display(entry.endedAt)} · ${entry.deviceName ?: "A paired device"} controlled the emulator $title, " +
+                    "${entry.bytes} ${if (entry.bytes == 1L) "touch or key" else "touches and keys"}"
         }
     }
 
