@@ -494,12 +494,20 @@ class DesktopSyncTransport(
                 val socket = this
                 coroutineScope {
                     val frames = Channel<TerminalFrame>(Channel.BUFFERED)
+                    // Video never holds terminal frames up: when nobody takes it fast enough the
+                    // frame is dropped, and the viewer, unable to decode on, asks for a key frame.
+                    val video = Channel<ByteArray>(VIDEO_FRAMES)
                     val reader = launch {
                         try {
-                            for (frame in socket.incoming) if (frame is Frame.Text)
-                                frames.send(decodeTerminalFrame(frame.readText()))
+                            for (frame in socket.incoming)
+                                when (frame) {
+                                    is Frame.Text -> frames.send(decodeTerminalFrame(frame.readText()))
+                                    is Frame.Binary -> video.trySend(frame.data)
+                                    else -> Unit
+                                }
                         } finally {
                             frames.close()
+                            video.close()
                         }
                     }
                     session(
@@ -508,6 +516,11 @@ class DesktopSyncTransport(
 
                             override suspend fun send(frame: TerminalFrame) =
                                 socket.send(Frame.Text(frame.encode()))
+
+                            override val binary: ReceiveChannel<ByteArray> = video
+
+                            override suspend fun sendBinary(bytes: ByteArray) =
+                                socket.send(Frame.Binary(true, bytes))
                         }
                     )
                     reader.cancel()
@@ -536,3 +549,6 @@ class DesktopSyncTransport(
         clients.clear()
     }
 }
+
+/** About a second of video waiting to be decoded. */
+private const val VIDEO_FRAMES = 30

@@ -34,6 +34,7 @@ fun DesktopWorkspaceScreen(
     onTerminals: (TerminalsIntent) -> Unit = {},
     terminalSurface: @Composable (TerminalSession, Modifier) -> Unit = { _, _ -> },
     remoteTerminalSurface: @Composable (RemoteTerminal, Modifier) -> Unit = { _, _ -> },
+    emulatorPicture: EmulatorPicture = { _, _, _ -> },
 ) {
     WorkspaceTheme {
         Surface(Modifier.fillMaxSize(), color = WorkspaceStyle.canvas) {
@@ -127,6 +128,7 @@ fun DesktopWorkspaceScreen(
                                             onTerminals,
                                             terminalSurface,
                                             remoteTerminalSurface,
+                                            emulatorPicture,
                                         )
                                 }
                             }

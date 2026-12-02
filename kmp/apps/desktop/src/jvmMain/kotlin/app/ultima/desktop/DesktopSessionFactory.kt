@@ -87,7 +87,10 @@ internal class DesktopSessionFactory : WorkspaceSessionFactory {
         val locked = queries.locked().executeAsOne() != 0L
         val terminalHost = PtyTerminalHost()
         val terminalAudit = SqlTerminalAudit(database, dispatcher)
-        val terminalSharing = DesktopTerminalSharing(terminalHost, sync, resources.transport, terminalAudit)
+        val screenHost = AdbScreenHost()
+        val screenSharing = DesktopScreenSharing(screenHost, sync, terminalAudit)
+        val terminalSharing =
+            DesktopTerminalSharing(terminalHost, sync, resources.transport, terminalAudit, listOf(screenSharing))
         val transfers =
             DesktopFileTransfers(database, dispatcher, sync, resources.transport, resources.directory)
         return DesktopSession(
@@ -104,10 +107,14 @@ internal class DesktopSessionFactory : WorkspaceSessionFactory {
                 terminalSharing,
                 SqlTerminalSettings(database, dispatcher),
                 terminalAudit,
+                screenHost,
+                SqlDeviceScreenSettings(database, dispatcher),
+                screenSharing,
                 calendar::display,
             ),
             terminalHost,
             terminalSharing,
+            screenHost,
             locked,
             { sync.announce(discovery) },
         )

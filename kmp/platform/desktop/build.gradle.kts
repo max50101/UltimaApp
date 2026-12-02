@@ -6,6 +6,12 @@ dependencies {
     implementation(libs.pty4j); implementation(libs.jediterm.core); implementation(libs.jediterm.ui)
     // Server discovery (ADR-032).
     implementation(libs.jmdns)
+    // Emulator video (ADR-039): FFmpeg decodes the H.264 the emulator records. The Java part is
+    // the same everywhere; the native part is one jar per platform. Linux is added here, where
+    // the application is built and tested; the Mac bundle swaps in the macOS ones.
+    implementation(libs.javacpp); implementation(libs.ffmpeg)
+    runtimeOnly("org.bytedeco:javacpp:${libs.versions.javacpp.get()}:linux-x86_64")
+    runtimeOnly("org.bytedeco:ffmpeg:${libs.versions.ffmpeg.get()}:linux-x86_64")
 }
 
 tasks.withType<org.gradle.api.tasks.testing.Test>().configureEach {
@@ -15,6 +21,10 @@ tasks.withType<org.gradle.api.tasks.testing.Test>().configureEach {
     val flatpakCheck = providers.environmentVariable("ULTIMA_FLATPAK_FOCUS_TEST").orElse("false")
     inputs.property("flatpakFocusCheck", flatpakCheck)
     environment("ULTIMA_FLATPAK_FOCUS_TEST", flatpakCheck.get())
+    val emulatorCheck = providers.environmentVariable("ULTIMA_EMULATOR_TEST").orElse("false")
+    inputs.property("emulatorCheck", emulatorCheck)
+    environment("ULTIMA_EMULATOR_TEST", emulatorCheck.get())
+    outputs.upToDateWhen { emulatorCheck.get() != "true" }
     outputs.upToDateWhen { flatpakCheck.get() != "true" }
     outputs.upToDateWhen { nativeCheck.get() != "true" }
 }

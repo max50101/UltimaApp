@@ -79,7 +79,7 @@ class TerminalStreamTest {
                 }
             }
             client.webSocket(TERMINAL_STREAM_PATH, { bearerAuth(desktop.token) }) {
-                say(ClientHello(TERMINAL_PROTOCOL_INPUT + 1))
+                say(ClientHello(TERMINAL_PROTOCOL_SCREENS + 1))
                 assertEquals(Failure("unsupported_protocol"), next())
             }
 
@@ -179,6 +179,66 @@ class TerminalStreamTest {
             }
             val logged = logs.list.joinToString("\n") { it.formattedMessage }
             assertFalse(typed in logged || keys in logged)
+        } finally {
+            root.detachAppender(logs)
+        }
+    }
+
+    @Test
+    fun videoPassesTheRealRouteAsBinaryFramesAndIsNeverLogged() = testApplication {
+        val store = database()
+        val identities = IdentityService(store)
+        val (owner, desktop) = identities.first()
+        val laptop = identities.second(owner)
+        val logs = ListAppender<ILoggingEvent>().apply { start() }
+        val root = LoggerFactory.getLogger(org.slf4j.Logger.ROOT_LOGGER_NAME) as Logger
+        root.addAppender(logs)
+        application { foundation(store) }
+        val client = createClient { install(WebSockets) }
+        val marker = "frame-" + UUID.randomUUID()
+        try {
+            // A protocol newer than the server knows is refused, so a newer client steps down.
+            client.webSocket(TERMINAL_STREAM_PATH, { bearerAuth(desktop.token) }) {
+                say(ClientHello(TERMINAL_PROTOCOL_SCREENS + 1))
+                assertEquals(Failure("unsupported_protocol"), next())
+            }
+            client.webSocket(TERMINAL_STREAM_PATH, { bearerAuth(desktop.token) }) {
+                val source = this
+                source.say(ClientHello(TERMINAL_PROTOCOL_SCREENS))
+                assertEquals(Hello(TERMINAL_PROTOCOL_SCREENS), source.next())
+                source.next()
+                client.webSocket(TERMINAL_STREAM_PATH, { bearerAuth(laptop.token) }) {
+                    val viewer = this
+                    viewer.say(ClientHello(TERMINAL_PROTOCOL_SCREENS))
+                    assertEquals(Hello(TERMINAL_PROTOCOL_SCREENS), viewer.next())
+                    assertEquals(Directory(emptyList()), viewer.next())
+                    source.say(ScreenPublish("emulator-5554", "Pixel", 1080, 2400, listOf(laptop.id), control = true))
+                    assertEquals(
+                        listOf(ScreenSource(desktop.id, "Desktop", "emulator-5554", "Pixel", 1080, 2400, control = true)),
+                        (viewer.next() as Directory).screens,
+                    )
+                    viewer.say(ScreenAttach(desktop.id, "emulator-5554"))
+                    var told = source.next()
+                    while (told !is ScreenViewerAttached) told = source.next()
+                    assertEquals(ScreenViewerAttached("emulator-5554", laptop.id), told)
+
+                    val data = marker.toByteArray() + ByteArray(50_000) { it.toByte() }
+                    source.send(Frame.Binary(true, ScreenVideoFrame("", "emulator-5554", 1, true, data).encode()))
+                    source.send(Frame.Binary(true, ScreenVideoFrame("", "emulator-5554", 2, false, data).encode()))
+                    val first = withTimeout(10_000) { viewer.incoming.receive() as Frame.Binary }
+                    val second = withTimeout(10_000) { viewer.incoming.receive() as Frame.Binary }
+                    val read = listOf(first, second).map { assertNotNull(decodeScreenVideoFrame(it.data)) }
+                    assertEquals(listOf(1L to true, 2L to false), read.map { it.sequence to it.keyFrame })
+                    assertTrue(read.all { it.sourceDeviceId == desktop.id && it.data.contentEquals(data) })
+
+                    // Input comes back to the source as text, named by the relay.
+                    viewer.say(ScreenInput(desktop.id, "emulator-5554", "text", text = marker))
+                    var input = source.next()
+                    while (input !is ScreenInput) input = source.next()
+                    assertEquals(ScreenInput(desktop.id, "emulator-5554", "text", text = marker, viewerDeviceId = laptop.id), input)
+                }
+            }
+            assertTrue(logs.list.none { marker in it.formattedMessage }, "video and typed text must never be logged")
         } finally {
             root.detachAppender(logs)
         }

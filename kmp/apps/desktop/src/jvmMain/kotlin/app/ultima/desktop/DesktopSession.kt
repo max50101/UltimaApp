@@ -5,6 +5,8 @@ import app.ultima.domain.*
 import app.ultima.platform.desktop.*
 import app.ultima.presentation.*
 import kotlinx.coroutines.*
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.first
 
 internal class DesktopSession(
@@ -19,6 +21,8 @@ internal class DesktopSession(
     private val terminals: TerminalsPresenter,
     private val terminalHost: TerminalHost,
     private val terminalSharing: TerminalSharing,
+    /** The emulator host; its adb processes belong to this workspace session. */
+    private val screens: AutoCloseable,
     override val initiallyLocked: Boolean,
     /** Announces the server on the local network while connected (ADR-032); runs until cancelled. */
     private val announce: suspend () -> Unit,
@@ -67,6 +71,20 @@ internal class DesktopSession(
                         launch { inbox.run() }
                         launch { files.run() }
                         launch { terminals.run() }
+                        // Nothing of a screen the user has hidden may stay shown to other devices
+                        // or keep looking for emulators: its switches are not even drawn then.
+                        // Watched as state, so it also holds for a choice stored earlier and
+                        // applied when the workspace opens.
+                        launch {
+                            combine(activity.state, terminals.state) { shown, terminal ->
+                                    Triple(WorkspaceDestination.TERMINALS in shown.hidden, terminal.pane.offer, terminal.pane.open)
+                                }
+                                .distinctUntilChanged()
+                                .collect { (hidden, offer, open) ->
+                                    if (hidden && offer) terminals.handle(TerminalsIntent.OfferScreens(false))
+                                    if (hidden && open) terminals.handle(TerminalsIntent.Pane(false))
+                                }
+                        }
                         launch { announce() }
                     }
                 }
@@ -79,7 +97,11 @@ internal class DesktopSession(
                     focus.close()
                 } finally {
                     // Shells belong to this workspace session; none may outlive it.
-                    terminalHost.closeAll()
+                    try {
+                        terminalHost.closeAll()
+                    } finally {
+                        screens.close()
+                    }
                 }
             }
         }
@@ -97,9 +119,11 @@ internal class DesktopSession(
         activity.handle(intent)
         // Nothing may stay shared from a screen the user has hidden.
         if (WorkspaceDestination.TERMINALS in activity.state.value.hidden)
+        {
             terminals.state.value.sharing.shares.keys.forEach {
                 terminals.handle(TerminalsIntent.Share(it, false))
             }
+        }
     }
 
     override suspend fun handleServer(intent: ServerIntent) = server.handle(intent)
@@ -115,6 +139,16 @@ internal class DesktopSession(
     override fun terminalIo(id: String) = terminalHost.io(id)
 
     override fun remoteTerminalIo(remote: RemoteTerminal) = terminalSharing.view(remote)
+
+    override fun emulatorSource(id: String) =
+        EmulatorSource(
+            terminals.video(id),
+            terminals.frames(id),
+            // An emulator of another device comes as video only.
+            hasStills = !id.startsWith("remote:"),
+        ) {
+            terminals.requestKeyFrame(id)
+        }
 
     override suspend fun logout() = sync.logout()
 

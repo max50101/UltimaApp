@@ -92,6 +92,11 @@ val macRuntime by configurations.creating
 dependencies {
     macRuntime(compose.desktop.macos_arm64)
     macRuntime(compose.desktop.macos_x64)
+    // The native part of the video decoder (ADR-039) for both kinds of Mac.
+    for (platform in listOf("macosx-arm64", "macosx-x86_64")) {
+        macRuntime("org.bytedeco:javacpp:${libs.versions.javacpp.get()}:$platform")
+        macRuntime("org.bytedeco:ffmpeg:${libs.versions.ffmpeg.get()}:$platform")
+    }
 }
 tasks.register<Zip>("macBundle") {
     archiveFileName.set("ultima-mac-${project.version}.zip")
@@ -100,9 +105,12 @@ tasks.register<Zip>("macBundle") {
         into("lib") {
             from(tasks.named("jvmJar"))
             from(configurations.named("jvmRuntimeClasspath")) {
-                exclude { "skiko-awt-runtime-" in it.name }
+                // Native parts built for Linux have no use on a Mac.
+                exclude { "skiko-awt-runtime-" in it.name || it.name.endsWith("-linux-x86_64.jar") }
             }
-            from(macRuntime) { include { "skiko-awt-runtime-macos-" in it.name } }
+            from(macRuntime) {
+                include { "skiko-awt-runtime-macos-" in it.name || "-macosx-" in it.name }
+            }
         }
         from(file("src/mac/ultima.command")) { filePermissions { unix("rwxr-xr-x") } }
         from(file("src/mac/README.txt"))

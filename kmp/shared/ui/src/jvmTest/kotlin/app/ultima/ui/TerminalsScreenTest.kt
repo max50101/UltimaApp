@@ -252,4 +252,226 @@ class TerminalsScreenTest {
             onNodeWithText("View only").assertExists()
             onNodeWithText("You cannot type here.", substring = true).assertExists()
         }
+
+    private val pixel = DeviceScreen("emulator-5554", "Pixel_10_Pro", 1000, 2000, true)
+
+    private fun pane(vararg screens: DeviceScreen, layout: PaneLayout = PaneLayout.SIDE) =
+        EmulatorPaneState(
+            offered = true,
+            open = true,
+            layout = layout,
+            screens = screens.toList(),
+            selected = screens.firstOrNull()?.id,
+            tools = ScreenToolStatus(true, "adb found"),
+        )
+
+    @org.junit.Test(timeout = 30000)
+    fun theEmulatorPaneSitsBesideTheTerminalAndTurnsThePointerIntoInput() =
+        runDesktopComposeUiTest(width = 1400, height = 900) {
+            var state by mutableStateOf(TerminalsState(sessions(1), "t1", pane = EmulatorPaneState(offered = true)))
+            val events = mutableListOf<TerminalsIntent>()
+            setContent {
+                WorkspaceTheme {
+                    TerminalsScreen(
+                        state,
+                        { events += it },
+                        surface = { session, modifier -> Text("surface ${session.id}", modifier) },
+                        emulatorPicture = { screen, modifier, onSize ->
+                            // The second emulator reports a picture turned on its side.
+                            if (screen.key == "emulator-5556") androidx.compose.runtime.SideEffect { onSize(1000, 2000) }
+                            Text("picture ${screen.key}", modifier)
+                        },
+                    )
+                }
+            }
+            // Closed: only the switch is there.
+            onNodeWithTag("emulator-pane").assertDoesNotExist()
+            onNodeWithTag("emulator-toggle").performClick()
+            assertEquals(TerminalsIntent.Pane(true), events.single())
+
+            state = state.copy(pane = pane(pixel, DeviceScreen("emulator-5556", "Tablet", 2000, 1000, true)))
+            waitForIdle()
+            // Both are shown, the terminal to the left of the emulator, and they do not overlap.
+            val terminal = onNodeWithText("surface t1").fetchSemanticsNode().boundsInRoot
+            val emulator = onNodeWithTag("emulator-pane").fetchSemanticsNode().boundsInRoot
+            assertTrue(terminal.right <= emulator.left, "$terminal $emulator")
+            onNodeWithText("This computer · Pixel_10_Pro").assertExists()
+            onNodeWithText("picture emulator-5554").assertExists()
+            // The picture keeps the emulator's shape.
+            val screen = onNodeWithTag("emulator-screen").fetchSemanticsNode().boundsInRoot
+            assertEquals(0.5f, screen.width / screen.height, 0.02f)
+            java.io.File("build/reports/screens-terminals-emulator.png").apply {
+                parentFile.mkdirs()
+                writeBytes(
+                    org.jetbrains.skia.Image.makeFromBitmap(onRoot().captureToImage().asSkiaBitmap())
+                        .encodeToData()!!
+                        .bytes
+                )
+            }
+
+            events.clear()
+            onNodeWithTag("emulator-screen").performMouseInput {
+                moveTo(center)
+                press()
+                moveTo(androidx.compose.ui.geometry.Offset(center.x, height * 0.25f))
+                release()
+            }
+            val touches = events.filterIsInstance<TerminalsIntent.ScreenEvent>().map { it.event as ScreenInput.Touch }
+            assertEquals(TouchPhase.DOWN, touches.first().phase)
+            assertEquals(0.5f, touches.first().x, 0.03f)
+            assertEquals(0.5f, touches.first().y, 0.03f)
+            assertEquals(TouchPhase.UP, touches.last().phase)
+            assertEquals(0.25f, touches.last().y, 0.03f)
+            assertTrue(touches.all { it.x in 0f..1f && it.y in 0f..1f })
+
+            events.clear()
+            onNodeWithText("Home").performClick()
+            onNodeWithText("Show Tablet").performClick()
+            onNodeWithText("Stack").performClick()
+            assertEquals(
+                listOf(
+                    TerminalsIntent.ScreenEvent(ScreenInput.Key(ScreenKey.HOME)),
+                    TerminalsIntent.ChooseScreen("emulator-5556"),
+                    TerminalsIntent.ArrangePane(PaneLayout.STACKED),
+                ),
+                events.toList(),
+            )
+
+            // A picture of another shape than the listed size decides the shape of the box.
+            state = state.copy(pane = pane(DeviceScreen("emulator-5556", "Tablet", 2000, 1000, true)))
+            waitForIdle()
+            val turned = onNodeWithTag("emulator-screen").fetchSemanticsNode().boundsInRoot
+            assertEquals(0.5f, turned.width / turned.height, 0.02f)
+            onNodeWithText("picture emulator-5554").assertDoesNotExist()
+
+            // Stacked: the terminal above the emulator.
+            state = state.copy(pane = pane(pixel, layout = PaneLayout.STACKED))
+            waitForIdle()
+            assertTrue(
+                onNodeWithText("surface t1").fetchSemanticsNode().boundsInRoot.bottom <=
+                    onNodeWithTag("emulator-pane").fetchSemanticsNode().boundsInRoot.top
+            )
+            onNodeWithText("Side by side").assertExists()
+        }
+
+    @org.junit.Test(timeout = 30000)
+    fun theEmulatorPaneSaysWhatIsMissingAndTakesTurnsInANarrowWindow() =
+        runDesktopComposeUiTest(width = 520, height = 800) {
+            var state by
+                mutableStateOf(
+                    TerminalsState(
+                        sessions(1),
+                        "t1",
+                        pane = EmulatorPaneState(offered = true, open = true, tools = ScreenToolStatus(false, "Android tools were not found.")),
+                    )
+                )
+            setContent {
+                WorkspaceTheme {
+                    TerminalsScreen(state, {}, surface = { session, modifier -> Text("surface ${session.id}", modifier) })
+                }
+            }
+            onNodeWithText("Android tools were not found.").assertExists()
+            // Too narrow for both: one at a time.
+            onNodeWithText("surface t1").assertDoesNotExist()
+            onNodeWithText("Terminal").performClick()
+            onNodeWithText("surface t1").assertExists()
+            onNodeWithTag("emulator-pane").assertDoesNotExist()
+            onNodeWithText("Emulator screen").performClick()
+
+            state = state.copy(pane = state.pane.copy(tools = ScreenToolStatus(true, "adb found")))
+            waitForIdle()
+            onNodeWithText("No Android emulator is running", substring = true).assertExists()
+            state = state.copy(pane = state.pane.copy(looking = true))
+            waitForIdle()
+            onNodeWithText("Looking for Android emulators…").assertExists()
+            onNodeWithText("No Android emulator is running", substring = true).assertDoesNotExist()
+            state = state.copy(pane = state.pane.copy(looking = false))
+            waitForIdle()
+            onNodeWithText("A phone attached to the computer is never shown", substring = true).assertExists()
+        }
+
+    @org.junit.Test
+    fun keysForTheEmulatorAreNamedKeysOrPrintableCharacters() {
+        fun key(key: androidx.compose.ui.input.key.Key, code: Int = 0, modified: Boolean = false) =
+            keyInput(key, code, modified)
+        assertEquals(ScreenInput.Key(ScreenKey.ENTER), key(androidx.compose.ui.input.key.Key.Enter, 10))
+        assertEquals(ScreenInput.Key(ScreenKey.DELETE), key(androidx.compose.ui.input.key.Key.Backspace, 8))
+        assertEquals(ScreenInput.Key(ScreenKey.BACK), key(androidx.compose.ui.input.key.Key.Escape, 27))
+        assertEquals(ScreenInput.Key(ScreenKey.LEFT), key(androidx.compose.ui.input.key.Key.DirectionLeft))
+        assertEquals(ScreenInput.Text("a"), key(androidx.compose.ui.input.key.Key.A, 'a'.code))
+        assertEquals(ScreenInput.Text(" "), key(androidx.compose.ui.input.key.Key.Spacebar, ' '.code))
+        // A shortcut stays with the application; what the emulator cannot type is not sent.
+        assertNull(key(androidx.compose.ui.input.key.Key.C, 'c'.code, modified = true))
+        assertNull(key(androidx.compose.ui.input.key.Key.ShiftLeft, 0))
+        assertNull(key(androidx.compose.ui.input.key.Key.A, 'я'.code))
+        assertNull(key(androidx.compose.ui.input.key.Key.Tab, 9))
+    }
+
+    @org.junit.Test(timeout = 30000)
+    fun anEmulatorOfAnotherDeviceIsShownViewOnlyUntilThatDeviceAllowsControl() =
+        runDesktopComposeUiTest(width = 1400, height = 900) {
+            val mac = RemoteScreen("mac-1", "Mac", "emulator-5554", "Pixel_10_Pro", 1000, 2000, control = false)
+            var state by
+                mutableStateOf(
+                    TerminalsState(
+                        sessions(1),
+                        "t1",
+                        pane = pane(pixel).copy(remote = listOf(mac), selected = remoteKey(mac), sharing = true),
+                    )
+                )
+            val events = mutableListOf<TerminalsIntent>()
+            setContent {
+                WorkspaceTheme {
+                    TerminalsScreen(
+                        state,
+                        { events += it },
+                        surface = { session, modifier -> Text("surface ${session.id}", modifier) },
+                        emulatorPicture = { screen, modifier, _ -> Text("picture ${screen.key}", modifier) },
+                    )
+                }
+            }
+            // Named by the device it runs on, marked view-only, and told apart from this computer's own.
+            onNodeWithText("Mac · Pixel_10_Pro").assertExists()
+            onNodeWithText("View only").assertExists()
+            onNodeWithText("picture remote:mac-1:emulator-5554").assertExists()
+            onNodeWithText("Show This computer: Pixel_10_Pro").assertExists()
+            onNodeWithText("View only: Mac does not let other devices control this emulator.").assertExists()
+            // Nothing done here is sent: not a click on the picture, not a key button.
+            onNodeWithTag("emulator-screen").performMouseInput { click(center) }
+            onNodeWithText("Home").assertIsNotEnabled()
+            assertTrue(events.none { it is TerminalsIntent.ScreenEvent }, events.toString())
+
+            // The other device allows control: the same pane takes the pointer and the buttons.
+            state = state.copy(pane = state.pane.copy(remote = listOf(mac.copy(control = true))))
+            waitForIdle()
+            onNodeWithText("View only").assertDoesNotExist()
+            onNodeWithTag("emulator-screen").performMouseInput { click(center) }
+            onNodeWithText("Home").assertIsEnabled().performClick()
+            val sent = events.filterIsInstance<TerminalsIntent.ScreenEvent>().map { it.event }
+            assertEquals(ScreenInput.Key(ScreenKey.HOME), sent.last())
+            assertEquals(listOf(TouchPhase.DOWN, TouchPhase.UP), sent.filterIsInstance<ScreenInput.Touch>().map { it.phase })
+
+            // Choosing this computer's own emulator names it by its key.
+            onNodeWithText("Show This computer: Pixel_10_Pro").performClick()
+            assertEquals(TerminalsIntent.ChooseScreen("emulator-5554"), events.last())
+        }
+
+    @org.junit.Test(timeout = 30000)
+    fun whoWatchesThisComputersEmulatorIsShownWhateverElseIsOpen() =
+        runDesktopComposeUiTest(width = 1400, height = 900) {
+            var state by mutableStateOf(TerminalsState(sessions(1), "t1", pane = EmulatorPaneState(offered = true, sharing = true)))
+            setContent {
+                WorkspaceTheme { TerminalsScreen(state, {}, surface = { session, modifier -> Text("surface ${session.id}", modifier) }) }
+            }
+            onNodeWithTag("emulator-watched").assertDoesNotExist()
+            // The pane is closed; the line is there all the same.
+            state = state.copy(pane = state.pane.copy(offer = true, watched = mapOf("emulator-5554" to listOf("Mac"))))
+            waitForIdle()
+            onNodeWithText("An Android emulator of this computer is shown to Mac, view only. Switch it off in Settings, Features.").assertExists()
+            state = state.copy(pane = pane(pixel).copy(offer = true, control = true, sharing = true, watched = mapOf("emulator-5554" to listOf("Mac", "Phone"))))
+            waitForIdle()
+            onNodeWithText("is shown to Mac, Phone, which can control it.", substring = true).assertExists()
+            // In the pane too, at the emulator it is about.
+            onNodeWithText("Shown to Mac, Phone now, which can control it.").assertExists()
+        }
 }

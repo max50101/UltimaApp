@@ -355,4 +355,345 @@ class TerminalsPresenterTest {
         )
         running.cancelAndJoin()
     }
+
+    private class Screens : DeviceScreenHost {
+        val listed = MutableStateFlow(emptyList<DeviceScreen>())
+        override val screens = listed.asStateFlow()
+        val watchers
+            get() = listed.subscriptionCount.value
+        val inputs = mutableListOf<Pair<String, ScreenInput>>()
+        var toolChecks = 0
+        var tools = ScreenToolStatus(true, "adb 37 found")
+
+        override fun io(id: String): DeviceScreenIo? =
+            listed.value.find { it.id == id }?.let { screen ->
+                object : DeviceScreenIo {
+                    override val frames = kotlinx.coroutines.flow.flowOf(
+                        ScreenPicture(1, ScreenPictureFormat.JPEG, 1, 1, byteArrayOf(screen.id.last().code.toByte()))
+                    )
+
+                    override suspend fun input(event: ScreenInput) {
+                        inputs += screen.id to event
+                    }
+                }
+            }
+
+        override suspend fun tools(): ScreenToolStatus {
+            toolChecks++
+            return tools
+        }
+
+        val located = mutableListOf<String?>()
+
+        override suspend fun locate(toolsPath: String?): ScreenToolStatus {
+            located += toolsPath
+            return if (toolsPath == "/wrong") ScreenToolStatus(false, "No adb in that folder.")
+            else ScreenToolStatus(true, "Android tools found: ${toolsPath ?: "/sdk"}")
+        }
+    }
+
+    private class ScreenStore(var stored: DeviceScreenPreferences = DeviceScreenPreferences()) : DeviceScreenSettings {
+        var fail = false
+        var unreadable = false
+
+        override suspend fun load(): DeviceScreenPreferences {
+            if (unreadable) error("locked")
+            return stored
+        }
+
+        override suspend fun save(preferences: DeviceScreenPreferences) {
+            if (fail) error("disk full")
+            stored = preferences
+        }
+    }
+
+    private class Shared : ScreenSharing {
+        val state = MutableStateFlow(ScreenSharingStatus(available = true))
+        override val status = state.asStateFlow()
+        val allowed = mutableListOf<Pair<Boolean, Boolean>>()
+        val inputs = mutableListOf<Pair<String, ScreenInput>>()
+        val keyRequests = mutableListOf<String>()
+        var fail = false
+
+        override suspend fun allow(offer: Boolean, control: Boolean) {
+            if (fail) error("no stream")
+            allowed += offer to control
+        }
+
+        override fun view(remote: RemoteScreen): DeviceScreenIo =
+            object : DeviceScreenIo {
+                override val frames = kotlinx.coroutines.flow.emptyFlow<ScreenPicture>()
+                override val video = kotlinx.coroutines.flow.flowOf(ScreenVideoUnit(7, true, remote.id.encodeToByteArray()))
+
+                override fun requestKeyFrame() {
+                    keyRequests += remote.id
+                }
+
+                override suspend fun input(event: ScreenInput) {
+                    inputs += remote.id to event
+                }
+            }
+    }
+
+    @Test
+    fun emulatorsOfOtherDevicesAreListedShownAndControlledOnlyAsTheyAllow() = runBlocking {
+        val screens = Screens()
+        val shared = Shared()
+        val presenter = TerminalsPresenter(Host(), screens = screens, screenSharing = shared)
+        val running = launch { presenter.run() }
+        assertTrue(presenter.state.value.pane.sharing)
+        val mac = RemoteScreen("mac-1", "Mac", "emulator-5554", "Pixel on the Mac", 720, 1600, control = false)
+        shared.state.value = ScreenSharingStatus(listOf(mac), mapOf("emulator-5554" to listOf("Mac")), true)
+        val listed = withTimeout(5_000) { presenter.state.first { it.pane.remote.isNotEmpty() } }.pane
+        assertEquals(mapOf("emulator-5554" to listOf("Mac")), listed.watched)
+        // Listed without the pane being open; no local emulator is looked for because of it.
+        assertEquals(0, screens.watchers)
+        assertEquals(PaneScreen(remoteKey(mac), "Pixel on the Mac", 720, 1600, "Mac", control = false), listed.items.single())
+        // A closed pane chooses nothing by itself.
+        assertNull(listed.selected)
+
+        // An emulator of this computer under the same id is another screen with another key,
+        // and it is the one an opened pane shows first.
+        screens.listed.value = listOf(emulator(5554))
+        presenter.handle(TerminalsIntent.Pane(true))
+        withTimeout(5_000) { presenter.state.first { it.pane.items.size == 2 && it.pane.shown != null } }
+        assertEquals("emulator-5554", presenter.state.value.pane.selected)
+        presenter.handle(TerminalsIntent.ChooseScreen(remoteKey(mac)))
+        // Closing and opening again keeps the user's choice, also while the lists change meanwhile.
+        presenter.handle(TerminalsIntent.Pane(false))
+        withTimeout(5_000) { presenter.state.first { it.pane.screens.isEmpty() } }
+        shared.state.value = ScreenSharingStatus(listOf(mac), available = true)
+        presenter.handle(TerminalsIntent.Pane(true))
+        withTimeout(5_000) { presenter.state.first { it.pane.items.size == 2 && !it.pane.looking } }
+        assertEquals(remoteKey(mac), presenter.state.value.pane.selected, "the choice is kept")
+        val tap = ScreenInput.Key(ScreenKey.HOME)
+        // View-only: nothing is sent, neither there nor to this computer's emulator of the same id.
+        presenter.handle(TerminalsIntent.ScreenEvent(tap))
+        assertTrue(shared.inputs.isEmpty() && screens.inputs.isEmpty())
+        shared.state.value = ScreenSharingStatus(listOf(mac.copy(control = true)), available = true)
+        withTimeout(5_000) { presenter.state.first { it.pane.shown?.control == true } }
+        presenter.handle(TerminalsIntent.ScreenEvent(tap))
+        assertEquals(listOf("emulator-5554" to tap), shared.inputs.toList())
+        assertTrue(screens.inputs.isEmpty())
+        // Pictures and key-frame requests follow the key as well.
+        assertEquals(7L, withTimeout(5_000) { presenter.video(remoteKey(mac)).first() }.sequence)
+        presenter.requestKeyFrame(remoteKey(mac))
+        assertEquals(listOf("emulator-5554"), shared.keyRequests.toList())
+        assertNull(kotlinx.coroutines.withTimeoutOrNull(700) { presenter.video("remote:nobody:emulator-1").first() })
+
+        presenter.handle(TerminalsIntent.ChooseScreen("emulator-5554"))
+        presenter.handle(TerminalsIntent.ScreenEvent(tap))
+        assertEquals(listOf("emulator-5554" to tap), screens.inputs.toList())
+        // The other device withdraws its emulator: the pane falls back to what is left.
+        presenter.handle(TerminalsIntent.ChooseScreen(remoteKey(mac)))
+        shared.state.value = ScreenSharingStatus(available = true)
+        withTimeout(5_000) { presenter.state.first { it.pane.remote.isEmpty() } }
+        screens.listed.value = listOf(emulator(5554), emulator(5556))
+        withTimeout(5_000) { presenter.state.first { it.pane.selected == "emulator-5554" } }
+
+        // No emulator on this computer: after the first look an open pane shows the one offered.
+        presenter.handle(TerminalsIntent.Pane(false))
+        screens.listed.value = emptyList()
+        shared.state.value = ScreenSharingStatus(listOf(mac), available = true)
+        presenter.handle(TerminalsIntent.Pane(true))
+        withTimeout(10_000) { presenter.state.first { it.pane.open && it.pane.selected == remoteKey(mac) } }
+        running.cancelAndJoin()
+    }
+
+    @Test
+    fun showingEmulatorsToOtherDevicesIsOffUntilChosenAndControlNeverWithoutIt() = runBlocking {
+        val shared = Shared()
+        val store = ScreenStore()
+        val presenter = TerminalsPresenter(Host(), screens = Screens(), screenSettings = store, screenSharing = shared)
+        val running = launch { presenter.run() }
+        withTimeout(5_000) { presenter.state.first { it.pane.tools != null } }
+        // What is stored is applied at start: nothing.
+        assertEquals(listOf(false to false), shared.allowed.toList())
+        assertFalse(presenter.state.value.pane.offer || presenter.state.value.pane.control)
+
+        // Control alone does nothing.
+        presenter.handle(TerminalsIntent.ControlScreens(true))
+        assertEquals(false to false, shared.allowed.last())
+        presenter.handle(TerminalsIntent.OfferScreens(true))
+        presenter.handle(TerminalsIntent.ControlScreens(true))
+        assertEquals(listOf(true to false, true to true), shared.allowed.takeLast(2))
+        assertEquals(true to true, store.stored.offer to store.stored.control)
+        assertTrue(presenter.state.value.pane.offer && presenter.state.value.pane.control)
+        // Switching the offer off takes control with it, and is applied even when it cannot be stored.
+        store.fail = true
+        presenter.handle(TerminalsIntent.OfferScreens(false))
+        assertEquals(false to false, shared.allowed.last())
+        assertFalse(presenter.state.value.pane.offer || presenter.state.value.pane.control)
+        running.cancelAndJoin()
+
+        // A stored choice is applied when the workspace opens.
+        val again = Shared()
+        val reopened = TerminalsPresenter(Host(), screens = Screens(), screenSettings = ScreenStore(DeviceScreenPreferences(offer = true, control = true)), screenSharing = again)
+        val second = launch { reopened.run() }
+        withTimeout(5_000) { reopened.state.first { it.pane.offer && it.pane.control } }
+        assertEquals(listOf(true to true), again.allowed.toList())
+        second.cancelAndJoin()
+        // Without a server stream the switches do nothing and are not offered.
+        val alone = TerminalsPresenter(Host(), screens = Screens())
+        alone.handle(TerminalsIntent.OfferScreens(true))
+        assertFalse(alone.state.value.pane.sharing || alone.state.value.pane.offer)
+    }
+
+    @Test
+    fun thePaneLayoutAndTheToolsFolderAreRememberedOnThisDevice() = runBlocking {
+        val screens = Screens()
+        val store = ScreenStore(DeviceScreenPreferences(offer = true, control = true, toolsPath = "/opt/sdk", paneStacked = true, paneShare = 0.4f))
+        val presenter = TerminalsPresenter(Host(), screens = screens, screenSettings = store)
+        val running = launch { presenter.run() }
+        val pane = withTimeout(5_000) { presenter.state.first { it.pane.tools != null } }.pane
+        assertEquals(PaneLayout.STACKED, pane.layout)
+        assertEquals(0.4f, pane.share)
+        assertEquals("/opt/sdk", pane.toolsPath)
+        assertEquals(listOf<String?>("/opt/sdk"), screens.located)
+        // Restoring looks at the folder only: the pane stays closed and no tool is started.
+        assertFalse(pane.open)
+        assertEquals(0, screens.toolChecks)
+
+        presenter.handle(TerminalsIntent.ArrangePane(PaneLayout.SIDE))
+        presenter.handle(TerminalsIntent.ResizePane(5f))
+        presenter.handle(TerminalsIntent.ResizePane(Float.NaN))
+        assertEquals(SCREEN_PANE_SHARE_MAX, presenter.state.value.pane.share)
+        presenter.handle(TerminalsIntent.ToolsPath("  /wrong  "))
+        assertEquals("/wrong", presenter.state.value.pane.toolsPath)
+        assertEquals("No adb in that folder.", presenter.state.value.pane.tools?.message)
+        // The sharing choices stored for this device are kept as they were.
+        assertEquals(
+            DeviceScreenPreferences(offer = true, control = true, toolsPath = "/wrong", paneStacked = false, paneShare = SCREEN_PANE_SHARE_MAX),
+            store.stored,
+        )
+        // The sharing choices are changed elsewhere meanwhile: a drag never writes an old copy back.
+        store.stored = store.stored.copy(offer = false, control = false)
+        presenter.handle(TerminalsIntent.ResizePane(0.5f))
+        assertEquals(false to 0.5f, store.stored.offer to store.stored.paneShare)
+        // A record that cannot be read is left alone, not replaced by defaults.
+        store.unreadable = true
+        presenter.handle(TerminalsIntent.ArrangePane(PaneLayout.STACKED))
+        assertEquals(PaneLayout.STACKED, presenter.state.value.pane.layout)
+        store.unreadable = false
+        assertEquals(false, store.stored.paneStacked)
+        assertEquals("/wrong", store.stored.toolsPath)
+        // An empty field means "find them"; a store that fails still applies the choice.
+        store.fail = true
+        presenter.handle(TerminalsIntent.ToolsPath(""))
+        assertEquals("", presenter.state.value.pane.toolsPath)
+        assertNull(screens.located.last())
+        assertEquals(true, presenter.state.value.pane.tools?.available)
+        running.cancelAndJoin()
+    }
+
+    private fun emulator(port: Int) = DeviceScreen("emulator-$port", "Pixel $port", 1080, 2400, true)
+
+    @Test
+    fun emulatorsAreLookedForOnlyWhileThePaneIsOpen() = runBlocking {
+        val screens = Screens()
+        screens.listed.value = listOf(emulator(5554), emulator(5556))
+        val presenter = TerminalsPresenter(Host(), screens = screens)
+        val running = launch { presenter.run() }
+        assertTrue(presenter.state.value.pane.offered)
+        kotlinx.coroutines.delay(200)
+        // Closed: no tool is asked and the list is not followed.
+        assertEquals(0, screens.watchers)
+        assertEquals(0, screens.toolChecks)
+        assertTrue(presenter.state.value.pane.screens.isEmpty())
+
+        presenter.handle(TerminalsIntent.Pane(true))
+        val open = withTimeout(5_000) { presenter.state.first { it.pane.screens.size == 2 } }.pane
+        assertEquals("emulator-5554", open.selected)
+        assertEquals(true, open.tools?.available)
+        assertEquals(1, screens.watchers)
+
+        presenter.handle(TerminalsIntent.ChooseScreen("emulator-5556"))
+        presenter.handle(TerminalsIntent.ChooseScreen("emulator-9999"))
+        assertEquals("Pixel 5556", presenter.state.value.pane.shown?.title)
+        // The chosen emulator stops: the pane falls back to the one still running.
+        screens.listed.value = listOf(emulator(5554))
+        withTimeout(5_000) { presenter.state.first { it.pane.selected == "emulator-5554" } }
+        presenter.handle(TerminalsIntent.ArrangePane(PaneLayout.STACKED))
+        assertEquals(PaneLayout.STACKED, presenter.state.value.pane.layout)
+
+        presenter.handle(TerminalsIntent.Pane(false))
+        withTimeout(5_000) { presenter.state.first { it.pane.screens.isEmpty() } }
+        withTimeout(5_000) { while (screens.watchers != 0) kotlinx.coroutines.delay(10) }
+        running.cancelAndJoin()
+    }
+
+    @Test
+    fun reopeningThePaneKeepsTheChoiceWhileTheHostLooksAgain() = runBlocking {
+        // Like the real host: the list is empty until its first look has answered.
+        val screens = Screens()
+        val presenter = TerminalsPresenter(Host(), screens = screens)
+        val running = launch { presenter.run() }
+        presenter.handle(TerminalsIntent.Pane(true))
+        withTimeout(5_000) { presenter.state.first { it.pane.looking } }
+        assertTrue(presenter.state.value.pane.screens.isEmpty())
+        screens.listed.value = listOf(emulator(5554), emulator(5556))
+        withTimeout(5_000) { presenter.state.first { it.pane.shown != null && !it.pane.looking } }
+        presenter.handle(TerminalsIntent.ChooseScreen("emulator-5556"))
+
+        presenter.handle(TerminalsIntent.Pane(false))
+        withTimeout(5_000) { presenter.state.first { it.pane.screens.isEmpty() } }
+        screens.listed.value = emptyList()
+        presenter.handle(TerminalsIntent.Pane(true))
+        withTimeout(5_000) { presenter.state.first { it.pane.looking } }
+        assertEquals("emulator-5556", presenter.state.value.pane.selected)
+        screens.listed.value = listOf(emulator(5554), emulator(5556))
+        assertEquals("Pixel 5556", withTimeout(5_000) { presenter.state.first { it.pane.shown != null } }.pane.shown?.title)
+
+        // Nothing appears: after a moment the pane stops saying that it is looking.
+        presenter.handle(TerminalsIntent.Pane(false))
+        screens.listed.value = emptyList()
+        presenter.handle(TerminalsIntent.Pane(true))
+        withTimeout(10_000) { presenter.state.first { it.pane.open && !it.pane.looking && it.pane.screens.isEmpty() && it.pane.tools != null } }
+        running.cancelAndJoin()
+    }
+
+    @Test
+    fun inputReachesOnlyTheEmulatorShownInAnOpenPane() = runBlocking {
+        val screens = Screens()
+        screens.listed.value = listOf(emulator(5554), emulator(5556))
+        val presenter = TerminalsPresenter(Host(), screens = screens)
+        val running = launch { presenter.run() }
+        val tap = ScreenInput.Key(ScreenKey.HOME)
+        // The pane is closed: nothing is listed, so nothing can be touched.
+        presenter.handle(TerminalsIntent.ScreenEvent(tap))
+        assertTrue(screens.inputs.isEmpty())
+
+        presenter.handle(TerminalsIntent.Pane(true))
+        withTimeout(5_000) { presenter.state.first { it.pane.shown != null } }
+        presenter.handle(TerminalsIntent.ScreenEvent(tap))
+        presenter.handle(TerminalsIntent.ChooseScreen("emulator-5556"))
+        presenter.handle(TerminalsIntent.ScreenEvent(ScreenInput.Text("hi")))
+        assertEquals(
+            listOf("emulator-5554" to tap, "emulator-5556" to ScreenInput.Text("hi")),
+            screens.inputs.toList(),
+        )
+        assertFalse(presenter.state.value.busy)
+        // Pictures come from the emulator asked for, and none from one that is not listed.
+        assertEquals('6'.code.toByte(), withTimeout(5_000) { presenter.frames("emulator-5556").first() }.bytes[0])
+        assertNull(kotlinx.coroutines.withTimeoutOrNull(700) { presenter.frames("emulator-9999").first() })
+        running.cancelAndJoin()
+    }
+
+    @Test
+    fun withoutAnEmulatorHostThePaneIsNotOfferedAndMissingToolsAreShown() = runBlocking {
+        val plain = TerminalsPresenter(Host())
+        plain.handle(TerminalsIntent.Pane(true))
+        assertFalse(plain.state.value.pane.offered)
+        assertFalse(plain.state.value.pane.open)
+
+        val screens = Screens().apply { tools = ScreenToolStatus(false, "Android tools were not found.") }
+        val presenter = TerminalsPresenter(Host(), screens = screens)
+        val running = launch { presenter.run() }
+        presenter.handle(TerminalsIntent.Pane(true))
+        // Opening the pane starts the tools once; what they answer replaces what was seen on disk.
+        val pane = withTimeout(5_000) { presenter.state.first { it.pane.tools?.available == false } }.pane
+        assertEquals("Android tools were not found.", pane.tools?.message)
+        assertNull(pane.shown)
+        running.cancelAndJoin()
+    }
 }

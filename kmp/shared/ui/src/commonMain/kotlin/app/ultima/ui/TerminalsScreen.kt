@@ -2,6 +2,10 @@ package app.ultima.ui
 
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.background
+import androidx.compose.foundation.gestures.detectDragGestures
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.*
@@ -35,10 +39,13 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.*
 import androidx.compose.ui.unit.dp
 import app.ultima.domain.RelayState
+import app.ultima.domain.SCREEN_PANE_SHARE_MAX
+import app.ultima.domain.SCREEN_PANE_SHARE_MIN
 import app.ultima.domain.RemoteTerminal
 import app.ultima.domain.TERMINAL_SESSION_LIMIT
 import app.ultima.domain.TERMINAL_TITLE_LIMIT
 import app.ultima.domain.TerminalSession
+import app.ultima.presentation.PaneLayout
 import app.ultima.presentation.TerminalsIntent
 import app.ultima.presentation.TerminalsState
 import kotlin.time.Duration.Companion.milliseconds
@@ -51,6 +58,10 @@ import kotlin.time.TimeSource
  * terminal is shown at a time and nothing here scrolls, because the terminal is a native widget
  * that other content cannot be drawn over. [surface] is supplied by the application, which keeps
  * this module free of the widget toolkit.
+ *
+ * The emulator pane (ADR-039) takes its own part of the space beside or below the terminal and
+ * never overlaps it; in a narrow window the two take turns instead. [emulatorPicture] draws the
+ * latest picture of an emulator and is supplied by the application as well.
  */
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
@@ -59,6 +70,7 @@ fun TerminalsScreen(
     onIntent: (TerminalsIntent) -> Unit,
     surface: @Composable (TerminalSession, Modifier) -> Unit,
     remoteSurface: @Composable (RemoteTerminal, Modifier) -> Unit = { _, _ -> },
+    emulatorPicture: EmulatorPicture = { _, _, _ -> },
 ) {
     ScreenSurface {
         val viewing = state.viewing
@@ -134,6 +146,16 @@ fun TerminalsScreen(
                         Text("New terminal")
                     }
                 }
+                if (state.pane.offered)
+                    FilterChip(
+                        selected = state.pane.open,
+                        onClick = { onIntent(TerminalsIntent.Pane(!state.pane.open)) },
+                        label = { Text("Emulator") },
+                        modifier =
+                            Modifier.testTag("emulator-toggle").semantics {
+                                contentDescription = "Show an Android emulator of this computer beside the terminal"
+                            },
+                    )
                 // The design's state label of a session tile, kept in the one row of controls.
                 when {
                     viewing?.input == true -> ScreenBadge("You can type", BadgeTone.AMBER)
@@ -195,24 +217,108 @@ fun TerminalsScreen(
                 )
             }
             TerminalStatusLine(state, current, onIntent)
-            if (viewing != null)
-                TerminalFrame {
-                    androidx.compose.runtime.key(viewing.sourceDeviceId, viewing.id) {
-                        remoteSurface(viewing, Modifier.fillMaxSize().padding(1.dp))
-                    }
-                }
-            else if (current == null)
+            // Shown whichever terminal is open and whether or not the pane is: somebody else
+            // looking at this computer's emulator is never something to find out later.
+            if (state.pane.watched.isNotEmpty())
                 Text(
-                    "No terminal is open. Start one with New terminal.",
-                    color = WorkspaceStyle.muted,
+                    "An Android emulator of this computer is shown to " +
+                        state.pane.watched.values.flatten().distinct().joinToString() +
+                        (if (state.pane.control) ", which can control it." else ", view only.") +
+                        " Switch it off in Settings, Features.",
+                    Modifier.testTag("emulator-watched").semantics { liveRegion = LiveRegionMode.Polite },
+                    color = MaterialTheme.colorScheme.primary,
+                    style = MaterialTheme.typography.bodySmall,
                 )
+            val terminal: @Composable (Modifier) -> Unit = { modifier ->
+                if (viewing != null)
+                    TerminalFrame(modifier) {
+                        androidx.compose.runtime.key(viewing.sourceDeviceId, viewing.id) {
+                            remoteSurface(viewing, Modifier.fillMaxSize().padding(1.dp))
+                        }
+                    }
+                else if (current == null)
+                    Text(
+                        "No terminal is open. Start one with New terminal.",
+                        modifier,
+                        color = WorkspaceStyle.muted,
+                    )
+                else
+                    TerminalFrame(modifier) {
+                        androidx.compose.runtime.key(current.id) {
+                            surface(current, Modifier.fillMaxSize().padding(1.dp))
+                        }
+                    }
+            }
+            // Kept outside the branches below, so a change of layout does not reset them.
+            // Follows the remembered border; while it is dragged the pointer decides.
+            var share by remember(state.pane.share) { mutableStateOf(state.pane.share) }
+            val keepShare = { onIntent(TerminalsIntent.ResizePane(share)) }
+            var showEmulator by remember { mutableStateOf(true) }
+            if (!state.pane.open) terminal(Modifier.fillMaxWidth().weight(1f))
             else
-                TerminalFrame {
-                    androidx.compose.runtime.key(current.id) {
-                        surface(current, Modifier.fillMaxSize().padding(1.dp))
+                BoxWithConstraints(Modifier.fillMaxWidth().weight(1f)) {
+                    val emulator: @Composable (Modifier) -> Unit = { modifier ->
+                        EmulatorPane(state.pane, onIntent, emulatorPicture, modifier)
+                    }
+                    // Too narrow for two: one at a time, chosen by two tabs.
+                    if (maxWidth < 620.dp) {
+                        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                listOf("Terminal" to false, "Emulator screen" to true).forEach { (name, value) ->
+                                    FilterChip(
+                                        selected = showEmulator == value,
+                                        onClick = { showEmulator = value },
+                                        label = { Text(name) },
+                                        modifier = Modifier.semantics { role = Role.Tab },
+                                    )
+                                }
+                            }
+                            if (showEmulator) emulator(Modifier.fillMaxWidth().weight(1f))
+                            else terminal(Modifier.fillMaxWidth().weight(1f))
+                        }
+                    } else {
+                        if (state.pane.layout == PaneLayout.SIDE) {
+                            val total = constraints.maxWidth.coerceAtLeast(1)
+                            Row(Modifier.fillMaxSize()) {
+                                terminal(Modifier.fillMaxHeight().weight(share))
+                                SplitDivider(vertical = true, keepShare) { share = (share + it / total).coerceIn(SCREEN_PANE_SHARE_MIN, SCREEN_PANE_SHARE_MAX) }
+                                emulator(Modifier.fillMaxHeight().weight(1f - share))
+                            }
+                        } else {
+                            val total = constraints.maxHeight.coerceAtLeast(1)
+                            Column(Modifier.fillMaxSize()) {
+                                terminal(Modifier.fillMaxWidth().weight(share))
+                                SplitDivider(vertical = false, keepShare) { share = (share + it / total).coerceIn(SCREEN_PANE_SHARE_MIN, SCREEN_PANE_SHARE_MAX) }
+                                emulator(Modifier.fillMaxWidth().weight(1f - share))
+                            }
+                        }
                     }
                 }
         }
+    }
+}
+
+/** The bar between the two parts of the split; dragging it moves the border. */
+@Composable
+private fun SplitDivider(vertical: Boolean, onDone: () -> Unit, onDrag: (Float) -> Unit) {
+    val drag by rememberUpdatedState(onDrag)
+    val done by rememberUpdatedState(onDone)
+    Box(
+        (if (vertical) Modifier.fillMaxHeight().width(12.dp) else Modifier.fillMaxWidth().height(12.dp))
+            .testTag("split-divider")
+            .semantics { contentDescription = "Border between the terminal and the emulator. Drag to move it." }
+            .pointerInput(vertical) {
+                detectDragGestures(onDragEnd = { done() }) { change, amount ->
+                    change.consume()
+                    drag(if (vertical) amount.x else amount.y)
+                }
+            },
+        contentAlignment = Alignment.Center,
+    ) {
+        Box(
+            (if (vertical) Modifier.width(3.dp).height(36.dp) else Modifier.height(3.dp).width(36.dp))
+                .background(MaterialTheme.colorScheme.outlineVariant, RoundedCornerShape(2.dp))
+        )
     }
 }
 
@@ -259,12 +365,12 @@ private fun TerminalNameField(title: String, done: (String?) -> Unit) {
 }
 
 @Composable
-private fun ColumnScope.TerminalFrame(content: @Composable () -> Unit) {
+private fun TerminalFrame(modifier: Modifier, content: @Composable () -> Unit) {
     // The design's session tile: a white rounded card around the dark screen. The terminal is a
     // native rectangle, so the margin is what keeps its corners inside the rounded card.
     val shape = RoundedCornerShape(14.dp)
     Surface(
-        Modifier.fillMaxWidth().weight(1f).softShadow(shape),
+        modifier.softShadow(shape),
         color = MaterialTheme.colorScheme.surface,
         shape = shape,
         border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),

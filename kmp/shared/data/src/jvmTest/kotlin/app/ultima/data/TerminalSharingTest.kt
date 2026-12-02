@@ -162,6 +162,10 @@ class TerminalSharingTest {
                                         if (slowMillis > 0) delay(slowMillis)
                                         stream.send(frame)
                                     }
+
+                                    override val binary = stream.binary
+
+                                    override suspend fun sendBinary(bytes: ByteArray) = stream.sendBinary(bytes)
                                 }
                             )
                             copy.cancel()
@@ -325,6 +329,456 @@ class TerminalSharingTest {
         } finally {
             server.stop(0, 1000)
             older.stop(0, 1000)
+        }
+    }
+
+    /** Offers one made-up session on every stream it is served on, and keeps what it is told. */
+    private class Part(private val recipients: List<String>) : RelayPart {
+        val served = java.util.concurrent.CopyOnWriteArrayList<Int>()
+        val ended = AtomicInteger()
+        val seen = java.util.concurrent.CopyOnWriteArrayList<TerminalFrame>()
+
+        override suspend fun serve(protocol: Int, line: RelayLine) {
+            served += protocol
+            line.control(Publish("part-1", "From another feature", 80, 24, recipients))
+            try {
+                awaitCancellation()
+            } finally {
+                ended.incrementAndGet()
+            }
+        }
+
+        override suspend fun received(frame: TerminalFrame) {
+            if (frame is Failure && frame.code == "break_the_part") error("a fault in this feature")
+            seen += frame
+        }
+    }
+
+    /** One emulator whose frames the test hands out; counts who records and what is typed. */
+    private class Emulators : DeviceScreenHost {
+        val screen = DeviceScreen("emulator-5554", "Pixel_10_Pro", 1080, 2400, true)
+        private val listed = MutableStateFlow(listOf(screen))
+        override val screens = listed.asStateFlow()
+        val lookers
+            get() = listed.subscriptionCount.value
+        val recording = AtomicInteger()
+        val keyRequests = AtomicInteger()
+        val inputs = java.util.concurrent.CopyOnWriteArrayList<app.ultima.domain.ScreenInput>()
+        private val frames = MutableSharedFlow<ScreenVideoUnit>(extraBufferCapacity = 256)
+        private val io =
+            object : DeviceScreenIo {
+                override val frames: Flow<ScreenPicture> = emptyFlow()
+                override val video: Flow<ScreenVideoUnit> = flow {
+                    recording.incrementAndGet()
+                    try {
+                        emitAll(this@Emulators.frames)
+                    } finally {
+                        recording.decrementAndGet()
+                    }
+                }
+
+                override fun requestKeyFrame() {
+                    keyRequests.incrementAndGet()
+                }
+
+                override suspend fun input(event: app.ultima.domain.ScreenInput) {
+                    inputs += event
+                }
+            }
+
+        suspend fun send(sequence: Long, key: Boolean = false) =
+            frames.emit(ScreenVideoUnit(sequence, key, ByteArray(500) { sequence.toByte() }))
+
+        override fun io(id: String): DeviceScreenIo? = io.takeIf { id == screen.id }
+
+        override suspend fun tools() = ScreenToolStatus(true, "test")
+
+        override suspend fun locate(toolsPath: String?) = ScreenToolStatus(true, "test")
+    }
+
+    private class Log : TerminalAudit {
+        val lines = java.util.concurrent.CopyOnWriteArrayList<TerminalAuditEntry>()
+
+        override suspend fun record(entry: TerminalAuditEntry) {
+            lines += entry
+        }
+
+        override suspend fun recent() = lines.reversed()
+    }
+
+    @Test
+    fun anEmulatorIsOfferedWatchedAndControlledOnlyAsTheSourceAllows() = runBlocking<Unit> {
+        org.junit.Assume.assumeTrue("Dedicated PostgreSQL required", System.getenv("ULTIMA_TEST_DATABASE_URL") != null)
+        val url = requireNotNull(System.getenv("ULTIMA_TEST_DATABASE_URL"))
+        val user = requireNotNull(System.getenv("ULTIMA_TEST_DATABASE_USER"))
+        val password = requireNotNull(System.getenv("ULTIMA_TEST_DATABASE_PASSWORD"))
+        val schema = "terminal_" + UUID.randomUUID().toString().replace("-", "")
+        Flyway.configure().dataSource(url, user, password).schemas(schema).defaultSchema(schema).load().migrate()
+        val store = PgStore(url + (if ('?' in url) "&" else "?") + "currentSchema=$schema", user, password)
+        val server = embeddedServer(Netty, port = 0, host = "127.0.0.1") { foundation(store) }.start()
+        try {
+            val connection =
+                ServerConnection("http://127.0.0.1:${server.engine.resolvedConnectors().first().port}", allowLoopbackHttp = true)
+            DesktopSyncTransport().use { transport ->
+                val line = Line(transport).apply { newest = TERMINAL_PROTOCOL_SCREENS }
+                Client(line).use { first ->
+                    Client(transport).use { second ->
+                        val identities = IdentityService(store)
+                        assertTrue(first.sync.pair(connection, identities.bootstrap("Personal").code, "Desktop", true, false))
+                        val ticket = first.sync.createPairing()
+                        assertFalse(second.sync.pair(connection, ticket, "Laptop", true, false))
+                        first.sync.confirmPairing(first.sync.devices().second.single().id)
+                        assertTrue(second.sync.pair(connection, ticket, "Laptop", true, false))
+                        first.sync.refreshInbox()
+                        second.sync.refreshInbox()
+                        val source = requireNotNull(first.sync.status().account)
+                        val laptop = requireNotNull(second.sync.status().account)
+
+                        val emulators = Emulators()
+                        val log = Log()
+                        val offering = DesktopScreenSharing(emulators, { first.sync.pairedDevices() }, log, devicesMillis = 200)
+                        val watching = DesktopScreenSharing(Emulators(), { second.sync.pairedDevices() }, devicesMillis = 200)
+                        val sender = DesktopTerminalSharing(Host(), first.sync, line, null, listOf(offering)) { 20 }
+                        val receiver = DesktopTerminalSharing(Host(), second.sync, transport, null, listOf(watching)) { 20 }
+                        val running = listOf(launch { sender.run() }, launch { receiver.run() })
+                        until("both ready") { offering.status.value.available && watching.status.value.available }
+
+                        // Nothing is allowed: nothing is offered and the emulators are not even looked for.
+                        delay(400)
+                        assertTrue(watching.status.value.remote.isEmpty())
+                        assertEquals(0, emulators.lookers)
+
+                        // Offered without control: listed on the other device as view-only, not recorded yet.
+                        offering.allow(offer = true, control = false)
+                        until("listed") { watching.status.value.remote.isNotEmpty() }
+                        val seen = watching.status.value.remote.single()
+                        assertEquals(
+                            RemoteScreen(source.deviceId, "Desktop", "emulator-5554", "Pixel_10_Pro", 1080, 2400, control = false),
+                            seen,
+                        )
+                        assertEquals(0, emulators.recording.get())
+                        // The offering device does not list its own screen.
+                        assertTrue(offering.status.value.remote.isEmpty())
+
+                        val io = watching.view(seen)
+                        val got = java.util.concurrent.CopyOnWriteArrayList<ScreenVideoUnit>()
+                        var viewing = launch { io.video.collect { got += it } }
+                        until("recording") { emulators.recording.get() == 1 }
+                        until("shown as watched") { offering.status.value.watched == mapOf("emulator-5554" to listOf("Laptop")) }
+                        // A frame before the first key frame is of no use and is not shown.
+                        until("key frame arrives") {
+                            emulators.send(1, key = true)
+                            delay(50)
+                            got.isNotEmpty()
+                        }
+                        emulators.send(10, key = true)
+                        emulators.send(11)
+                        emulators.send(12)
+                        // A late copy of the first key frame may still be on its way; the order after it is what counts.
+                        until("frames") { got.map { it.sequence }.takeLast(3) == listOf(10L, 11L, 12L) }
+                        assertTrue(got.first().keyFrame && got.all { it.bytes.size == 500 })
+
+                        // A frame lost on the way: what follows is dropped and a key frame is asked for.
+                        val asked = emulators.keyRequests.get()
+                        // The request may come a moment later: no more than one a second is passed on,
+                        // and joining counted as one. It is made as long as frames keep coming.
+                        var lost = 14L
+                        until("asked for a key frame") {
+                            emulators.send(lost++)
+                            delay(50)
+                            emulators.keyRequests.get() > asked
+                        }
+                        emulators.send(100, key = true)
+                        emulators.send(101)
+                        until("goes on from the key frame") { got.map { it.sequence }.takeLast(2) == listOf(100L, 101L) }
+                        assertFalse(got.any { it.sequence in 14L until lost })
+
+                        // View only: nothing typed here reaches the emulator.
+                        io.input(app.ultima.domain.ScreenInput.Key(ScreenKey.HOME))
+                        delay(300)
+                        assertTrue(emulators.inputs.isEmpty())
+
+                        // Control is allowed: the viewer is told, and its input arrives in order.
+                        offering.allow(offer = true, control = true)
+                        until("control shown") { watching.status.value.remote.singleOrNull()?.control == true }
+                        // A lift without a touch of this device's own is nothing.
+                        line.inject(TerminalFrame.ScreenInput(source.deviceId, "emulator-5554", "touch", phase = "up", x = 0.1f, y = 0.1f, viewerDeviceId = laptop.deviceId))
+                        delay(200)
+                        assertTrue(emulators.inputs.isEmpty())
+                        io.input(app.ultima.domain.ScreenInput.Key(ScreenKey.HOME))
+                        io.input(app.ultima.domain.ScreenInput.Text("hello; reboot"))
+                        io.input(app.ultima.domain.ScreenInput.Touch(TouchPhase.DOWN, 0.5f, 0.25f))
+                        io.input(app.ultima.domain.ScreenInput.Touch(TouchPhase.DOWN, 2f, 0.25f))
+                        until("input arrives") { emulators.inputs.size == 3 }
+                        assertEquals(
+                            listOf(
+                                app.ultima.domain.ScreenInput.Key(ScreenKey.HOME),
+                                app.ultima.domain.ScreenInput.Text("hello; reboot"),
+                                app.ultima.domain.ScreenInput.Touch(TouchPhase.DOWN, 0.5f, 0.25f),
+                            ),
+                            emulators.inputs.toList(),
+                        )
+                        // What a faulty server might hand over in another device's name is not carried out.
+                        line.inject(TerminalFrame.ScreenInput(source.deviceId, "emulator-5554", "key", key = "power", viewerDeviceId = "someone-else"))
+                        line.inject(TerminalFrame.ScreenInput(source.deviceId, "emulator-9999", "key", key = "power", viewerDeviceId = laptop.deviceId))
+                        delay(300)
+                        assertEquals(3, emulators.inputs.size)
+
+                        // The viewer leaves with a finger down: the touch is cancelled, recording stops,
+                        // and the log has who watched and who controlled, with a count and no content.
+                        viewing.cancelAndJoin()
+                        until("recording stopped") { emulators.recording.get() == 0 }
+                        until("touch cancelled") { emulators.inputs.lastOrNull() == app.ultima.domain.ScreenInput.Touch(TouchPhase.CANCEL, 0f, 0f) }
+                        until("logged") { log.lines.size == 2 }
+                        val controlled = log.lines.single { it.kind == TerminalAuditKind.SCREEN_CONTROLLED }
+                        val watched = log.lines.single { it.kind == TerminalAuditKind.SCREEN_WATCHED }
+                        assertEquals(listOf("Laptop", "Pixel_10_Pro", 3L), listOf(controlled.deviceName, controlled.sessionTitle, controlled.bytes))
+                        // The screen was still listed, so watching it again works; one that is not offered ends at once.
+                        withTimeout(10_000) {
+                            watching.view(seen.copy(id = "emulator-9999")).video.collect {}
+                        }
+                        assertEquals(laptop.deviceId to "Pixel_10_Pro", watched.deviceId to watched.sessionTitle)
+                        assertTrue(log.lines.none { "hello" in it.toString() })
+                        assertTrue(offering.status.value.watched.isEmpty())
+
+                        // Control is switched off while somebody watches: at once nothing more is carried out.
+                        got.clear()
+                        viewing = launch { io.video.collect { got += it } }
+                        until("recording again") { emulators.recording.get() == 1 }
+                        offering.allow(offer = true, control = true)
+                        until("control again") { watching.status.value.remote.singleOrNull()?.control == true }
+                        io.input(app.ultima.domain.ScreenInput.Touch(TouchPhase.DOWN, 0.5f, 0.5f))
+                        until("finger down") { emulators.inputs.lastOrNull() == app.ultima.domain.ScreenInput.Touch(TouchPhase.DOWN, 0.5f, 0.5f) }
+                        offering.allow(offer = true, control = false)
+                        until("view only again") { watching.status.value.remote.singleOrNull()?.control == false }
+                        // The finger that was down is lifted off by the source itself.
+                        until("touch cancelled by the switch") { emulators.inputs.lastOrNull() == app.ultima.domain.ScreenInput.Touch(TouchPhase.CANCEL, 0f, 0f) }
+                        val before = emulators.inputs.size
+                        io.input(app.ultima.domain.ScreenInput.Key(ScreenKey.BACK))
+                        line.inject(TerminalFrame.ScreenInput(source.deviceId, "emulator-5554", "key", key = "back", viewerDeviceId = laptop.deviceId))
+                        delay(300)
+                        assertEquals(before, emulators.inputs.size)
+
+                        // The offer is withdrawn: the screen leaves the other device and its video ends by itself.
+                        offering.allow(offer = false, control = false)
+                        until("withdrawn") { watching.status.value.remote.isEmpty() }
+                        withTimeout(15_000) { viewing.join() }
+                        until("not recorded") { emulators.recording.get() == 0 }
+                        until("not looked for") { emulators.lookers == 0 }
+
+                        // A server that knows no screens: nothing is offered and nothing breaks.
+                        offering.allow(offer = true, control = true)
+                        until("listed again") { watching.status.value.remote.isNotEmpty() }
+                        // The stream breaks and comes back: the screen is offered again, and whoever
+                        // watched is told it ended and can watch again.
+                        val resumed = launch { io.video.collect {} }
+                        until("recording before the break") { emulators.recording.get() == 1 }
+                        line.cut()
+                        withTimeout(15_000) { resumed.join() }
+                        until("offered again after the break") { watching.status.value.remote.isNotEmpty() && offering.status.value.available }
+                        val again = launch { io.video.collect {} }
+                        until("recording after the break") { emulators.recording.get() == 1 }
+                        again.cancelAndJoin()
+                        until("recording stopped again") { emulators.recording.get() == 0 }
+
+                        line.newest = TERMINAL_PROTOCOL_INPUT
+                        line.cut()
+                        until("screens off") { !offering.status.value.available }
+                        until("gone from the viewer") { watching.status.value.remote.isEmpty() }
+                        until("terminals still online") { sender.status.value.relay == RelayState.ONLINE }
+                        running.forEach { it.cancelAndJoin() }
+                    }
+                }
+            }
+        } finally {
+            server.stop(0, 1000)
+        }
+    }
+
+    /** Offers a screen and sends video on it, as the emulator side will. */
+    private class Showing(private val recipients: List<String>) : RelayPart {
+        override val protocol = TERMINAL_PROTOCOL_SCREENS
+        val served = java.util.concurrent.CopyOnWriteArrayList<Int>()
+        val asked = AtomicInteger()
+        @Volatile var line: RelayLine? = null
+
+        override suspend fun serve(protocol: Int, line: RelayLine) {
+            served += protocol
+            if (protocol < TERMINAL_PROTOCOL_SCREENS) awaitCancellation()
+            line.control(ScreenPublish("emulator-5554", "Pixel", 1080, 2400, recipients))
+            this.line = line
+            try {
+                awaitCancellation()
+            } finally {
+                this.line = null
+            }
+        }
+
+        override suspend fun received(frame: TerminalFrame) {
+            if (frame is ScreenKeyRequest) asked.incrementAndGet()
+        }
+    }
+
+    /** Watches the first screen it is offered and keeps the video that arrives. */
+    private class Watching : RelayPart {
+        override val protocol = TERMINAL_PROTOCOL_SCREENS
+        val video = java.util.concurrent.CopyOnWriteArrayList<ScreenVideoFrame>()
+        @Volatile private var line: RelayLine? = null
+        @Volatile private var attached = false
+
+        override suspend fun serve(protocol: Int, line: RelayLine) {
+            this.line = line
+            attached = false
+            awaitCancellation()
+        }
+
+        override suspend fun received(frame: TerminalFrame) {
+            val screen = (frame as? Directory)?.screens?.firstOrNull() ?: return
+            if (attached) return
+            attached = true
+            line?.control(ScreenAttach(screen.sourceDeviceId, screen.screenId))
+        }
+
+        override suspend fun receivedBinary(bytes: ByteArray) {
+            decodeScreenVideoFrame(bytes)?.let { video += it }
+        }
+    }
+
+    @Test
+    fun videoTravelsFromOnePartToAnotherAndAnOlderServerLeavesScreensOff() = runBlocking<Unit> {
+        org.junit.Assume.assumeTrue("Dedicated PostgreSQL required", System.getenv("ULTIMA_TEST_DATABASE_URL") != null)
+        val url = requireNotNull(System.getenv("ULTIMA_TEST_DATABASE_URL"))
+        val user = requireNotNull(System.getenv("ULTIMA_TEST_DATABASE_USER"))
+        val password = requireNotNull(System.getenv("ULTIMA_TEST_DATABASE_PASSWORD"))
+        val schema = "terminal_" + UUID.randomUUID().toString().replace("-", "")
+        Flyway.configure().dataSource(url, user, password).schemas(schema).defaultSchema(schema).load().migrate()
+        val store = PgStore(url + (if ('?' in url) "&" else "?") + "currentSchema=$schema", user, password)
+        val server = embeddedServer(Netty, port = 0, host = "127.0.0.1") { foundation(store) }.start()
+        try {
+            val connection =
+                ServerConnection("http://127.0.0.1:${server.engine.resolvedConnectors().first().port}", allowLoopbackHttp = true)
+            DesktopSyncTransport().use { transport ->
+                val line = Line(transport).apply { newest = TERMINAL_PROTOCOL_SCREENS }
+                Client(line).use { first ->
+                    Client(transport).use { second ->
+                        val identities = IdentityService(store)
+                        assertTrue(first.sync.pair(connection, identities.bootstrap("Personal").code, "Desktop", true, false))
+                        val ticket = first.sync.createPairing()
+                        assertFalse(second.sync.pair(connection, ticket, "Laptop", true, false))
+                        first.sync.confirmPairing(first.sync.devices().second.single().id)
+                        assertTrue(second.sync.pair(connection, ticket, "Laptop", true, false))
+                        first.sync.refreshInbox()
+                        val (viewer, _) = requireNotNull(second.sync.terminalAccess.first())
+                        val source = requireNotNull(first.sync.status().account)
+
+                        val showing = Showing(listOf(viewer.deviceId))
+                        val watching = Watching()
+                        val sender = DesktopTerminalSharing(Host(), first.sync, line, null, listOf(showing)) { 20 }
+                        val receiver = DesktopTerminalSharing(Host(), second.sync, transport, null, listOf(watching)) { 20 }
+                        val running = listOf(launch { sender.run() }, launch { receiver.run() })
+                        until("both online") { sender.status.value.relay == RelayState.ONLINE && receiver.status.value.relay == RelayState.ONLINE }
+                        // The newest protocol was asked for and agreed.
+                        assertEquals(listOf(TERMINAL_PROTOCOL_SCREENS), line.asked.toList())
+                        until("served") { showing.served.toList() == listOf(TERMINAL_PROTOCOL_SCREENS) }
+
+                        // Video goes out as binary frames; the watcher gets it once it has a key frame.
+                        val data = ByteArray(20_000) { it.toByte() }
+                        var sequence = 0L
+                        until("video arrives") {
+                            val out = requireNotNull(showing.line)
+                            sequence++
+                            assertTrue(out.offerBinary(ScreenVideoFrame("", "emulator-5554", sequence, sequence % 5 == 1L, data).encode()))
+                            delay(30)
+                            watching.video.size >= 6
+                        }
+                        val got = watching.video.toList()
+                        assertTrue(got.first().keyFrame, "the first frame a watcher gets is a key frame")
+                        assertTrue(got.all { it.sourceDeviceId == source.deviceId && it.screenId == "emulator-5554" && it.data.contentEquals(data) })
+                        assertEquals(got.map { it.sequence }.sorted(), got.map { it.sequence })
+                        // Terminal sharing on both sides is untouched by the video.
+                        assertEquals(RelayState.ONLINE, sender.status.value.relay)
+
+                        // A server that knows only typing: the stream steps down and screens stay off.
+                        line.newest = TERMINAL_PROTOCOL_INPUT
+                        line.cut()
+                        until("served on the older protocol") { showing.served.lastOrNull() == TERMINAL_PROTOCOL_INPUT }
+                        assertEquals(listOf(TERMINAL_PROTOCOL_SCREENS, TERMINAL_PROTOCOL_INPUT), line.asked.toList().takeLast(2))
+                        until("online again") { sender.status.value.relay == RelayState.ONLINE }
+                        assertNull(showing.line)
+                        running.forEach { it.cancelAndJoin() }
+                    }
+                }
+            }
+        } finally {
+            server.stop(0, 1000)
+        }
+    }
+
+    @Test
+    fun anotherFeatureTakesPartInTheOneStreamAndIsServedAgainAfterAReconnect() = runBlocking<Unit> {
+        org.junit.Assume.assumeTrue("Dedicated PostgreSQL required", System.getenv("ULTIMA_TEST_DATABASE_URL") != null)
+        val url = requireNotNull(System.getenv("ULTIMA_TEST_DATABASE_URL"))
+        val user = requireNotNull(System.getenv("ULTIMA_TEST_DATABASE_USER"))
+        val password = requireNotNull(System.getenv("ULTIMA_TEST_DATABASE_PASSWORD"))
+        val schema = "terminal_" + UUID.randomUUID().toString().replace("-", "")
+        Flyway.configure().dataSource(url, user, password).schemas(schema).defaultSchema(schema).load().migrate()
+        val store = PgStore(url + (if ('?' in url) "&" else "?") + "currentSchema=$schema", user, password)
+        val server = embeddedServer(Netty, port = 0, host = "127.0.0.1") { foundation(store) }.start()
+        try {
+            val connection =
+                ServerConnection("http://127.0.0.1:${server.engine.resolvedConnectors().first().port}", allowLoopbackHttp = true)
+            DesktopSyncTransport().use { transport ->
+                val line = Line(transport)
+                Client(line).use { first ->
+                    Client(transport).use { second ->
+                        val identities = IdentityService(store)
+                        assertTrue(first.sync.pair(connection, identities.bootstrap("Personal").code, "Desktop", true, false))
+                        val ticket = first.sync.createPairing()
+                        assertFalse(second.sync.pair(connection, ticket, "Laptop", true, false))
+                        first.sync.confirmPairing(first.sync.devices().second.single().id)
+                        assertTrue(second.sync.pair(connection, ticket, "Laptop", true, false))
+                        first.sync.refreshInbox()
+                        val (viewer, viewerToken) = requireNotNull(second.sync.terminalAccess.first())
+
+                        val host = Host()
+                        val part = Part(listOf(viewer.deviceId))
+                        val sharing = DesktopTerminalSharing(host, first.sync, line, null, listOf(part)) { 20 }
+                        val running = launch { sharing.run() }
+                        until("online") { sharing.status.value.relay == RelayState.ONLINE }
+                        // Served once, with the protocol agreed for this stream.
+                        until("served") { part.served.size == 1 }
+                        assertEquals(TERMINAL_PROTOCOL_INPUT, part.served.single())
+
+                        transport.terminalStream(connection, viewerToken) { stream ->
+                            assertEquals(Hello(TERMINAL_PROTOCOL), stream.next())
+                            // What the part sent went out on the terminal stream and reached the server.
+                            until("offered") { stream.await<Directory>().sources.any { it.sessionId == "part-1" } }
+
+                            // Frames that arrive are handed to the part as well, in order.
+                            line.inject(Failure("made_up_one"))
+                            // A fault in the part does not end the stream or stop later frames.
+                            line.inject(Failure("break_the_part"))
+                            line.inject(Failure("made_up_two"))
+                            until("told") { part.seen.filterIsInstance<Failure>().map { it.code } == listOf("made_up_one", "made_up_two") }
+                            // Terminal sharing itself goes on as before.
+                            assertEquals(RelayState.ONLINE, sharing.status.value.relay)
+
+                            // The stream breaks: the part's turn ends, and on the next stream it is
+                            // served again and offers its session again.
+                            line.cut()
+                            until("ended") { part.ended.get() == 1 }
+                            // The server forgets what this device offered when its stream ends.
+                            until("withdrawn") { stream.await<Directory>().sources.none { it.sessionId == "part-1" } }
+                            until("served again") { part.served.size == 2 }
+                            until("offered again") { stream.await<Directory>().sources.any { it.sessionId == "part-1" } }
+                        }
+                        running.cancelAndJoin()
+                        assertEquals(2, part.ended.get())
+                    }
+                }
+            }
+        } finally {
+            server.stop(0, 1000)
         }
     }
 

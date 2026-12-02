@@ -40,6 +40,9 @@ internal interface WorkspaceSession {
     /** Read-only stream of a session another device shares with this one. */
     fun remoteTerminalIo(remote: RemoteTerminal): TerminalIo
 
+    /** The screen of an emulator shown in the emulator pane; read only while collected. */
+    fun emulatorSource(id: String): EmulatorSource
+
     suspend fun logout()
 
     fun close()

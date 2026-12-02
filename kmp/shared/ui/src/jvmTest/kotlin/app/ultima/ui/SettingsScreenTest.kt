@@ -142,4 +142,72 @@ class SettingsScreenTest {
             onNodeWithTag("terminals-share-new").assertDoesNotExist()
             onNodeWithTag("terminals-type-new").assertDoesNotExist()
         }
+
+    @org.junit.Test(timeout = 30000)
+    fun theAndroidToolsFolderIsSetInSettingsWhereEmulatorsAreOffered() =
+        runDesktopComposeUiTest(width = 1440, height = 1300) {
+            var terminals by
+                mutableStateOf(
+                    TerminalsState(
+                        pane =
+                            EmulatorPaneState(
+                                offered = true,
+                                tools = app.ultima.domain.ScreenToolStatus(true, "Android tools found: /sdk/platform-tools/adb"),
+                            )
+                    )
+                )
+            val events = mutableListOf<TerminalsIntent>()
+            setContent {
+                DesktopWorkspaceScreen(
+                    TaskBoardState(loading = false),
+                    ActivityState(loading = false, destination = WorkspaceDestination.SETTINGS),
+                    {},
+                    {},
+                    terminals = terminals,
+                    onTerminals = { events += it },
+                )
+            }
+            onNodeWithTag("settings-FEATURES").performClick()
+            onNodeWithText("Android tools found: /sdk/platform-tools/adb").performScrollTo().assertExists()
+            // Nothing to apply until the folder differs from the one in use.
+            onNodeWithText("Use").assertIsNotEnabled()
+            onNodeWithTag("emulator-tools-path").performTextInput("/opt/android")
+            onNodeWithText("Use").assertIsEnabled().performClick()
+            assertEquals(listOf<TerminalsIntent>(TerminalsIntent.ToolsPath("/opt/android")), events)
+
+            terminals =
+                terminals.copy(
+                    pane =
+                        terminals.pane.copy(
+                            toolsPath = "/opt/android",
+                            tools = app.ultima.domain.ScreenToolStatus(false, "No adb in that folder."),
+                        )
+                )
+            onNodeWithText("No adb in that folder.").assertExists()
+            onNodeWithText("Use").assertIsNotEnabled()
+
+            // Without a way to other devices there is nothing to switch on.
+            onNodeWithTag("emulator-offer").assertDoesNotExist()
+
+            // Showing to other devices is off until chosen, and control is offered only with it.
+            events.clear()
+            terminals = terminals.copy(pane = terminals.pane.copy(sharing = true))
+            val offer = onNodeWithTag("emulator-offer")
+            val control = onNodeWithTag("emulator-control")
+            offer.performScrollTo().assertIsOff()
+            control.performScrollTo().assertIsOff().assertIsNotEnabled()
+            onNodeWithText("signed-in accounts and messages included", substring = true).assertExists()
+            offer.performClick()
+            assertEquals(listOf<TerminalsIntent>(TerminalsIntent.OfferScreens(true)), events)
+            terminals = terminals.copy(pane = terminals.pane.copy(offer = true))
+            offer.assertIsOn()
+            control.assertIsEnabled().performClick()
+            assertEquals(TerminalsIntent.ControlScreens(true), events.last())
+            onNodeWithText("A phone attached to this computer is never shown.", substring = true).assertExists()
+
+            // Where this application cannot show emulators, the setting is not there.
+            terminals = TerminalsState()
+            onNodeWithTag("emulator-tools-path").assertDoesNotExist()
+            onNodeWithTag("emulator-offer").assertDoesNotExist()
+        }
 }

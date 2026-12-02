@@ -36,6 +36,10 @@ enum class TerminalAuditKind {
     STOPPED,
     /** One device's typing period, from its first keystroke to its detach or the stop. */
     TYPING,
+    /** One device watched an emulator of this computer (ADR-039), from attaching to leaving. */
+    SCREEN_WATCHED,
+    /** One device controlled an emulator while watching; `bytes` counts its input events. */
+    SCREEN_CONTROLLED,
 }
 
 /** One line of the local typing log (ADR-033). Never holds what was typed. */

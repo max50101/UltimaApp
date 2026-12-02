@@ -26,10 +26,16 @@ class TerminalAuditTest {
             )
             assertEquals(typed, audit.recent()[1])
             assertEquals(0L, UltimaDatabase(driver).outboxQueries.changedRows().executeAsOne())
+            // Watching and controlling an emulator are kept in the same log (ADR-039).
+            val controlled = TerminalAuditEntry(TerminalAuditKind.SCREEN_CONTROLLED, 40, 50, "Pixel_10_Pro", "d2", "Mac", 7)
+            audit.record(TerminalAuditEntry(TerminalAuditKind.SCREEN_WATCHED, 35, 50, "Pixel_10_Pro", "d2", "Mac"))
+            audit.record(controlled)
+            assertEquals(controlled, audit.recent().first())
+            assertEquals(TerminalAuditKind.SCREEN_WATCHED, audit.recent()[1].kind)
         }
         openDesktopDatabase(path).use { driver ->
             val audit = SqlTerminalAudit(driver, Dispatchers.Unconfined)
-            assertEquals(typed, audit.recent()[1])
+            assertEquals(typed, audit.recent()[3])
             // Bounded: older lines are deleted as new ones are added.
             repeat(TERMINAL_AUDIT_ROWS + 50) {
                 audit.record(TerminalAuditEntry(TerminalAuditKind.ALLOWED, 100L + it, 100L + it, "build"))
