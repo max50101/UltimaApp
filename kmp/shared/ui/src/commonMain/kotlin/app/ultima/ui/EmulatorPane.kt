@@ -30,10 +30,12 @@ import androidx.compose.ui.input.key.key
 import androidx.compose.ui.input.key.onKeyEvent
 import androidx.compose.ui.input.key.type
 import androidx.compose.ui.input.key.utf16CodePoint
+import androidx.compose.ui.input.pointer.PointerEventType
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.*
 import androidx.compose.ui.unit.dp
+import app.ultima.domain.SCREEN_SCROLL_LIMIT
 import app.ultima.domain.ScreenInput
 import app.ultima.domain.ScreenKey
 import app.ultima.domain.TouchPhase
@@ -142,7 +144,7 @@ internal fun EmulatorPane(
                 ) {
                     // Says once what the keyboard can do, since nothing else on the screen does.
                     Text(
-                        if (shown.control) "Click the screen to type. Latin letters, digits and signs only."
+                        if (shown.control) "Drag and scroll as on a phone. Click the screen to type: Latin letters, digits and signs only."
                         else "View only: ${shown.owner ?: "its computer"} does not let other devices control this emulator.",
                         Modifier.weight(1f).align(Alignment.CenterVertically),
                         color = WorkspaceStyle.muted,
@@ -215,6 +217,7 @@ private fun EmulatorScreen(
                         val down = awaitFirstDown()
                         focus.requestFocus()
                         var last = down.position
+                        var told = down.uptimeMillis
                         send(ScreenInput.Touch(TouchPhase.DOWN, fraction(last.x, size.width), fraction(last.y, size.height)))
                         while (true) {
                             val change = awaitPointerEvent().changes.firstOrNull { it.id == down.id }
@@ -222,12 +225,67 @@ private fun EmulatorScreen(
                                 send(ScreenInput.Touch(TouchPhase.CANCEL, fraction(last.x, size.width), fraction(last.y, size.height)))
                                 break
                             }
+                            val moved = change.position != last
                             last = change.position
                             change.consume()
                             if (!change.pressed) {
                                 send(ScreenInput.Touch(TouchPhase.UP, fraction(last.x, size.width), fraction(last.y, size.height)))
                                 break
                             }
+                            // The finger is followed as it moves, but not more often than the
+                            // emulator can use: a position is replaced by the next one anyway.
+                            if (moved && change.uptimeMillis - told >= MOVE_MILLIS) {
+                                told = change.uptimeMillis
+                                send(ScreenInput.Touch(TouchPhase.MOVE, fraction(last.x, size.width), fraction(last.y, size.height)))
+                            }
+                        }
+                    }
+                }
+                // The wheel is passed on as a wheel, with where the pointer is.
+                .pointerInput(screen.key, interactive) {
+                    if (!interactive) return@pointerInput
+                    awaitPointerEventScope {
+                        // A wheel or a trackpad sends many small turns: they are added up and
+                        // sent a few times a second, or the emulator would still be scrolling
+                        // long after the hand has stopped.
+                        var turnedX = 0f
+                        var turnedY = 0f
+                        var x = 0.5f
+                        var y = 0.5f
+                        var sent = 0L
+                        fun flush(now: Long) {
+                            if (turnedX == 0f && turnedY == 0f) return
+                            send(
+                                ScreenInput.Scroll(
+                                    x, y,
+                                    turnedX.coerceIn(-SCREEN_SCROLL_LIMIT, SCREEN_SCROLL_LIMIT),
+                                    turnedY.coerceIn(-SCREEN_SCROLL_LIMIT, SCREEN_SCROLL_LIMIT),
+                                )
+                            )
+                            turnedX = 0f
+                            turnedY = 0f
+                            sent = now
+                        }
+                        while (true) {
+                            val waitingTurn = turnedX != 0f || turnedY != 0f
+                            val event =
+                                if (waitingTurn) withTimeoutOrNull(WHEEL_MILLIS) { awaitPointerEvent() } else awaitPointerEvent()
+                            if (event == null) {
+                                flush(sent + WHEEL_MILLIS)
+                                continue
+                            }
+                            if (event.type != PointerEventType.Scroll) continue
+                            val change = event.changes.firstOrNull() ?: continue
+                            // Not while a button is down: that touch is a drag of its own.
+                            if (change.pressed) continue
+                            val turned = change.scrollDelta
+                            if (turned.x == 0f && turned.y == 0f) continue
+                            change.consume()
+                            x = (change.position.x / size.width.coerceAtLeast(1)).coerceIn(0f, 1f)
+                            y = (change.position.y / size.height.coerceAtLeast(1)).coerceIn(0f, 1f)
+                            turnedX += turned.x
+                            turnedY += turned.y
+                            if (change.uptimeMillis - sent >= WHEEL_MILLIS) flush(change.uptimeMillis)
                         }
                     }
                 }
@@ -239,6 +297,12 @@ private fun EmulatorScreen(
         }
     }
 }
+
+/** At most this often is a moving finger's position passed on. */
+private const val MOVE_MILLIS = 30L
+
+/** At most this often is the wheel passed on. */
+private const val WHEEL_MILLIS = 120L
 
 /**
  * What a pressed key means for the emulator: one of the named keys, or the character it types.

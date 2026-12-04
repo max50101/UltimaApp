@@ -52,6 +52,8 @@ const val SCREEN_VIDEO_BYTES_PER_SECOND = 2 * 1024 * 1024
 /** Input events one viewer may send to one screen per second, and the size limit of typed text. */
 const val SCREEN_INPUT_EVENTS_PER_SECOND = 120
 const val SCREEN_TEXT_MAX_CHARS = 500
+/** Most notches of the wheel one input event may carry in a direction. */
+const val SCREEN_SCROLL_MAX = 10f
 const val SCREEN_ID_MAX_CHARS = 64
 const val SCREEN_MAX_SIDE = 8192
 
@@ -255,7 +257,8 @@ sealed interface TerminalFrame {
     /**
      * Protocol 3, viewer to relay to source: one touch, key or piece of text. [kind] is `touch`
      * (with [phase] `down`, `move`, `up` or `cancel` and [x], [y] as fractions of the screen),
-     * `key` (with [key] from the fixed list) or `text` (with [text]). The relay passes it on only
+     * `key` (with [key] from the fixed list), `text` (with [text]) or `scroll` (the wheel at [x],
+     * [y], turned [dx] notches right and [dy] down). The relay passes it on only
      * from an attached recipient of a screen whose source allows control, and fills
      * [viewerDeviceId]; a viewer leaves it empty.
      */
@@ -271,6 +274,8 @@ sealed interface TerminalFrame {
         val key: String = "",
         val text: String = "",
         val viewerDeviceId: String = "",
+        val dx: Float = 0f,
+        val dy: Float = 0f,
     ) : TerminalFrame
 
     /**
@@ -318,6 +323,9 @@ fun TerminalFrame.ScreenInput.wellFormed(): Boolean =
         "touch" -> phase in SCREEN_TOUCH_PHASES && x in 0f..1f && y in 0f..1f
         "key" -> key in SCREEN_KEYS
         "text" -> text.isNotEmpty() && text.length <= SCREEN_TEXT_MAX_CHARS
+        "scroll" ->
+            x in 0f..1f && y in 0f..1f && dx in -SCREEN_SCROLL_MAX..SCREEN_SCROLL_MAX &&
+                dy in -SCREEN_SCROLL_MAX..SCREEN_SCROLL_MAX && (dx != 0f || dy != 0f)
         else -> false
     }
 

@@ -518,6 +518,10 @@ class TerminalSharingTest {
                             ),
                             emulators.inputs.toList(),
                         )
+                        // The wheel arrives as a wheel; then the finger lifts, so the count below stays at three.
+                        io.input(app.ultima.domain.ScreenInput.Scroll(0.5f, 0.5f, 0f, 1f))
+                        until("wheel arrives") { emulators.inputs.lastOrNull() == app.ultima.domain.ScreenInput.Scroll(0.5f, 0.5f, 0f, 1f) }
+                        emulators.inputs.removeAt(emulators.inputs.size - 1)
                         // What a faulty server might hand over in another device's name is not carried out.
                         line.inject(TerminalFrame.ScreenInput(source.deviceId, "emulator-5554", "key", key = "power", viewerDeviceId = "someone-else"))
                         line.inject(TerminalFrame.ScreenInput(source.deviceId, "emulator-9999", "key", key = "power", viewerDeviceId = laptop.deviceId))
@@ -532,7 +536,8 @@ class TerminalSharingTest {
                         until("logged") { log.lines.size == 2 }
                         val controlled = log.lines.single { it.kind == TerminalAuditKind.SCREEN_CONTROLLED }
                         val watched = log.lines.single { it.kind == TerminalAuditKind.SCREEN_WATCHED }
-                        assertEquals(listOf("Laptop", "Pixel_10_Pro", 3L), listOf(controlled.deviceName, controlled.sessionTitle, controlled.bytes))
+                        // A key, a text, a touch and a turn of the wheel.
+                        assertEquals(listOf("Laptop", "Pixel_10_Pro", 4L), listOf(controlled.deviceName, controlled.sessionTitle, controlled.bytes))
                         // The screen was still listed, so watching it again works; one that is not offered ends at once.
                         withTimeout(10_000) {
                             watching.view(seen.copy(id = "emulator-9999")).video.collect {}

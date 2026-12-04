@@ -42,9 +42,18 @@ class AdbScreenHostTest {
               version) echo "Android Debug Bridge version 1.0.41"; echo "Version 37.0.1-test" ;;
               devices) cat "${'$'}dir/devices" ;;
               "-s "*" shell wm size") echo "Physical size: 1080x2400" ;;
+              "-s "*" shell getprop ro.build.version.sdk") cat "${'$'}dir/sdk" 2>/dev/null || exit 1 ;;
+              "-s "*" shell dumpsys window displays") cat "${'$'}dir/displays" 2>/dev/null || exit 1 ;;
               "-s "*" emu avd name") echo "Pixel_Test"; echo "OK" ;;
               "-s "*" exec-out screencap -p") cat "${'$'}dir/screen.png" ;;
-              "-s "*" shell -T") cat >> "${'$'}dir/typed" ;;
+              "-s "*" shell -T")
+                # A shell: keeps what it is told and answers what it is asked to say.
+                while IFS= read -r line; do
+                  case "${'$'}line" in
+                    "echo "*) [ -f "${'$'}dir/slow" ] && sleep 0.3; echo "${'$'}{line#echo }" ;;
+                    *) printf '%s\n' "${'$'}line" >> "${'$'}dir/typed" ;;
+                  esac
+                done ;;
               *) exit 1 ;;
             esac
             """
@@ -179,6 +188,137 @@ class AdbScreenHostTest {
         }
     }
 
+    @Test fun aFingerIsFollowedOnAnEmulatorThatTakesSingleTouchEvents() = runBlocking<Unit> {
+        directory.resolve("sdk").writeText("37\n")
+        // An emulator that needs a moment for each event, as a real one does.
+        directory.resolve("slow").writeText("")
+        AdbScreenHost(adb).use { host ->
+            listed(host)
+            val io = assertNotNull(host.io("emulator-5554"))
+            suspend fun touch(phase: TouchPhase, x: Float, y: Float) = io.input(ScreenInput.Touch(phase, x, y))
+
+            // A movement or a lift without a touch is nothing.
+            touch(TouchPhase.MOVE, 0.5f, 0.5f)
+            touch(TouchPhase.UP, 0.5f, 0.5f)
+            touch(TouchPhase.DOWN, 0.5f, 0.75f)
+            // Positions come faster than the emulator takes them: older ones are replaced.
+            for (step in 1..40) {
+                delay(25)
+                touch(TouchPhase.MOVE, 0.5f, 0.75f - step * 0.01f)
+            }
+            touch(TouchPhase.UP, 1f, 0.25f)
+            // A touch that never ended is ended before the next begins; a cancelled one ends as cancelled.
+            touch(TouchPhase.DOWN, 0f, 0f)
+            touch(TouchPhase.DOWN, 0.25f, 0.5f)
+            touch(TouchPhase.CANCEL, 0.25f, 0.5f)
+            io.input(ScreenInput.Key(ScreenKey.HOME))
+
+            withTimeout(30_000) {
+                while (!typed.exists() || "keyevent 3" !in typed.readText()) delay(50)
+            }
+            val lines = typed.readText().lines().filter { it.isNotEmpty() }.map { it.removeSuffix(" </dev/null") }
+            assertEquals("input motionevent DOWN 540 1800", lines.first())
+            val up = lines.indexOf("input motionevent UP 1079 600")
+            // The finger lifts where it is: the way there comes right before the lift.
+            assertEquals("input motionevent MOVE 1079 600", lines[up - 1])
+            val moves = lines.take(up - 1).drop(1)
+            assertTrue(up > 1 && moves.all { it.startsWith("input motionevent MOVE 540 ") }, lines.toString())
+            // Fewer than were sent, never out of order, and none after the finger lifted.
+            assertTrue(moves.size in 1..20, "${moves.size} positions reached the emulator")
+            val heights = moves.map { it.substringAfterLast(' ').toInt() }
+            assertEquals(heights.sortedDescending(), heights)
+            assertEquals(
+                listOf(
+                    "input motionevent DOWN 0 0",
+                    "input motionevent CANCEL 270 1200",
+                    "input motionevent DOWN 270 1200",
+                    "input motionevent CANCEL 270 1200",
+                    "input keyevent 3",
+                ),
+                lines.drop(up + 1),
+            )
+        }
+    }
+
+    @Test fun theWheelIsPassedOnAsAWheelWhereTheEmulatorHasOneAndAsASlowDragWhereNot() = runBlocking<Unit> {
+        directory.resolve("sdk").writeText("37\n")
+        AdbScreenHost(adb).use { host ->
+            listed(host)
+            val io = assertNotNull(host.io("emulator-5554"))
+            // A mouse counts down and right as positive, Android up and left.
+            io.input(ScreenInput.Scroll(0.5f, 0.5f, 0f, 1f))
+            io.input(ScreenInput.Scroll(1f, 0f, -2f, 0.25f))
+            io.input(ScreenInput.Scroll(0.5f, 0.5f, 0f, 0f))
+            io.input(ScreenInput.Scroll(0.5f, 0.5f, Float.NaN, 1f))
+            assertEquals(
+                listOf(
+                    "input mouse scroll 540 1200 --axis VSCROLL,-1 --axis HSCROLL,0 </dev/null",
+                    "input mouse scroll 1079 0 --axis VSCROLL,-0.25 --axis HSCROLL,-2 </dev/null",
+                ),
+                typedLines(2),
+            )
+        }
+        assertEquals(listOf("0", "-1", "2", "0.25", "-0.13", "10"), listOf(0f, -1f, 2f, 0.25f, -0.13f, 10f).map(::notches))
+        // An emulator too old for the wheel command, or one that does not say what it is.
+        typed.toFile().delete()
+        directory.resolve("sdk").writeText("31\n")
+        AdbScreenHost(adb).use { host ->
+            listed(host)
+            assertNotNull(host.io("emulator-5554")).input(ScreenInput.Scroll(0.5f, 0.5f, 0f, 1f))
+            assertEquals(listOf("input swipe 540 1200 540 960 350 </dev/null"), typedLines(1))
+        }
+    }
+
+    @Test fun aFlickAndAFloodKeepWhereATouchBeginsAndEnds() = runBlocking<Unit> {
+        directory.resolve("sdk").writeText("37\n")
+        directory.resolve("slow").writeText("")
+        AdbScreenHost(adb).use { host ->
+            listed(host)
+            val io = assertNotNull(host.io("emulator-5554"))
+            // One notch of the wheel, or a flick: down, one position, up, with no time in between.
+            // The position is replaced before the emulator takes it, yet the drag still happens.
+            io.input(ScreenInput.Touch(TouchPhase.DOWN, 0.5f, 0.5f))
+            io.input(ScreenInput.Touch(TouchPhase.MOVE, 0.5f, 0.38f))
+            io.input(ScreenInput.Touch(TouchPhase.UP, 0.5f, 0.38f))
+            // Far more keys than the emulator can take at once: the rest are dropped, but a touch
+            // begun before the flood still ends.
+            io.input(ScreenInput.Touch(TouchPhase.DOWN, 0.25f, 0.25f))
+            repeat(200) { io.input(ScreenInput.Key(ScreenKey.VOLUME_UP)) }
+            io.input(ScreenInput.Touch(TouchPhase.UP, 0.25f, 0.25f))
+
+            withTimeout(60_000) {
+                while (!typed.exists() || "motionevent UP 270 600" !in typed.readText()) delay(50)
+            }
+            val lines = typed.readText().lines().filter { it.isNotEmpty() }.map { it.removeSuffix(" </dev/null") }
+            assertEquals(
+                listOf("input motionevent DOWN 540 1200", "input motionevent MOVE 540 912", "input motionevent UP 540 912", "input motionevent DOWN 270 600"),
+                lines.take(4),
+            )
+            val keys = lines.count { it == "input keyevent 24" }
+            assertTrue(keys in 1..40, "$keys of 200 keys were taken")
+            assertEquals(listOf("input motionevent MOVE 270 600", "input motionevent UP 270 600"), lines.takeLast(2))
+        }
+    }
+
+    @Test fun aTurnedScreenIsListedWithItsNewSizeAndItsOldPicturesEnd() = runBlocking<Unit> {
+        // The window manager's own state follows a rotation; `wm size` in the stand-in never does.
+        directory.resolve("displays").writeText("  Display: mDisplayId=0\n    init=1080x2400 420dpi cur=1080x2400 app=1080x2337\n")
+        AdbScreenHost(adb).use { host ->
+            assertEquals(1080 to 2400, listed(host).single().let { it.width to it.height })
+            val io = assertNotNull(host.io("emulator-5554"))
+            val watched = launch { io.frames.collect {} }
+            directory.resolve("displays").writeText("    init=1080x2400 420dpi cur=2400x1080 app=2337x1080\n")
+            val turned = withTimeout(20_000) { host.screens.first { it.singleOrNull()?.width == 2400 } }.single()
+            assertEquals(1080, turned.height)
+            // The emulator as it was is over; whoever watched it is told and takes the new one.
+            withTimeout(10_000) { watched.join() }
+            assertNotSame(io, host.io("emulator-5554"))
+        }
+        assertEquals(2400 to 1080, currentSize("init=1080x2400 420dpi cur=2400x1080 app=2337x1080"))
+        assertNull(currentSize("Physical size: 1080x2400"))
+        assertNull(currentSize("recur=1080x2400"))
+    }
+
     @Test fun keysComeFromTheFixedListAndTextIsQuoted() = runBlocking<Unit> {
         AdbScreenHost(adb).use { host ->
             listed(host)
@@ -277,6 +417,16 @@ class AdbScreenHostTest {
         AdbScreenHost(directory.resolve("absent")).use { assertFalse(it.tools().available) }
     }
 
+    /** A finger drawn down from the top edge, as a hand would: down, positions on the way, up. */
+    private suspend fun drag(io: DeviceScreenIo) {
+        io.input(ScreenInput.Touch(TouchPhase.DOWN, 0.5f, 0.01f))
+        for (step in 1..8) {
+            delay(30)
+            io.input(ScreenInput.Touch(TouchPhase.MOVE, 0.5f, 0.01f + step * 0.085f))
+        }
+        io.input(ScreenInput.Touch(TouchPhase.UP, 0.5f, 0.7f))
+    }
+
     /** Explicit local check against a running emulator; skipped everywhere else. */
     @Test fun readsAndDrivesARealEmulator() = runBlocking<Unit> {
         org.junit.Assume.assumeTrue(System.getenv("ULTIMA_EMULATOR_TEST") == "true")
@@ -301,9 +451,7 @@ class AdbScreenHostTest {
             val seen = mutableListOf<ScreenPicture>()
             val watching = launch { io.frames.collect { seen += it } }
             val before = System.nanoTime()
-            io.input(ScreenInput.Touch(TouchPhase.DOWN, 0.5f, 0.01f))
-            delay(250)
-            io.input(ScreenInput.Touch(TouchPhase.UP, 0.5f, 0.7f))
+            drag(io)
             withTimeout(20_000) { while (seen.size < 3) delay(50) }
             println("REAL EMULATOR ${seen.size} pictures in ${(System.nanoTime() - before) / 1_000_000} ms after a swipe")
             io.input(ScreenInput.Key(ScreenKey.BACK))
@@ -328,7 +476,7 @@ class AdbScreenHostTest {
                         if (picture != null) {
                             decoded++
                             size = picture.width to picture.height
-                        }
+                        } else io.requestKeyFrame() // As the pane does: go on from a new key frame.
                         if (unit.keyFrame) keys++
                         bytes += unit.bytes.size
                         arrivals += System.nanoTime()
@@ -340,9 +488,7 @@ class AdbScreenHostTest {
                 val still = arrivals.size
                 val moved = System.nanoTime()
                 repeat(4) {
-                    io.input(ScreenInput.Touch(TouchPhase.DOWN, 0.5f, 0.01f))
-                    delay(250)
-                    io.input(ScreenInput.Touch(TouchPhase.UP, 0.5f, 0.7f))
+                    drag(io)
                     delay(900)
                     io.input(ScreenInput.Key(ScreenKey.BACK))
                     delay(900)
@@ -352,13 +498,15 @@ class AdbScreenHostTest {
                 val seconds = (System.nanoTime() - moved) / 1e9
                 showing.cancel()
                 assertTrue(decoded > 10, "$decoded pictures decoded")
-                assertEquals(arrivals.size, decoded, "every frame must decode")
+                // A frame cut by a pause in the stream is refused and a key frame asked for; that
+                // may happen, rarely.
+                assertTrue(arrivals.size - decoded <= arrivals.size / 50 + 1, "${arrivals.size - decoded} of ${arrivals.size} frames were refused")
                 println(
                     "REAL EMULATOR VIDEO ${size.first}x${size.second}: first picture after $firstAfter ms; " +
                         "$still frames on the still screen, ${moving.size} in ${"%.1f".format(seconds)} s of movement " +
                         "(${"%.1f".format(moving.size / seconds)} a second on average); first frame $reaction ms after the touch began; " +
                         "decode ${"%.2f".format(decodeNanos / 1e6 / decoded.coerceAtLeast(1))} ms a frame; " +
-                        "$keys key frames; ${bytes / 1024} KB in all"
+                        "$keys key frames; ${arrivals.size - decoded} frames refused; ${bytes / 1024} KB in all"
                 )
             }
         }

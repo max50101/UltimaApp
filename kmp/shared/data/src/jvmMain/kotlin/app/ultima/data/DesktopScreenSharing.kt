@@ -232,6 +232,12 @@ class DesktopScreenSharing(
                     continue
                 val entry = existing ?: Offered(screen, recipients, control).also { offered[id] = it }
                 if (entry.control && !control) entry.viewers.forEach { (viewer, state) -> endControl(id, entry, viewer, state) }
+                // The screen was turned or the emulator started anew: its old recording has
+                // ended, and whoever watches is sent the new one without having to attach again.
+                if (existing != null && existing.screen != screen) {
+                    entry.pump?.cancel()
+                    entry.pump = null
+                }
                 entry.screen = screen
                 entry.recipients = recipients
                 entry.control = control
@@ -241,6 +247,11 @@ class DesktopScreenSharing(
                     ScreenPublish(id, screen.title.take(TERMINAL_TITLE_MAX_CHARS).ifBlank { id }, screen.width, screen.height, recipients, control)
                 )
             }
+            // Whoever watches gets video: also after a recording ended by itself, for which
+            // nobody attaches again.
+            for ((id, entry) in offered)
+                if (entry.viewers.isNotEmpty() && entry.pump?.isActive != true)
+                    entry.pump = host.io(id)?.let { io -> serving?.launch { pump(id, io, line) } }
             announce()
         }
     }
@@ -487,7 +498,8 @@ class DesktopScreenSharing(
                 if (!allowed) return
                 val frame = event.toFrame(key.sourceDeviceId, key.screenId)
                 // A movement is worth nothing late; where a touch begins and ends must arrive.
-                if (event is ScreenEvent.Touch && event.phase == TouchPhase.MOVE) line?.offer(frame) else line?.control(frame)
+                val late = event is ScreenEvent.Touch && event.phase == TouchPhase.MOVE || event is ScreenEvent.Scroll
+                if (late) line?.offer(frame) else line?.control(frame)
             }
         }
 
@@ -510,6 +522,7 @@ internal fun ScreenEvent.toFrame(sourceDeviceId: String, screenId: String): Scre
         is ScreenEvent.Touch -> ScreenInput(sourceDeviceId, screenId, "touch", phase = phase.name.lowercase(), x = x, y = y)
         is ScreenEvent.Key -> ScreenInput(sourceDeviceId, screenId, "key", key = KEY_NAMES.getValue(key))
         is ScreenEvent.Text -> ScreenInput(sourceDeviceId, screenId, "text", text = text)
+        is ScreenEvent.Scroll -> ScreenInput(sourceDeviceId, screenId, "scroll", x = x, y = y, dx = right, dy = down)
     }
 
 /** Null for anything that names no touch phase or key this application knows. */
@@ -518,5 +531,6 @@ internal fun ScreenInput.toEvent(): ScreenEvent? =
         "touch" -> TouchPhase.entries.find { it.name.lowercase() == phase }?.let { ScreenEvent.Touch(it, x, y) }
         "key" -> KEY_NAMES.entries.find { it.value == key }?.let { ScreenEvent.Key(it.key) }
         "text" -> ScreenEvent.Text(text)
+        "scroll" -> ScreenEvent.Scroll(x, y, dx, dy)
         else -> null
     }?.takeIf { it.acceptable }

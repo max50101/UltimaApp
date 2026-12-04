@@ -155,8 +155,10 @@ class AdbScreenHost(
                     current.screen.width == size.first && current.screen.height == size.second ->
                     current.screen
                 else -> {
+                    // Asked before the old one is forgotten, so the id is never without a screen for long.
+                    val sdk = sdk(serial)
                     forget { it.screen.id == serial }
-                    Emulator(DeviceScreen(serial, name, size.first, size.second, true))
+                    Emulator(DeviceScreen(serial, name, size.first, size.second, true), sdk)
                         .also { synchronized(lock) { known[serial] = it } }
                         .screen
                 }
@@ -164,8 +166,33 @@ class AdbScreenHost(
         }
     }
 
-    private suspend fun size(serial: String): Pair<Int, Int>? =
+    /**
+     * The size of the screen as it is turned now. The window manager's display state follows a
+     * rotation; `wm size` does not, and stands in where that state cannot be read.
+     */
+    private suspend fun size(serial: String): Pair<Int, Int>? {
+        // No answer says nothing: what is known is kept. Falling back to `wm size` then would
+        // read a turned screen as unturned and replace the emulator twice for nothing.
+        val displays =
+            run("-s", serial, "shell", "dumpsys", "window", "displays", limit = DUMP_BYTES)?.toString(Charsets.UTF_8)
+                ?: return if (dumped.contains(serial)) null else unturned(serial)
+        return currentSize(displays)?.also { dumped += serial } ?: unturned(serial)
+    }
+
+    /** Emulators whose display state has answered once; for them a missing answer is a hiccup. */
+    private val dumped = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
+
+    private suspend fun unturned(serial: String): Pair<Int, Int>? =
         screenSize(run("-s", serial, "shell", "wm", "size")?.toString(Charsets.UTF_8).orEmpty())
+
+    /**
+     * The Android version of the emulator, which decides what its `input` tool can do: single
+     * touch events (`input motionevent`), so a finger can be followed as it moves, and a mouse
+     * wheel. Older systems, and one that does not say (0), get a tap or a swipe when the finger
+     * lifts and a slow drag for the wheel.
+     */
+    private suspend fun sdk(serial: String): Int =
+        run("-s", serial, "shell", "getprop", "ro.build.version.sdk")?.toString(Charsets.UTF_8)?.trim()?.toIntOrNull() ?: 0
 
     /** The emulator's own name, used as a title only; the serial stands in when it has none. */
     private suspend fun name(serial: String): String? =
@@ -179,15 +206,25 @@ class AdbScreenHost(
                 ?.ifBlank { null } ?: serial
         }
 
-    private inner class Emulator(val screen: DeviceScreen) : DeviceScreenIo {
+    private inner class Emulator(val screen: DeviceScreen, private val sdk: Int = 0) : DeviceScreenIo {
+        /** Single touch events are sent, so a finger can be followed as it moves. */
+        private val live = sdk >= LIVE_TOUCH_SDK
         private val serial = screen.id
         /** Ends with this emulator, so nothing of it outlives it. */
         private val own = CoroutineScope(scope.coroutineContext + SupervisorJob(scope.coroutineContext.job))
         /** Keeps growing while the emulator is known, also across a pause in watching. */
         private val sequence = AtomicLong()
-        private val commands = Channel<String>(COMMAND_QUEUE)
+        /** Never refuses by itself: [queue] counts what waits, so the end of a touch always finds room. */
+        private val commands = Channel<String>(Channel.UNLIMITED)
+        private val waiting = java.util.concurrent.atomic.AtomicInteger()
+        /** The input shell ended with a batch on its way; a touch that was open may never have ended. */
+        @Volatile private var interrupted = false
+        /** Where the finger is now; only the newest position matters, so an older one is replaced. */
+        private val moves = Channel<String>(Channel.CONFLATED)
         private val gesture = Mutex()
         private var down: Triple<Float, Float, Long>? = null
+        /** A touch has begun and not ended (live touch). */
+        private var touching = false
         @Volatile private var size = screen.width to screen.height
         @Volatile private var writer: kotlinx.coroutines.Job? = null
         @Volatile private var shell: Process? = null
@@ -405,17 +442,41 @@ class AdbScreenHost(
         }
 
         /**
-         * A touch becomes one command when the finger lifts: a tap, or a swipe that lasts as long
-         * as the touch did, which also gives a long press. Each `input` call starts a program on
-         * the emulator, so one per movement would lag far behind the finger.
+         * On an emulator that takes single touch events the finger is followed: down, each new
+         * position, up. The emulator needs up to a third of a second for one event, so positions
+         * that arrive faster replace each other and only the newest is sent; where the touch
+         * begins and ends is never dropped.
+         *
+         * On an older emulator a touch becomes one command when the finger lifts: a tap, or a
+         * swipe that lasts as long as the touch did, which also gives a long press.
          */
         override suspend fun input(event: ScreenInput) {
             if (!event.acceptable) return
             when (event) {
                 is ScreenInput.Key -> queue(listOf("input keyevent ${keyCode(event.key)}"))
                 is ScreenInput.Text -> queue(adbTextArguments(event.text).map { "input text $it" })
+                is ScreenInput.Scroll -> {
+                    val (width, height) = size
+                    val x = pixel(event.x, width)
+                    val y = pixel(event.y, height)
+                    queue(
+                        listOf(
+                            // The emulator's own wheel: exact, and without the run-on of a flick.
+                            // Android counts up and left as positive, a mouse down and right.
+                            if (sdk >= WHEEL_SDK)
+                                "input mouse scroll $x $y --axis VSCROLL,${notches(-event.down)} --axis HSCROLL,${notches(event.right)}"
+                            // Older systems: a slow drag against the wheel, slow enough to stop where it ends.
+                            else {
+                                val toX = pixel(event.x - event.right * WHEEL_DRAG, width)
+                                val toY = pixel(event.y - event.down * WHEEL_DRAG, height)
+                                "input swipe $x $y $toX $toY $WHEEL_DRAG_MILLIS"
+                            }
+                        )
+                    )
+                }
                 is ScreenInput.Touch ->
                     gesture.withLock {
+                        if (live) return@withLock followFinger(event)
                         when (event.phase) {
                             TouchPhase.DOWN -> down = Triple(event.x, event.y, now())
                             TouchPhase.MOVE -> Unit
@@ -444,29 +505,122 @@ class AdbScreenHost(
             }
         }
 
-        /** All lines of one event go in together or not at all; a full queue drops the event. */
-        private fun queue(lines: List<String>) {
-            if (lines.isEmpty()) return
-            // Each command gets an empty standard input, so it cannot read the lines after it.
-            if (commands.trySend(lines.joinToString("") { "$it </dev/null\n" }).isFailure) return
+        /** Called with [gesture] held. */
+        private fun followFinger(event: ScreenInput.Touch) {
+            val (width, height) = size
+            val at = "${pixel(event.x, width)} ${pixel(event.y, height)}"
+            // A shell that died may have taken the end of a touch with it: the new shell is told
+            // first that no finger is down, and what is left of that touch is ignored.
+            if (interrupted) {
+                interrupted = false
+                if (touching) {
+                    touching = false
+                    moves.tryReceive()
+                    queue(listOf("input motionevent CANCEL $at"), must = true)
+                }
+            }
+            when (event.phase) {
+                TouchPhase.DOWN -> {
+                    // A touch that never ended is ended first, or the emulator sees two fingers' worth of one.
+                    if (touching) queue(listOf("input motionevent CANCEL $at"), must = true)
+                    moves.tryReceive()
+                    touching = queue(listOf("input motionevent DOWN $at"))
+                }
+                TouchPhase.MOVE ->
+                    if (touching) {
+                        moves.trySend(line("input motionevent MOVE $at"))
+                        wake()
+                    }
+                TouchPhase.UP, TouchPhase.CANCEL -> {
+                    if (!touching) return
+                    touching = false
+                    // A position still waiting is older than the end of the touch.
+                    moves.tryReceive()
+                    // The finger lifts where it is now: the way there is part of the touch, also
+                    // when every position in between was replaced or lost, as with a flick or one
+                    // notch of the wheel. A cancelled touch goes nowhere.
+                    queue(
+                        if (event.phase == TouchPhase.UP) listOf("input motionevent MOVE $at", "input motionevent UP $at")
+                        else listOf("input motionevent CANCEL $at"),
+                        must = true,
+                    )
+                }
+            }
+        }
+
+        // Each command gets an empty standard input, so it cannot read the lines after it.
+        private fun line(command: String) = "$command </dev/null\n"
+
+        /**
+         * All lines of one event go in together or not at all; false when too much waits already
+         * and the event is dropped. What [must] arrive, the end of a touch, is never dropped and
+         * nothing else is thrown out to make room for it.
+         */
+        private fun queue(lines: List<String>, must: Boolean = false): Boolean {
+            if (lines.isEmpty()) return true
+            if (!must && waiting.get() >= COMMAND_QUEUE) return false
+            if (commands.trySend(lines.joinToString("") { line(it) }).isFailure) return false
+            waiting.incrementAndGet()
+            wake()
+            return true
+        }
+
+        private fun wake() {
             if (writer == null)
                 synchronized(this) {
                     if (writer == null) writer = own.launch { write() }
                 }
         }
 
+        /**
+         * Writes one batch at a time and waits until the emulator has carried it out, so nothing
+         * piles up inside the shell: what waits, waits here, where a newer position can replace
+         * an older one.
+         */
         private suspend fun write() = try {
-            for (lines in commands) {
+            while (true) {
+                // Keys, text and the ends of a touch first; a position only when none of them waits.
+                var counted = true
+                val lines =
+                    commands.tryReceive().getOrNull()
+                        ?: kotlinx.coroutines.selects.select<String?> {
+                            commands.onReceiveCatching { it.getOrNull() }
+                            moves.onReceiveCatching {
+                                counted = false
+                                it.getOrNull()
+                            }
+                        }
+                        ?: break
+                if (counted) waiting.decrementAndGet()
                 try {
                     val process = shell?.takeIf { it.isAlive } ?: open().also { shell = it }
-                    withContext(Dispatchers.IO) {
-                        process.outputStream.write(lines.toByteArray(Charsets.US_ASCII))
-                        process.outputStream.flush()
+                    // A command that never returns must not hold every later one back.
+                    // Longer for a batch of several commands, such as a long text.
+                    val stuck = own.launch {
+                        delay(DONE_MILLIS * lines.count { it == '\n' }.coerceAtLeast(1))
+                        process.destroyForcibly()
+                    }
+                    try {
+                        withContext(Dispatchers.IO) {
+                            process.outputStream.write((lines + "echo $DONE\n").toByteArray(Charsets.US_ASCII))
+                            process.outputStream.flush()
+                            val answers = process.inputStream
+                            val seen = StringBuilder()
+                            while (!seen.endsWith(DONE + "\n")) {
+                                val byte = answers.read()
+                                if (byte < 0) throw IOException("The input shell ended")
+                                seen.append(byte.toChar())
+                                if (seen.length > DONE_KEPT) seen.delete(0, seen.length - DONE.length - 1)
+                            }
+                        }
+                    } finally {
+                        stuck.cancel()
                     }
                 } catch (_: IOException) {
                     // The emulator or adb went away; the next event starts a new shell.
                     shell?.destroyForcibly()
                     shell = null
+                    interrupted = true
                 }
             }
         } finally {
@@ -478,11 +632,11 @@ class AdbScreenHost(
         private fun open(): Process =
             ProcessBuilder((adb ?: throw IOException("adb is gone")).toString(), "-s", serial, "shell", "-T")
                 .redirectError(ProcessBuilder.Redirect.DISCARD)
-                .redirectOutput(ProcessBuilder.Redirect.DISCARD)
                 .start()
 
         fun end() {
             commands.close()
+            moves.close()
             own.cancel()
             shell?.destroyForcibly()
             // The reader of a recording waits in a read that only the end of the recording ends.
@@ -548,12 +702,24 @@ class AdbScreenHost(
         const val PICTURE_BYTES = 150 * 1024
         val QUALITIES = listOf(0.75f, 0.55f, 0.4f)
         const val COMMAND_QUEUE = 32
+        /** Android 11: the first system this application sends single touch events to. */
+        const val LIVE_TOUCH_SDK = 30
+        /** Android 14: the first system this application sends wheel events to. */
+        const val WHEEL_SDK = 34
+        /** For older systems: how far one notch drags, as a fraction of the screen, and how long the drag takes. */
+        const val WHEEL_DRAG = 0.1f
+        const val WHEEL_DRAG_MILLIS = 350
+        const val DONE = "ULTIMA-DONE"
+        const val DONE_KEPT = 4096
+        const val DONE_MILLIS = 8_000L
+        const val DUMP_BYTES = 2 * 1024 * 1024
         /** About a second of frames; a watcher further behind than that waits for a key frame. */
         const val VIDEO_QUEUE = 30
         const val VIDEO_BIT_RATE = 4_000_000
         const val RENEW_MILLIS = 1_000L
         const val LEAVE_MILLIS = 500L
-        const val QUIET_MILLIS = 25L
+        /** Long enough that a pause inside one frame is rare; it is how long a still screen's last frame waits. */
+        const val QUIET_MILLIS = 40L
         const val TAP_FRACTION = 50
         const val LONG_PRESS_MILLIS = 450L
         const val SWIPE_MIN_MILLIS = 60L
@@ -569,6 +735,10 @@ internal fun emulatorSerials(devices: String): List<String> =
     }.distinct().sorted().toList()
 
 private val EMULATOR = Regex("emulator-[0-9]{4,5}")
+
+/** Width and height of the first display as it is turned now, from `dumpsys window displays`. */
+internal fun currentSize(output: String): Pair<Int, Int>? =
+    Regex("\\bcur=([0-9]{2,5})x([0-9]{2,5})\\b").find(output)?.let { it.groupValues[1].toInt() to it.groupValues[2].toInt() }
 
 /** Width and height from `wm size`; an override, when set, is what the screen shows. */
 internal fun screenSize(output: String): Pair<Int, Int>? {
@@ -588,6 +758,10 @@ internal fun videoSize(width: Int, height: Int): Pair<Int, Int> {
     fun even(value: Int) = ((value * scale).roundToInt() / 2 * 2).coerceAtLeast(2)
     return even(width) to even(height)
 }
+
+/** A number of wheel notches as the emulator's tool reads it: a plain decimal, never an exponent. */
+internal fun notches(value: Float): String =
+    ((value * 100).roundToInt() / 100.0).let { if (it == it.toLong().toDouble()) it.toLong().toString() else it.toString() }
 
 /** A fraction of the screen as a pixel inside it: 1 is the last pixel, not one past it. */
 internal fun pixel(fraction: Float, size: Int): Int =

@@ -10,6 +10,9 @@ const val DEVICE_SCREEN_LIMIT = 2
 const val SCREEN_PANE_SHARE_MIN = 0.25f
 const val SCREEN_PANE_SHARE_MAX = 0.8f
 
+/** Most notches of the wheel one input event may carry in a direction. */
+const val SCREEN_SCROLL_LIMIT = 10f
+
 /** Longest text one input event may carry. */
 const val SCREEN_TEXT_LIMIT = 500
 
@@ -83,6 +86,12 @@ sealed interface ScreenInput {
     data class Text(val text: String) : ScreenInput
 
     /**
+     * The wheel turned with the pointer at [x], [y]: [right] and [down] in notches, as a mouse
+     * reports them; down scrolls on to what is further down.
+     */
+    data class Scroll(val x: Float, val y: Float, val right: Float, val down: Float) : ScreenInput
+
+    /**
      * False for an event no screen can carry out: a position outside the screen or not a number,
      * an empty or oversized text. Checked wherever an event arrives from another device.
      */
@@ -92,6 +101,9 @@ sealed interface ScreenInput {
                 is Touch -> x in 0f..1f && y in 0f..1f
                 is Key -> true
                 is Text -> text.isNotEmpty() && text.length <= SCREEN_TEXT_LIMIT
+                is Scroll ->
+                    x in 0f..1f && y in 0f..1f && right in -SCREEN_SCROLL_LIMIT..SCREEN_SCROLL_LIMIT &&
+                        down in -SCREEN_SCROLL_LIMIT..SCREEN_SCROLL_LIMIT && (right != 0f || down != 0f)
             }
 }
 
