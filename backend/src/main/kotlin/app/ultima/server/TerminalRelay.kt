@@ -356,6 +356,7 @@ internal class TerminalRelay(
             when (frame.kind) {
                 "touch" -> ScreenInput(frame.sourceDeviceId, frame.screenId, "touch", phase = frame.phase, x = frame.x, y = frame.y)
                 "key" -> ScreenInput(frame.sourceDeviceId, frame.screenId, "key", key = frame.key)
+                "scroll" -> ScreenInput(frame.sourceDeviceId, frame.screenId, "scroll", x = frame.x, y = frame.y, dx = frame.dx, dy = frame.dy)
                 else -> ScreenInput(frame.sourceDeviceId, frame.screenId, "text", text = frame.text)
             }
         connections[frame.sourceDeviceId]?.let { send(it, passed.copy(viewerDeviceId = connection.deviceId)) }

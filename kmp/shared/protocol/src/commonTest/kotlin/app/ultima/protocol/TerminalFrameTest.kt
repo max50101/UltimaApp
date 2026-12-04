@@ -104,6 +104,16 @@ class TerminalFrameTest {
         assertTrue(SCREEN_TOUCH_PHASES.all { touch(it, 0f, 1f).wellFormed() })
         assertTrue(SCREEN_KEYS.all { ScreenInput("d1", "s", "key", key = it).wellFormed() })
         assertTrue(ScreenInput("d1", "s", "text", text = "a").wellFormed())
+        assertTrue(ScreenInput("d1", "s", "scroll", x = 0.5f, y = 0.5f, dy = 1f).wellFormed())
+        assertFalse(ScreenInput("d1", "s", "scroll", x = 0.5f, y = 0.5f).wellFormed())
+        assertFalse(ScreenInput("d1", "s", "scroll", x = 0.5f, y = 0.5f, dy = Float.NaN).wellFormed())
+        assertFalse(ScreenInput("d1", "s", "scroll", x = 2f, y = 0.5f, dy = 1f).wellFormed())
+        assertFalse(ScreenInput("d1", "s", "scroll", x = 0.5f, y = 0.5f, dx = SCREEN_SCROLL_MAX + 1).wellFormed())
+        // A frame written before the wheel existed reads as before.
+        assertEquals(
+            ScreenInput("d1", "s", "key", key = "home"),
+            decodeTerminalFrame("""{"type":"screen_input","sourceDeviceId":"d1","screenId":"s","kind":"key","key":"home"}"""),
+        )
         for (bad in
             listOf(
                 touch("hover", 0f, 0f), touch("down", -0.1f, 0f), touch("down", 0f, 1.1f),

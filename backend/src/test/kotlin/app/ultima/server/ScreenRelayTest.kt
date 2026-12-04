@@ -251,6 +251,12 @@ class ScreenRelayTest {
             ),
             passed(),
         )
+        // The wheel passes like a touch, with only its own fields.
+        relay.handle(again, ScreenInput(source.id, screen, "scroll", x = 0.5f, y = 0.5f, dy = 1f, text = "rides along", key = "home"))
+        assertEquals(
+            listOf(ScreenInput(source.id, screen, "scroll", x = 0.5f, y = 0.5f, dy = 1f, viewerDeviceId = laptop.id)),
+            passed(),
+        )
         // What no screen could carry out never reaches the source.
         for (bad in
             listOf(
@@ -270,11 +276,11 @@ class ScreenRelayTest {
         // More events in a second than a hand can make are refused; the next second is served again.
         // Read as they arrive, as the source's socket does; unread they would fill its queue.
         var arrived = 0
-        repeat(SCREEN_INPUT_EVENTS_PER_SECOND - 4) {
+        repeat(SCREEN_INPUT_EVENTS_PER_SECOND - 5) {
             relay.handle(again, tap)
             arrived += passed().size
         }
-        assertEquals(SCREEN_INPUT_EVENTS_PER_SECOND - 4, arrived)
+        assertEquals(SCREEN_INPUT_EVENTS_PER_SECOND - 5, arrived)
         relay.handle(again, tap)
         assertEquals(listOf<TerminalFrame>(Failure("input_refused")), again.frames())
         clock += 1_000

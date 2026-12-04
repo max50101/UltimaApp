@@ -510,6 +510,34 @@ Left as is:
 
 ### What is open
 
-1. **Server rebuild.** The running server knows protocol 2. Until it is rebuilt, clients step down to it and screens stay off; terminals and typing are unaffected. No database migration is involved.
+1. **Server rebuild.** Done on 2026-12-01 for protocol 3. It is needed once more for the wheel event added on 2026-12-04 (see "Comfort" below); until then a wheel turn on another device's emulator is refused by the server, and everything else works.
 2. **Acceptance PC to Mac** (step 5 of the revised order), with new builds on both: switch the offer on at the PC; the Mac lists the emulator and shows its video; frames per second and the delay from a tap to the picture; view-only, then control; switch control and the offer off while the Mac watches; a reconnect; the log on the PC; Terminals on the PC naming the Mac while it watches. On the Mac: whether the FFmpeg native part loads at all.
 3. **By hand on one computer:** keyboard focus between the native terminal and the pane; processor load and memory while video plays.
+
+## Comfort (2026-12-04)
+
+Chosen by the owner as the next part. Three things the first version left for later. Not merged; the owner has not tried the pane in the application yet.
+
+- **The finger is followed.** On an emulator with Android 11 or newer a touch is sent as it happens: down, the positions on the way, up (`input motionevent`). Dragging, pulling a panel and a long press behave as on a phone. The emulator takes 0.01 to 0.3 seconds for one event, so positions that arrive faster replace each other; where a touch begins and ends is never dropped, and the finger lifts where it is, also after a flick so short that every position in between was replaced. Older emulators keep the tap or swipe sent when the finger lifts.
+- **Input waits for the emulator.** Each command is acknowledged before the next is written, so nothing piles up inside the emulator's shell. A command that never returns ends that shell after 8 seconds per command, and the next event starts a new one; a touch that was open is cancelled first.
+- **The wheel.** A new input event, `ScreenInput.Scroll` (protocol kind `scroll`), carries where the pointer is and how many notches. On Android 14 or newer it is the emulator's own mouse wheel (`input mouse scroll`), exact and without run-on; older emulators get a slow drag. The pane gathers turns and sends them about eight times a second.
+- **A turned screen.** The size is read from the window manager's display state, which follows a rotation (`wm size` does not). A changed size makes a new screen of the emulator: the recording starts again at the new shape, and a device that watches is sent the new one without attaching again.
+- Changed: `AdbScreenHost.kt`, `EmulatorPane.kt`, `DeviceScreens.kt`, the protocol's `ScreenInput` frame, the relay's pass-on of input, `DesktopScreenSharing.kt`.
+- Tests: `AdbScreenHostTest` (4 new), `TerminalsScreenTest`, `DeviceScreensTest`, `TerminalFrameTest`, `ScreenRelayTest`, `TerminalSharingTest` extended. `./release-checks.sh clients` and `python3 backend/scripts/test-postgres.py --clients` pass.
+
+Checked on a real emulator (`TenForks_QA_2`, API 37, started with `-no-window -read-only` and stopped afterwards; the image used before, `Medium_Phone`, is on a disk that was not attached):
+
+| Check | Result |
+|---|---|
+| A drag sent as down, ten positions, up | The notification shade followed and opened; 0.01 to 0.31 s an event |
+| Video while dragging live | 138 to 156 frames in 8.2 s, the first 0.25 to 0.30 s after the touch began, none refused |
+| `input mouse scroll … --axis VSCROLL,-1` in a list | The list moved by 292 pixels a notch, in 0.02 s, both ways |
+| Down, one jump, up at once (what a wheel notch as a drag would be) | Flung the list to its end |
+| The same with the finger held still before lifting | The list did not move at all |
+| `dumpsys window displays` on a turned screen | `cur=2400x1080`; `wm size` stayed `1080x2400` |
+
+The two middle rows are why the wheel became an event of its own instead of a simulated drag.
+
+Independent review of the first version of these changes: one high finding, that a wheel notch and a quick flick reached the emulator as a touch that went nowhere, because the only position was replaced by the lift; fixed (the lift carries the way there), and the wheel then changed to its own event. Also fixed: a full queue threw out whatever was oldest, a text or the start of the same touch, to make room for the end of a touch (nothing is thrown out now); a wheel flood; the wheel during a pressed drag; one failed read of the size replacing the emulator twice; a touch left down when the input shell died; the Android version read before the old screen is forgotten; a recording that ended by itself not being sent again to a device still watching.
+
+Not checked: the pane in the application; a turned screen end to end (the adapter's reading of it was checked, the pane was not looked at); emulators older than API 37, so the thresholds 30 and 34 are from the Android documentation of when the commands appeared, not from a run; a second review of the wheel event as it is now. One run of the real-emulator check timed out once and passed when repeated on a freshly started emulator.

@@ -37,4 +37,20 @@ class DeviceScreensTest {
         assertFalse(preferences.control)
         assertNull(preferences.toolsPath)
     }
+
+    @Test
+    fun aTurnOfTheWheelIsAcceptableOnlyOnTheScreenAndWithinTheLimit() {
+        assertTrue(ScreenInput.Scroll(0.5f, 0.5f, 0f, 1f).acceptable)
+        assertTrue(ScreenInput.Scroll(0f, 1f, -SCREEN_SCROLL_LIMIT, SCREEN_SCROLL_LIMIT).acceptable)
+        for (bad in
+            listOf(
+                ScreenInput.Scroll(0.5f, 0.5f, 0f, 0f),
+                ScreenInput.Scroll(1.1f, 0.5f, 0f, 1f),
+                ScreenInput.Scroll(0.5f, Float.NaN, 0f, 1f),
+                ScreenInput.Scroll(0.5f, 0.5f, Float.NaN, 1f),
+                ScreenInput.Scroll(0.5f, 0.5f, 0f, Float.POSITIVE_INFINITY),
+                ScreenInput.Scroll(0.5f, 0.5f, 0f, SCREEN_SCROLL_LIMIT + 1),
+            ))
+            assertFalse(bad.acceptable, bad.toString())
+    }
 }

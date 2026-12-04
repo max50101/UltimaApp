@@ -322,7 +322,26 @@ class TerminalsScreenTest {
             assertEquals(0.5f, touches.first().y, 0.03f)
             assertEquals(TouchPhase.UP, touches.last().phase)
             assertEquals(0.25f, touches.last().y, 0.03f)
-            assertTrue(touches.all { it.x in 0f..1f && it.y in 0f..1f })
+            // In between, only movements, and none before the touch began or after it ended.
+            assertTrue(touches.drop(1).dropLast(1).all { it.phase == TouchPhase.MOVE })
+
+            // The wheel is passed on as a wheel, with where the pointer is; turns are gathered
+            // for a moment and sent together.
+            events.clear()
+            onNodeWithTag("emulator-screen").performMouseInput {
+                moveTo(center)
+                scroll(1f)
+                scroll(2f)
+            }
+            mainClock.advanceTimeBy(400)
+            waitForIdle()
+            val wheel = events.filterIsInstance<TerminalsIntent.ScreenEvent>().map { it.event }
+            assertTrue(wheel.all { it is ScreenInput.Scroll }, wheel.toString())
+            assertEquals(3f, wheel.filterIsInstance<ScreenInput.Scroll>().map { it.down }.sum())
+            val first = wheel.first() as ScreenInput.Scroll
+            assertEquals(0.5f, first.x, 0.03f)
+            assertEquals(0.5f, first.y, 0.03f)
+            assertEquals(0f, first.right)
 
             events.clear()
             onNodeWithText("Home").performClick()
