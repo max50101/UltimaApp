@@ -203,6 +203,12 @@ data class ScreenSharingStatus(
     val watched: Map<String, List<String>> = emptyMap(),
     /** False while the server is too old for screens or there is no connection. */
     val available: Boolean = false,
+    /**
+     * True once the list for [remote] has arrived on the connection that is open now. Until then
+     * an empty [remote] says nothing about what other devices offer: the connection may be down
+     * or only just open.
+     */
+    val listed: Boolean = false,
 )
 
 /**

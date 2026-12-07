@@ -476,6 +476,93 @@ class TerminalsScreenTest {
         }
 
     @org.junit.Test(timeout = 30000)
+    fun anEmulatorIsSentToAWindowAndThePaneOffersOnlyWhatItStillHas() =
+        runDesktopComposeUiTest(width = 1400, height = 900) {
+            val tablet = DeviceScreen("emulator-5556", "Tablet", 2000, 1000, true)
+            var state by mutableStateOf(TerminalsState(sessions(1), "t1", pane = pane(pixel, tablet)))
+            val events = mutableListOf<TerminalsIntent>()
+            setContent {
+                WorkspaceTheme {
+                    TerminalsScreen(
+                        state,
+                        { events += it },
+                        surface = { session, modifier -> Text("surface ${session.id}", modifier) },
+                        emulatorPicture = { screen, modifier, _ -> Text("picture ${screen.key}", modifier) },
+                    )
+                }
+            }
+            onNodeWithText("Show Tablet").assertExists()
+            onNodeWithText("Open in a window").performClick()
+            assertEquals(TerminalsIntent.DetachScreen("emulator-5554"), events.single())
+
+            // In a window: the pane shows the other one and no longer offers the first.
+            state = state.copy(pane = state.pane.copy(windows = listOf("emulator-5554"), selected = "emulator-5556"))
+            waitForIdle()
+            onNodeWithText("This computer · Tablet").assertExists()
+            onNodeWithText("Show Pixel_10_Pro").assertDoesNotExist()
+            onNodeWithText("picture emulator-5554").assertDoesNotExist()
+
+            // Both in windows: the pane says where they are instead of that none is running.
+            state = state.copy(pane = state.pane.copy(windows = listOf("emulator-5554", "emulator-5556")))
+            waitForIdle()
+            onNodeWithText("Every emulator is in its own window.", substring = true).assertExists()
+            onNodeWithText("Open in a window").assertDoesNotExist()
+            onNodeWithText("No Android emulator is running", substring = true).assertDoesNotExist()
+        }
+
+    @org.junit.Test(timeout = 30000)
+    fun theWindowOfAnEmulatorHasItsPictureItsKeysAndTheWayBack() =
+        runDesktopComposeUiTest(width = 500, height = 900) {
+            var screen by mutableStateOf(PaneScreen("emulator-5554", "Pixel_10_Pro", 1000, 2000))
+            var top by mutableStateOf(false)
+            val events = mutableListOf<ScreenInput>()
+            var attached = 0
+            setContent {
+                WorkspaceTheme {
+                    EmulatorWindowContent(
+                        screen,
+                        picture = { shown, modifier, _ -> Text("picture ${shown.key}", modifier) },
+                        top = top,
+                        onEvent = { events += it },
+                        onTop = { top = it },
+                        onAttach = { attached++ },
+                    )
+                }
+            }
+            onNodeWithText("picture emulator-5554").assertExists()
+            // The picture keeps the emulator's shape and takes most of the window's height.
+            val picture = onNodeWithTag("emulator-screen").fetchSemanticsNode().boundsInRoot
+            assertEquals(0.5f, picture.width / picture.height, 0.02f)
+            assertTrue(picture.height > 600f, picture.toString())
+
+            onNodeWithTag("emulator-screen").performMouseInput { click(center) }
+            assertEquals(listOf(TouchPhase.DOWN, TouchPhase.UP), events.filterIsInstance<ScreenInput.Touch>().map { it.phase })
+            events.clear()
+            listOf("Back", "Home", "Recents", "Power", "Volume −", "Volume +").forEach { onNodeWithText(it).performClick() }
+            assertEquals(
+                listOf(ScreenKey.BACK, ScreenKey.HOME, ScreenKey.RECENTS, ScreenKey.POWER, ScreenKey.VOLUME_DOWN, ScreenKey.VOLUME_UP)
+                    .map { ScreenInput.Key(it) },
+                events.toList(),
+            )
+
+            onNodeWithText("Keep on top").performClick()
+            assertTrue(top)
+            onNodeWithText("Kept on top: stop").performClick()
+            assertFalse(top)
+            onNodeWithText("Back to the pane").performClick()
+            assertEquals(1, attached)
+
+            // Another device's emulator that may only be watched: nothing is sent from the window.
+            events.clear()
+            screen = screen.copy(owner = "Mac", control = false)
+            waitForIdle()
+            onNodeWithText("View only").assertExists()
+            onNodeWithText("Home").assertIsNotEnabled()
+            onNodeWithTag("emulator-screen").performMouseInput { click(center) }
+            assertTrue(events.isEmpty(), events.toString())
+        }
+
+    @org.junit.Test(timeout = 30000)
     fun whoWatchesThisComputersEmulatorIsShownWhateverElseIsOpen() =
         runDesktopComposeUiTest(width = 1400, height = 900) {
             var state by mutableStateOf(TerminalsState(sessions(1), "t1", pane = EmulatorPaneState(offered = true, sharing = true)))

@@ -85,7 +85,7 @@ internal fun EmulatorPane(
                     maxLines = 1,
                 )
                 if (shown != null && !shown.control) ScreenBadge("View only")
-                pane.items.filter { it != shown }.forEach { other ->
+                pane.inPane.filter { it != shown }.forEach { other ->
                     AppOutlinedButton(
                         onClick = { onIntent(TerminalsIntent.ChooseScreen(other.key)) },
                         contentPadding = PaddingValues(horizontal = 10.dp, vertical = 3.dp),
@@ -95,6 +95,14 @@ internal fun EmulatorPane(
                         Text("Show ${whose?.let { "$it: " }.orEmpty()}${other.title}")
                     }
                 }
+                // The emulator leaves the pane for a window of its own (ADR-040).
+                if (shown != null)
+                    AppOutlinedButton(
+                        onClick = { onIntent(TerminalsIntent.DetachScreen(shown.key)) },
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 3.dp),
+                    ) {
+                        Text("Open in a window")
+                    }
                 AppOutlinedButton(
                     onClick = {
                         onIntent(
@@ -119,7 +127,20 @@ internal fun EmulatorPane(
             }
             val tools = pane.tools
             when {
-                shown != null -> EmulatorScreen(shown, onIntent, picture, Modifier.weight(1f).fillMaxWidth())
+                shown != null ->
+                    EmulatorScreen(
+                        shown,
+                        { onIntent(TerminalsIntent.ScreenEvent(it)) },
+                        picture,
+                        Modifier.weight(1f).fillMaxWidth(),
+                    )
+                pane.windows.isNotEmpty() && pane.inPane.isEmpty() ->
+                    Text(
+                        "Every emulator is in its own window. Close a window to bring its emulator back here.",
+                        Modifier.semantics { liveRegion = LiveRegionMode.Polite },
+                        color = WorkspaceStyle.muted,
+                        style = MaterialTheme.typography.bodySmall,
+                    )
                 tools == null || (tools.available && pane.looking) ->
                     Text("Looking for Android emulators…", color = WorkspaceStyle.muted)
                 !tools.available ->
@@ -166,6 +187,71 @@ internal fun EmulatorPane(
 }
 
 /**
+ * What a window of one emulator shows (ADR-040): the picture at the emulator's shape, as large as
+ * the window lets it be, the pane's keys and the window's own two buttons. The window itself
+ * belongs to the application; [onEvent] is the input for this [screen], [top] whether the window
+ * is kept above the others, and [onAttach] puts the emulator back into the pane.
+ */
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+fun EmulatorWindowContent(
+    screen: PaneScreen,
+    picture: EmulatorPicture,
+    top: Boolean,
+    onEvent: (ScreenInput) -> Unit,
+    onTop: (Boolean) -> Unit,
+    onAttach: () -> Unit,
+) {
+    Surface(Modifier.fillMaxSize().testTag("emulator-window"), color = MaterialTheme.colorScheme.surface) {
+        Column(Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            FlowRow(
+                Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                AppOutlinedButton(
+                    onClick = { onTop(!top) },
+                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 3.dp),
+                ) {
+                    Text(if (top) "Kept on top: stop" else "Keep on top")
+                }
+                AppOutlinedButton(
+                    onClick = onAttach,
+                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 3.dp),
+                ) {
+                    Text("Back to the pane")
+                }
+                if (!screen.control) ScreenBadge("View only")
+            }
+            EmulatorScreen(screen, onEvent, picture, Modifier.weight(1f).fillMaxWidth())
+            FlowRow(
+                Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                listOf(
+                        "Back" to ScreenKey.BACK,
+                        "Home" to ScreenKey.HOME,
+                        "Recents" to ScreenKey.RECENTS,
+                        "Power" to ScreenKey.POWER,
+                        "Volume −" to ScreenKey.VOLUME_DOWN,
+                        "Volume +" to ScreenKey.VOLUME_UP,
+                    )
+                    .forEach { (name, key) ->
+                        AppOutlinedButton(
+                            onClick = { onEvent(ScreenInput.Key(key)) },
+                            enabled = screen.control,
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
+                        ) {
+                            Text(name)
+                        }
+                    }
+            }
+        }
+    }
+}
+
+/**
  * The picture, kept at the emulator's shape, with the pointer and the keyboard turned into input.
  * Keys are taken only while the picture has the focus, which a ring shows, so typing never lands
  * in the wrong side of the split.
@@ -173,7 +259,7 @@ internal fun EmulatorPane(
 @Composable
 private fun EmulatorScreen(
     screen: PaneScreen,
-    onIntent: (TerminalsIntent) -> Unit,
+    onEvent: (ScreenInput) -> Unit,
     picture: EmulatorPicture,
     modifier: Modifier,
 ) {
@@ -181,7 +267,7 @@ private fun EmulatorScreen(
     var shape by remember(screen.key) { mutableStateOf(screen.width to screen.height) }
     // A view-only screen takes neither the pointer nor the keyboard, and so never the focus.
     val interactive = screen.control
-    val send by rememberUpdatedState { event: ScreenInput -> onIntent(TerminalsIntent.ScreenEvent(event)) }
+    val send by rememberUpdatedState(onEvent)
     val focus = remember { FocusRequester() }
     var focused by remember { mutableStateOf(false) }
     Box(modifier, contentAlignment = Alignment.Center) {
