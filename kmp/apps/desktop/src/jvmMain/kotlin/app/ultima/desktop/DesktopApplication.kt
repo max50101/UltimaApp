@@ -130,11 +130,12 @@ internal fun DesktopApplication(controller: DesktopController, exit: () -> Unit)
             BitmapPainter(Image.makeFromEncoded(it.readBytes()).toComposeImageBitmap())
         }
     }
+    val mainWindow = rememberWindowState(width = 1440.dp, height = 900.dp)
     Window(
         onCloseRequest = ::requestClose,
         title = "Ultima",
         icon = icon,
-        state = rememberWindowState(width = 1440.dp, height = 900.dp),
+        state = mainWindow,
     ) {
         WorkspaceTheme {
             Column(Modifier.fillMaxSize()) {
@@ -288,6 +289,28 @@ internal fun DesktopApplication(controller: DesktopController, exit: () -> Unit)
             if (confirmClose) CloseApplicationDialog(::finishClose) { confirmClose = false }
         }
     }
+    // Emulators that left the pane for a window of their own (ADR-040). They belong to the open,
+    // unlocked workspace, so they close when it is locked or left, and with the main window.
+    val emulatorPlaces = remember { mutableMapOf<String, EmulatorWindowPlace>() }
+    val pane = terminals?.pane
+    if (session != null && pane != null && !state.locked)
+        pane.windows.forEachIndexed { index, screenKey ->
+            val screen = pane.items.find { it.key == screenKey }
+            if (screen != null)
+                key(session, screenKey) {
+                    EmulatorWindow(
+                        screen,
+                        // Where the window was is remembered for as long as the application runs.
+                        remember { emulatorPlaces.getOrPut(screenKey) { firstEmulatorWindowPlace(screen, mainWindow, index) } },
+                        icon,
+                        picture = { _, modifier, onSize ->
+                            EmulatorPicture(remember { session.emulatorSource(screenKey) }, modifier, onSize)
+                        },
+                        onEvent = { controller.sendTerminals(TerminalsIntent.ScreenEvent(it, screenKey)) },
+                        onAttach = { controller.sendTerminals(TerminalsIntent.AttachScreen(screenKey)) },
+                    )
+                }
+        }
 }
 
 @Composable

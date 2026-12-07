@@ -680,6 +680,82 @@ class TerminalsPresenterTest {
     }
 
     @Test
+    fun anEmulatorInAWindowLeavesThePaneTakesInputByItsKeyAndComesBack() = runBlocking {
+        val screens = Screens()
+        val shared = Shared()
+        screens.listed.value = listOf(emulator(5554), emulator(5556))
+        val presenter = TerminalsPresenter(Host(), screens = screens, screenSharing = shared)
+        val running = launch { presenter.run() }
+        val mac = RemoteScreen("mac-1", "Mac", "emulator-7000", "Pixel on the Mac", 720, 1600, control = false)
+        shared.state.value = ScreenSharingStatus(listOf(mac), available = true)
+        val tap = ScreenInput.Key(ScreenKey.HOME)
+        fun pane() = presenter.state.value.pane
+
+        // Nothing leaves a pane that lists nothing, and no key reaches a screen that is in the pane.
+        presenter.handle(TerminalsIntent.DetachScreen("emulator-5554"))
+        assertTrue(pane().windows.isEmpty())
+        presenter.handle(TerminalsIntent.Pane(true))
+        withTimeout(5_000) { presenter.state.first { it.pane.items.size == 3 && it.pane.shown != null } }
+        presenter.handle(TerminalsIntent.ScreenEvent(tap, "emulator-5554"))
+        assertTrue(screens.inputs.isEmpty())
+
+        // The shown emulator leaves: the pane goes on with the next one and no longer offers it.
+        presenter.handle(TerminalsIntent.ChooseScreen("emulator-5554"))
+        presenter.handle(TerminalsIntent.DetachScreen("emulator-5554"))
+        presenter.handle(TerminalsIntent.DetachScreen("emulator-5554"))
+        presenter.handle(TerminalsIntent.DetachScreen("emulator-9999"))
+        assertEquals(listOf("emulator-5554"), pane().windows)
+        assertEquals(3, pane().items.size)
+        assertEquals(listOf("emulator-5556", remoteKey(mac)), pane().inPane.map { it.key })
+        assertEquals("emulator-5556", pane().selected)
+        presenter.handle(TerminalsIntent.ChooseScreen("emulator-5554"))
+        assertEquals("emulator-5556", pane().selected)
+
+        // Input with the key goes to the window's emulator, input without it to the pane's.
+        presenter.handle(TerminalsIntent.ScreenEvent(tap, "emulator-5554"))
+        presenter.handle(TerminalsIntent.ScreenEvent(ScreenInput.Text("hi")))
+        assertEquals(listOf("emulator-5554" to tap, "emulator-5556" to ScreenInput.Text("hi")), screens.inputs.toList())
+
+        // Another device's emulator in a window is touched only while that device allows it.
+        presenter.handle(TerminalsIntent.DetachScreen(remoteKey(mac)))
+        presenter.handle(TerminalsIntent.ScreenEvent(tap, remoteKey(mac)))
+        assertTrue(shared.inputs.isEmpty())
+        shared.state.value = ScreenSharingStatus(listOf(mac.copy(control = true)), available = true)
+        withTimeout(5_000) { presenter.state.first { it.pane.items.last().control } }
+        presenter.handle(TerminalsIntent.ScreenEvent(tap, remoteKey(mac)))
+        assertEquals(listOf("emulator-7000" to tap), shared.inputs.toList())
+
+        // The windows do not need the pane: the emulators stay listed and take input while it is closed.
+        presenter.handle(TerminalsIntent.Pane(false))
+        kotlinx.coroutines.delay(200)
+        assertEquals(1, screens.watchers)
+        assertEquals(2, pane().screens.size)
+        presenter.handle(TerminalsIntent.ScreenEvent(tap, "emulator-5554"))
+        presenter.handle(TerminalsIntent.ScreenEvent(tap))
+        assertEquals(2, screens.inputs.count { it.first == "emulator-5554" })
+        assertEquals(1, screens.inputs.count { it.first == "emulator-5556" })
+
+        // A window closes when its emulator is withdrawn or stops.
+        shared.state.value = ScreenSharingStatus(available = true)
+        withTimeout(5_000) { presenter.state.first { it.pane.windows == listOf("emulator-5554") } }
+        presenter.handle(TerminalsIntent.DetachScreen("emulator-5556"))
+        screens.listed.value = listOf(emulator(5556))
+        withTimeout(5_000) { presenter.state.first { it.pane.windows == listOf("emulator-5556") } }
+        assertTrue(pane().inPane.isEmpty())
+        assertNull(pane().shown)
+
+        // Back in the pane, which shows it as it shows nothing else; with the last window gone
+        // and the pane closed, emulators are no longer looked for.
+        presenter.handle(TerminalsIntent.AttachScreen("emulator-5556"))
+        presenter.handle(TerminalsIntent.AttachScreen("emulator-5556"))
+        assertTrue(pane().windows.isEmpty())
+        assertEquals("emulator-5556", pane().selected)
+        withTimeout(5_000) { presenter.state.first { it.pane.screens.isEmpty() } }
+        withTimeout(5_000) { while (screens.watchers != 0) kotlinx.coroutines.delay(10) }
+        running.cancelAndJoin()
+    }
+
+    @Test
     fun withoutAnEmulatorHostThePaneIsNotOfferedAndMissingToolsAreShown() = runBlocking {
         val plain = TerminalsPresenter(Host())
         plain.handle(TerminalsIntent.Pane(true))

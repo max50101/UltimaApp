@@ -77,12 +77,16 @@ internal class DesktopSession(
                         // applied when the workspace opens.
                         launch {
                             combine(activity.state, terminals.state) { shown, terminal ->
-                                    Triple(WorkspaceDestination.TERMINALS in shown.hidden, terminal.pane.offer, terminal.pane.open)
+                                    Triple(WorkspaceDestination.TERMINALS in shown.hidden, terminal.pane.offer, terminal.pane.open) to
+                                        terminal.pane.windows
                                 }
                                 .distinctUntilChanged()
-                                .collect { (hidden, offer, open) ->
+                                .collect { (switches, windows) ->
+                                    val (hidden, offer, open) = switches
                                     if (hidden && offer) terminals.handle(TerminalsIntent.OfferScreens(false))
                                     if (hidden && open) terminals.handle(TerminalsIntent.Pane(false))
+                                    // An emulator's window (ADR-040) closes with the pane.
+                                    if (hidden) windows.forEach { terminals.handle(TerminalsIntent.AttachScreen(it)) }
                                 }
                         }
                         launch { announce() }
