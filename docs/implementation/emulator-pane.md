@@ -510,7 +510,7 @@ Left as is:
 
 ### What is open
 
-1. **Server rebuild.** Done on 2026-12-01 for protocol 3. It is needed once more for the wheel event added on 2026-12-04 (see "Comfort" below); until then a wheel turn on another device's emulator is refused by the server, and everything else works.
+1. **Server rebuild.** Done on 2026-12-01 for protocol 3 and again on 2026-12-05 for the wheel event (see "Comfort" below). The server's containers do not start by themselves after the PC restarts; they were found stopped on 2026-12-05.
 2. **Acceptance PC to Mac** (step 5 of the revised order), with new builds on both: switch the offer on at the PC; the Mac lists the emulator and shows its video; frames per second and the delay from a tap to the picture; view-only, then control; switch control and the offer off while the Mac watches; a reconnect; the log on the PC; Terminals on the PC naming the Mac while it watches. On the Mac: whether the FFmpeg native part loads at all.
 3. **By hand on one computer:** keyboard focus between the native terminal and the pane; processor load and memory while video plays.
 
@@ -541,3 +541,9 @@ The two middle rows are why the wheel became an event of its own instead of a si
 Independent review of the first version of these changes: one high finding, that a wheel notch and a quick flick reached the emulator as a touch that went nowhere, because the only position was replaced by the lift; fixed (the lift carries the way there), and the wheel then changed to its own event. Also fixed: a full queue threw out whatever was oldest, a text or the start of the same touch, to make room for the end of a touch (nothing is thrown out now); a wheel flood; the wheel during a pressed drag; one failed read of the size replacing the emulator twice; a touch left down when the input shell died; the Android version read before the old screen is forgotten; a recording that ended by itself not being sent again to a device still watching.
 
 Not checked: the pane in the application; a turned screen end to end (the adapter's reading of it was checked, the pane was not looked at); emulators older than API 37, so the thresholds 30 and 34 are from the Android documentation of when the commands appeared, not from a run; a second review of the wheel event as it is now. One run of the real-emulator check timed out once and passed when repeated on a freshly started emulator.
+
+## Owner's report, 2026-12-05
+
+The owner reported that the emulator works, after trying it between the PC and the Mac with the builds of `c62ec66`. No list of what was tried was given, so the points of "What is open" above stay open one by one: view-only against control, switching the offer off while the Mac watches, a reconnect, the log, processor load, two emulators at once.
+
+Asked for next, in the same message: the emulator out of the pane in a window of its own that can be moved and made larger, both emulators visible at once (ADR-040, plan in `emulator-windows.md`), and a terminal on the PC opened from the Mac without going to the PC (ADR-041, proposed, plan in `terminal-remote-start.md`).
