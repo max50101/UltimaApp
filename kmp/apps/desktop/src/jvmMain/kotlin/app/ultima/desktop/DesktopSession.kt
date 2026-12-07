@@ -85,8 +85,8 @@ internal class DesktopSession(
                                     val (hidden, offer, open) = switches
                                     if (hidden && offer) terminals.handle(TerminalsIntent.OfferScreens(false))
                                     if (hidden && open) terminals.handle(TerminalsIntent.Pane(false))
-                                    // An emulator's window (ADR-040) closes with the pane.
-                                    if (hidden) windows.forEach { terminals.handle(TerminalsIntent.AttachScreen(it)) }
+                                    // An emulator's window (ADR-040) closes with the pane, which stays closed.
+                                    if (hidden) windows.forEach { terminals.handle(TerminalsIntent.AttachScreen(it, show = false)) }
                                 }
                         }
                         launch { announce() }

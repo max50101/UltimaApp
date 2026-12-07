@@ -182,8 +182,11 @@ sealed interface TerminalsIntent {
     /** Moves an emulator out of the pane into a window of its own (ADR-040). */
     data class DetachScreen(val key: String) : TerminalsIntent
 
-    /** Puts an emulator back into the pane; its window closes. */
-    data class AttachScreen(val key: String) : TerminalsIntent
+    /**
+     * Puts an emulator back into the pane; its window closes. With [show], as when the user asks
+     * for it, the pane is opened and shows that emulator; without, the pane stays as it is.
+     */
+    data class AttachScreen(val key: String, val show: Boolean = true) : TerminalsIntent
 
     /**
      * A touch, key or text for an emulator: the one shown in the pane when [key] is null, else
@@ -280,7 +283,11 @@ class TerminalsPresenter(
     /** What other devices offer and who watches this computer's emulators. */
     private fun showShared(shared: ScreenSharingStatus) {
         mutable.update { state ->
-            val pane = state.pane.copy(remote = shared.remote, watched = shared.watched).withoutLostWindows()
+            val pane =
+                state.pane.copy(remote = shared.remote, watched = shared.watched).let {
+                    // Only a list that came on the open connection says what was withdrawn.
+                    if (shared.listed) it.withoutLostWindows(remote = true) else it
+                }
             // Something another device offers is shown by itself only in an open pane that shows
             // nothing. A closed pane keeps the user's choice, so reopening never lands on
             // another device's emulator in place of the one chosen before.
@@ -292,9 +299,14 @@ class TerminalsPresenter(
         }
     }
 
-    /** A window closes when its emulator has stopped or is no longer offered. */
-    private fun EmulatorPaneState.withoutLostWindows(): EmulatorPaneState {
-        val left = windows.filter { key -> items.any { it.key == key } }
+    /**
+     * A window closes for good when its emulator has stopped ([remote] false: this computer's)
+     * or is no longer offered ([remote] true: other devices'). Only the side whose list is known
+     * is looked at: a lost connection empties the list of other devices without anything being
+     * withdrawn, and such a window comes back with its emulator.
+     */
+    private fun EmulatorPaneState.withoutLostWindows(remote: Boolean): EmulatorPaneState {
+        val left = windows.filter { key -> key.startsWith("remote:") != remote || items.any { it.key == key } }
         return if (left.size == windows.size) this else copy(windows = left)
     }
 
@@ -409,7 +421,7 @@ class TerminalsPresenter(
                     if (listed.isNotEmpty()) settled.cancel()
                     mutable.update { state ->
                         val looking = state.pane.looking && listed.isEmpty()
-                        val pane = state.pane.copy(screens = listed, looking = looking).withoutLostWindows()
+                        val pane = state.pane.copy(screens = listed, looking = looking).withoutLostWindows(remote = false)
                         state.copy(
                             pane =
                                 // Keeps the choice while that emulator is there and in the pane, on
@@ -431,7 +443,18 @@ class TerminalsPresenter(
     suspend fun handle(intent: TerminalsIntent) {
         when (intent) {
             is TerminalsIntent.Pane -> {
-                if (screens != null) mutable.update { it.copy(pane = it.pane.copy(open = intent.open)) }
+                if (screens != null)
+                    mutable.update {
+                        val pane = it.pane.copy(open = intent.open)
+                        // While a window keeps the emulators listed, opening the pane starts no
+                        // new look that would settle its choice: one that is gone or in a window
+                        // gives way here to the first emulator the pane has.
+                        it.copy(
+                            pane =
+                                if (!intent.open || pane.windows.isEmpty() || pane.shown != null) pane
+                                else pane.copy(selected = pane.inPane.firstOrNull()?.key ?: pane.selected)
+                        )
+                    }
                 return
             }
             is TerminalsIntent.ArrangePane -> {
@@ -506,8 +529,14 @@ class TerminalsPresenter(
                 mutable.update { state ->
                     if (intent.key !in state.pane.windows) return@update state
                     val pane = state.pane.copy(windows = state.pane.windows - intent.key)
-                    // A pane that shows nothing shows the emulator that came back.
-                    state.copy(pane = if (pane.shown != null) pane else pane.copy(selected = intent.key))
+                    state.copy(
+                        pane =
+                            // Asked for by the user, the emulator is shown in the pane, opened
+                            // for it; otherwise only a pane that shows nothing takes it.
+                            if (intent.show) pane.copy(open = true, selected = intent.key)
+                            else if (pane.shown != null) pane
+                            else pane.copy(selected = intent.key)
+                    )
                 }
                 return
             }

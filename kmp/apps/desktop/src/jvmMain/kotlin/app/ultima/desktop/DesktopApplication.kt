@@ -301,7 +301,11 @@ internal fun DesktopApplication(controller: DesktopController, exit: () -> Unit)
                     EmulatorWindow(
                         screen,
                         // Where the window was is remembered for as long as the application runs.
-                        remember { emulatorPlaces.getOrPut(screenKey) { firstEmulatorWindowPlace(screen, mainWindow, index) } },
+                        remember {
+                            emulatorPlaces.getOrPut(screenKey) { firstEmulatorWindowPlace(screen, mainWindow, index) }
+                                // A window minimised when it was closed opens where it can be seen.
+                                .also { it.window.isMinimized = false }
+                        },
                         icon,
                         picture = { _, modifier, onSize ->
                             EmulatorPicture(remember { session.emulatorSource(screenKey) }, modifier, onSize)

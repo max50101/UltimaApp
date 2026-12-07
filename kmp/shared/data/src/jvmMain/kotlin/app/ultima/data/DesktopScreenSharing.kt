@@ -134,6 +134,8 @@ class DesktopScreenSharing(
     private val asked = java.util.concurrent.ConcurrentHashMap<Key, Long>()
     private var remote = emptyList<RemoteScreen>()
     private var available = false
+    /** Whether [remote] came on the stream that is open now. */
+    private var listed = false
     private val state = MutableStateFlow(ScreenSharingStatus())
     override val status: StateFlow<ScreenSharingStatus> = state.asStateFlow()
 
@@ -144,6 +146,7 @@ class DesktopScreenSharing(
                 remote,
                 offered.filterValues { it.viewers.isNotEmpty() }.mapValues { (_, it) -> it.viewers.values.map(Viewer::name) },
                 available,
+                listed,
             )
     }
 
@@ -166,6 +169,7 @@ class DesktopScreenSharing(
                 this@DesktopScreenSharing.line = null
                 serving = null
                 available = false
+                listed = false
                 remote = emptyList()
                 offered.keys.toList().forEach { end(it) }
                 // Whoever was watching is told it is over; it may watch again when the screen
@@ -327,6 +331,7 @@ class DesktopScreenSharing(
                         frame.screens.map {
                             RemoteScreen(it.sourceDeviceId, it.sourceName, it.screenId, it.title, it.width, it.height, it.control)
                         }
+                    listed = true
                     // A screen that is no longer offered to this device ends for whoever watched it.
                     val listed = remote.map { Key(it.sourceDeviceId, it.id) }.toSet()
                     watches.filterKeys { it !in listed }.values.flatten().forEach { it.ended.complete() }
