@@ -280,10 +280,10 @@ class TerminalsPresenter(
         }
 
     /** The video of an emulator in the pane, for as long as it is collected; follows it like [frames]. */
-    fun video(key: String): Flow<ScreenVideoUnit> =
+    fun video(key: String, hd: Boolean = false): Flow<ScreenVideoUnit> =
         flow {
             while (true) {
-                io(key)?.video?.let { emitAll(it) }
+                io(key)?.videoAt(hd)?.let { emitAll(it) }
                 delay(500)
             }
         }

@@ -426,13 +426,16 @@ class TerminalSharingTest {
         val lookers
             get() = listed.subscriptionCount.value
         val recording = AtomicInteger()
+        @Volatile var hd = false
         val keyRequests = AtomicInteger()
         val inputs = java.util.concurrent.CopyOnWriteArrayList<app.ultima.domain.ScreenInput>()
         private val frames = MutableSharedFlow<ScreenVideoUnit>(extraBufferCapacity = 256)
         private val io =
             object : DeviceScreenIo {
                 override val frames: Flow<ScreenPicture> = emptyFlow()
-                override val video: Flow<ScreenVideoUnit> = flow {
+                override val video: Flow<ScreenVideoUnit> get() = videoAt(false)
+                override fun videoAt(hd: Boolean): Flow<ScreenVideoUnit> = flow {
+                    this@Emulators.hd = hd
                     recording.incrementAndGet()
                     try {
                         emitAll(this@Emulators.frames)
@@ -530,6 +533,11 @@ class TerminalSharingTest {
                             assertFalse(wire.decodeToString().contains(secret))
                             line.inject(request)
                             assertFailsWith<SyncFailure> { viewer.startRemote(source.deviceId, secret) }
+                            // Keep the cryptographic session alive but remove the local device record.
+                            app.ultima.data.db.UltimaDatabase(first.driver).inboxQueries.clearDevices(source.accountId)
+                            until("device removed") { sender.status.value.devices.isEmpty() }
+                            kotlinx.coroutines.delay(5_100) // Let the per-device start throttle expire.
+                            assertFailsWith<SyncFailure> { viewer.startRemote(source.deviceId, secret) }
                             sender.configureStarts(policy.copy(startNew = false))
                             until("withdrawn") { viewer.status.value.starters.isEmpty() }
                             assertEquals(1, launches.get())
@@ -596,8 +604,8 @@ class TerminalSharingTest {
 
                         val io = watching.view(seen)
                         val got = java.util.concurrent.CopyOnWriteArrayList<ScreenVideoUnit>()
-                        var viewing = launch { io.video.collect { got += it } }
-                        until("recording") { emulators.recording.get() == 1 }
+                        var viewing = launch { io.videoAt(true).collect { got += it } }
+                        until("HD recording") { emulators.recording.get() == 1 && emulators.hd }
                         until("shown as watched") { offering.status.value.watched == mapOf("emulator-5554" to listOf("Laptop")) }
                         // A frame before the first key frame is of no use and is not shown.
                         until("key frame arrives") {

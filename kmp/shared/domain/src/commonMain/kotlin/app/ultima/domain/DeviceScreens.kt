@@ -125,6 +125,12 @@ interface DeviceScreenIo {
     val video: Flow<ScreenVideoUnit>
         get() = kotlinx.coroutines.flow.emptyFlow()
 
+    /** The largest requested quality is shared by all viewers of a single recording. */
+    fun videoAt(hd: Boolean): Flow<ScreenVideoUnit> = video
+
+    /** A slow delivery path or oversized frame can require a smaller recording. */
+    fun videoCongested() = requestKeyFrame()
+
     /**
      * Asks for a new key frame, for a receiver that could not use a frame. Granted at most about
      * once a second; more requests in that time count as one.

@@ -46,6 +46,7 @@ internal class SecureRelay(private val account: LinkedAccount, private val ident
 
     private val enabled = mutableSetOf<Stream>()
     private val recipients = mutableMapOf<Stream, Set<String>>()
+    private val pendingHd = mutableSetOf<Link>()
     private val pending = mutableMapOf<Link, SecureHandshake>()
     private val pairs = mutableMapOf<Link, PairKeys>()
     private val groups = mutableMapOf<Stream, CipherState>()
@@ -109,7 +110,11 @@ internal class SecureRelay(private val account: LinkedAccount, private val ident
                     pending.remove(link)
                     pairs[link] = pair
                     rotate(stream, reply)
-                    return if (stream.screen) ScreenViewerAttached(stream.id, link.viewer)
+                    // A relay may drop the optional proof (standard quality), but it cannot
+                    // increase capture cost or replay a request from a previous attachment.
+                    val hd = stream.screen && frame.qualityProof.length == 24 &&
+                        frame.qualityProof.decoded()?.let { pair.proof.open(1, HD, it) }?.isEmpty() == true
+                    return if (stream.screen) ScreenViewerAttached(stream.id, link.viewer, hd)
                         else ViewerAttached(stream.id, link.viewer)
                 }
             }
@@ -117,10 +122,12 @@ internal class SecureRelay(private val account: LinkedAccount, private val ident
             when (frame.kind) {
                 "answer" -> {
                     val session = pending.remove(link) ?: return null
+                    val hd = pendingHd.remove(link)
                     if (!session.finish(bytes)) return null
                     val pair = PairKeys(session)
                     pairs[link] = pair
-                    reply(link.message("ready", pair.proof.seal("ready", byteArrayOf())))
+                    val ready = link.message("ready", pair.proof.seal("ready", byteArrayOf()))
+                    reply(if (hd) ready.copy(qualityProof = pair.proof.seal(HD, byteArrayOf()).base64()) else ready)
                 }
                 "key" -> {
                     val pair = pairs[link] ?: return null
@@ -138,6 +145,7 @@ internal class SecureRelay(private val account: LinkedAccount, private val ident
 
     private fun leave(link: Link, reply: (TerminalFrame) -> Unit) {
         pending.remove(link)
+        pendingHd.remove(link)
         if (pairs.remove(link) != null) {
             if (link.viewer == self) groups.remove(link.stream) else rotate(link.stream, reply)
         }
@@ -157,6 +165,7 @@ internal class SecureRelay(private val account: LinkedAccount, private val ident
         val session = handshake(link) ?: return emptyList()
         leave(link) {}
         pending[link] = session
+        if (frame is ScreenAttach && frame.hd) pendingHd.add(link)
         return listOf(frame, link.message("offer", session.offer()))
     }
 
@@ -309,6 +318,7 @@ internal class SecureRelay(private val account: LinkedAccount, private val ident
     }
 
     private companion object {
+        const val HD = "screen/1080"
         fun ByteArray.base64(): String = Base64.getEncoder().encodeToString(this)
         fun String.raw(): ByteArray = Base64.getDecoder().decode(this)
         fun String.decoded(): ByteArray? = try {

@@ -113,6 +113,10 @@ class EmulatorVideoTest {
 
     @Test fun theRecordedSizeKeepsTheShapeWithEvenSides() {
         assertEquals(720 to 1600, videoSize(1080, 2400))
+        assertEquals(1080 to 2400, videoSize(1080, 2400, hd = true))
+        assertEquals(2400 to 1080, videoSize(2400, 1080, hd = true))
+        assertEquals(480 to 800, videoSize(480, 800, hd = true))
+        assertTrue(videoSize(1080, 8000, hd = true).second <= 4096)
         assertEquals(1600 to 720, videoSize(2400, 1080))
         assertEquals(720 to 1280, videoSize(720, 1280))
         assertEquals(480 to 800, videoSize(480, 800))
@@ -154,6 +158,25 @@ class EmulatorVideoTest {
 
     private fun recordings() =
         directory.resolve("calls").takeIf { it.exists() }?.readText()?.lines().orEmpty().filter { "screenrecord" in it }
+
+    @Test fun aLargeViewerUpgradesTheSingleRecordingAndCongestionFallsBack() = runBlocking<Unit> {
+        host().use { host ->
+            background.launch { host.screens.collect {} }
+            withTimeout(20_000) { host.screens.first { it.isNotEmpty() } }
+            val io = assertNotNull(host.io("emulator-5554"))
+            val keys = java.util.concurrent.atomic.AtomicInteger()
+            val normal = background.launch { io.video.collect { if (it.keyFrame) keys.incrementAndGet() } }
+            withTimeout(10_000) { while (keys.get() < 1) delay(20) }
+            val large = background.launch { io.videoAt(true).collect {} }
+            withTimeout(10_000) { while (keys.get() < 2) delay(20) }
+            assertContains(recordings().last(), "--size 1080x2400")
+            io.videoCongested()
+            withTimeout(10_000) { while (keys.get() < 3) delay(20) }
+            assertContains(recordings().last(), "--size 720x1600")
+            large.cancel()
+            normal.cancel()
+        }
+    }
 
     @Test fun aRecordingRunsOnlyWhileWatchedAndEveryWatcherStartsWithAKeyFrame() = runBlocking<Unit> {
         host().use { host ->

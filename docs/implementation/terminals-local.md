@@ -4,7 +4,7 @@
 
 ## What it does
 
-- A **Terminals** destination after Shared inbox. **New terminal** starts `$SHELL -i` (fallback `/bin/bash`) in the home directory with `TERM=xterm-256color`.
+- A **Terminals** destination after Shared inbox. **New terminal** starts `$SHELL -i` (fallback `/bin/bash`) in the home directory with `TERM=xterm-256color` and `COLORTERM=truecolor`. The app removes the launcher’s `NO_COLOR` from the child environment. A shell profile can still disable colors. For remote viewing, start a new shell on the source computer after updating it.
 - Up to six sessions, shown as tabs; one terminal is visible at a time. A shell that ends by itself is marked "(ended)" and can be closed.
 - Each session keeps its latest 256 KiB of output in memory. Leaving the screen and coming back, or switching tabs, shows the kept output again; the shell is not restarted.
 - Sessions close when their tab is closed, on workspace switch, logout and application close. The close and switch confirmations say so, and closing Ultima asks first when a terminal is running.

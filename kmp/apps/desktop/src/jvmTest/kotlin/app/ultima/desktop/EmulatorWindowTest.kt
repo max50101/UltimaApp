@@ -6,7 +6,10 @@ import androidx.compose.ui.window.WindowPlacement
 import androidx.compose.ui.window.WindowPosition
 import androidx.compose.ui.window.WindowState
 import app.ultima.domain.EmulatorWindowBounds
+import java.awt.Frame
+import java.awt.GraphicsEnvironment
 import java.awt.Rectangle
+import javax.swing.SwingUtilities
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
@@ -56,6 +59,39 @@ class EmulatorWindowTest {
         // Two landscape windows can fit above one another instead.
         val wide = first.copy(x = 0, y = 25, width = 900, height = 400)
         assertEquals(wide.copy(y = 425), fitEmulatorWindow(wide, listOf(display), display, listOf(wide)))
+    }
+
+    @Test
+    fun openingASecondWindowRaisesTheFirstAndShowRestoresOnlyTheRequestedWindow() {
+        org.junit.Assume.assumeFalse(GraphicsEnvironment.isHeadless())
+        SwingUtilities.invokeAndWait {
+            val raised = mutableListOf<String>()
+            class TestFrame(val label: String) : Frame() {
+                var flags = NORMAL
+                override fun isShowing() = true
+                override fun getExtendedState() = flags
+                override fun setExtendedState(state: Int) { flags = state }
+                override fun toFront() { raised += label }
+                override fun requestFocus() = Unit
+            }
+            val first = TestFrame("first")
+            val second = TestFrame("second")
+            val windows = EmulatorWindows()
+            windows.register("one", first)
+            windows.register("two", second)
+            windows.opened("two", second)
+            assertEquals(listOf("first", "second"), raised)
+            raised.clear()
+            first.flags = Frame.ICONIFIED or Frame.MAXIMIZED_BOTH
+            windows.opened("two", second)
+            assertEquals(listOf("second"), raised)
+            windows.show("one")
+            assertEquals(Frame.MAXIMIZED_BOTH, first.flags)
+            assertEquals(listOf("second", "first"), raised)
+            windows.unregister("one", first)
+            windows.show("one")
+            assertEquals(2, raised.size)
+        }
     }
 
     @Test

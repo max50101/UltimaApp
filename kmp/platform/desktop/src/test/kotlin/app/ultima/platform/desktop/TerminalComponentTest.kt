@@ -96,6 +96,7 @@ class TerminalComponentTest {
             listOf(KeyEvent.VK_EQUALS, KeyEvent.VK_MINUS, KeyEvent.VK_0).forEach {
                 press(it, InputEvent.CTRL_DOWN_MASK)
             }
+            press(KeyEvent.VK_F11, 0)
             assertEquals(TerminalCommand.entries.toList(), received.await())
             assertTrue(typed.isEmpty(), "shortcuts reached the shell: $typed")
 

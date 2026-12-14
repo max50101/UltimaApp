@@ -138,6 +138,8 @@ sealed interface TerminalFrame {
         val screen: Boolean,
         val kind: String,
         val data: String,
+        /** Optional second authenticated proof on a screen ready message. Older relays omit it. */
+        val qualityProof: String = "",
     ) : TerminalFrame
 
     /** Client to relay, always first. */
@@ -275,7 +277,10 @@ sealed interface TerminalFrame {
     /** Protocol 3, viewer to relay. Start and stop watching a screen. */
     @Serializable
     @SerialName("screen_attach")
-    data class ScreenAttach(val sourceDeviceId: String, val screenId: String) : TerminalFrame
+    data class ScreenAttach(
+        val sourceDeviceId: String, val screenId: String,
+        @kotlinx.serialization.Transient val hd: Boolean = false,
+    ) : TerminalFrame
 
     @Serializable
     @SerialName("screen_detach")
@@ -284,7 +289,10 @@ sealed interface TerminalFrame {
     /** Relay to source: record while somebody watches; a newcomer needs a key frame. */
     @Serializable
     @SerialName("screen_viewer_attached")
-    data class ScreenViewerAttached(val screenId: String, val viewerDeviceId: String) : TerminalFrame
+    data class ScreenViewerAttached(
+        val screenId: String, val viewerDeviceId: String,
+        @kotlinx.serialization.Transient val hd: Boolean = false,
+    ) : TerminalFrame
 
     @Serializable
     @SerialName("screen_viewer_detached")

@@ -35,6 +35,12 @@ fun DesktopWorkspaceScreen(
     terminalSurface: @Composable (TerminalSession, Modifier) -> Unit = { _, _ -> },
     remoteTerminalSurface: @Composable (RemoteTerminal, Modifier) -> Unit = { _, _ -> },
     emulatorPicture: EmulatorPicture = { _, _, _ -> },
+    showEmulatorWindow: (String) -> Unit = {},
+    terminalFullscreen: Boolean = false,
+    toggleTerminalFullscreen: () -> Unit = {},
+    terminalClipboard: (paste: Boolean) -> Unit = {},
+    allowHd: Boolean = false,
+    onAllowHd: (Boolean) -> Unit = {},
 ) {
     WorkspaceTheme {
         Surface(Modifier.fillMaxSize(), color = WorkspaceStyle.canvas) {
@@ -58,8 +64,9 @@ fun DesktopWorkspaceScreen(
             else
                 BoxWithConstraints(Modifier.fillMaxSize().safeDrawingPadding()) {
                     val wide = maxWidth >= 1000.dp
+                    val immersive = terminalFullscreen && activity.destination == WorkspaceDestination.TERMINALS
                     Row(Modifier.fillMaxSize()) {
-                        if (wide)
+                        if (wide && !immersive)
                             WorkspaceSidebar(
                                 activity.destination,
                                 onActivity,
@@ -73,14 +80,14 @@ fun DesktopWorkspaceScreen(
                                 activity.hidden,
                             )
                         Column(Modifier.weight(1f).fillMaxHeight()) {
-                            WorkspaceTopbar(
+                            if (!immersive) WorkspaceTopbar(
                                 activity.destination,
                                 server,
                                 if (wide) ({}) else workspaceActions,
                             )
-                            if (!wide)
+                            if (!wide && !immersive)
                                 WorkspaceNavigation(onActivity, activity.destination, activity.hidden)
-                            WorkspaceStatus(activity, onActivity, server, onServer)
+                            if (!immersive) WorkspaceStatus(activity, onActivity, server, onServer)
                             Box(Modifier.weight(1f)) {
                                 when (activity.destination) {
                                     WorkspaceDestination.TODAY ->
@@ -129,10 +136,16 @@ fun DesktopWorkspaceScreen(
                                             terminalSurface,
                                             remoteTerminalSurface,
                                             emulatorPicture,
+                                            showEmulatorWindow,
+                                            terminalFullscreen,
+                                            toggleTerminalFullscreen,
+                                            terminalClipboard,
+                                            allowHd,
+                                            onAllowHd,
                                         )
                                 }
                             }
-                            Box(
+                            if (!immersive) Box(
                                 Modifier.fillMaxWidth()
                                     .padding(
                                         horizontal = if (wide) 36.dp else 12.dp,

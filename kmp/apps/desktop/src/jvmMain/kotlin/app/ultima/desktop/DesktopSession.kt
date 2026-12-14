@@ -159,6 +159,7 @@ internal class DesktopSession(
             terminals.frames(id),
             // An emulator of another device comes as video only.
             hasStills = !id.startsWith("remote:"),
+            hdVideo = terminals.video(id, hd = true),
         ) {
             terminals.requestKeyFrame(id)
         }

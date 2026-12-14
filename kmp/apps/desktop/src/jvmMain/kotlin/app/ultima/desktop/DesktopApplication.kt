@@ -8,6 +8,7 @@ import androidx.compose.ui.graphics.painter.BitmapPainter
 import androidx.compose.ui.graphics.toComposeImageBitmap
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Window
+import androidx.compose.ui.window.WindowPlacement
 import androidx.compose.ui.window.rememberWindowState
 import app.ultima.domain.EmulatorWindowBounds
 import app.ultima.domain.ReminderStatus
@@ -43,6 +44,8 @@ internal fun DesktopApplication(controller: DesktopController, exit: () -> Unit)
     val scope = rememberCoroutineScope()
     LaunchedEffect(controller) { controller.run() }
     val session = state.session
+    var allowHd by remember(session) { mutableStateOf(false) }
+    val emulatorWindows = remember(session) { EmulatorWindows() }
     val activity = session?.activityState?.collectAsState()?.value
     val server = session?.serverState?.collectAsState()?.value
     val focus = session?.focusState?.collectAsState()?.value
@@ -136,6 +139,22 @@ internal fun DesktopApplication(controller: DesktopController, exit: () -> Unit)
         }
     }
     val mainWindow = rememberWindowState(width = 1440.dp, height = 900.dp)
+    var beforeFullscreen by remember { mutableStateOf<WindowPlacement?>(null) }
+    val fullscreen = mainWindow.placement == WindowPlacement.Fullscreen
+    fun toggleFullscreen() {
+        if (fullscreen) {
+            mainWindow.placement = beforeFullscreen ?: WindowPlacement.Floating
+            beforeFullscreen = null
+        } else {
+            beforeFullscreen = mainWindow.placement
+            mainWindow.placement = WindowPlacement.Fullscreen
+        }
+    }
+    LaunchedEffect(state.locked, activity?.destination, fullscreen) {
+        if (beforeFullscreen != null && fullscreen &&
+            (state.locked || activity?.destination != WorkspaceDestination.TERMINALS)) toggleFullscreen()
+        if (!fullscreen) beforeFullscreen = null
+    }
     Window(
         onCloseRequest = ::requestClose,
         title = "Ultima",
@@ -177,9 +196,13 @@ internal fun DesktopApplication(controller: DesktopController, exit: () -> Unit)
                                     terminalState.sharing.remote.map { "${it.sourceDeviceId}/${it.id}" }
                             )
                         }
-                        val terminalCommand: (TerminalCommand) -> Unit = {
+                        val terminalCommand: (TerminalCommand) -> Unit = command@{
                             controller.sendTerminals(
                                 when (it) {
+                                    TerminalCommand.FULLSCREEN -> {
+                                        toggleFullscreen()
+                                        return@command
+                                    }
                                     TerminalCommand.NEW -> TerminalsIntent.New
                                     TerminalCommand.CLOSE -> TerminalsIntent.CloseSelected
                                     TerminalCommand.NEXT -> TerminalsIntent.Step(true)
@@ -265,11 +288,22 @@ internal fun DesktopApplication(controller: DesktopController, exit: () -> Unit)
                                         terminalCommand,
                                     )
                                 },
+                                showEmulatorWindow = emulatorWindows::show,
+                                allowHd = allowHd,
+                                onAllowHd = { allowHd = it },
+                                terminalFullscreen = fullscreen,
+                                toggleTerminalFullscreen = ::toggleFullscreen,
+                                terminalClipboard = { paste ->
+                                    val remote = terminalState.viewing
+                                    val id = remote?.let { "${it.sourceDeviceId}/${it.id}" } ?: terminalState.selected
+                                    if (id != null && (!paste || remote?.input != false)) widgets.clipboard(id, paste)
+                                },
                                 emulatorPicture = { screen, modifier, onSize ->
                                     EmulatorPicture(
                                         remember(session, screen.key) { session.emulatorSource(screen.key) },
                                         modifier,
                                         onSize,
+                                        allowHd,
                                     )
                                 },
                             )
@@ -318,9 +352,10 @@ internal fun DesktopApplication(controller: DesktopController, exit: () -> Unit)
                         screen,
                         place,
                         icon,
+                        windows = emulatorWindows,
                         mainOverlay = mainOverlay,
                         picture = { _, modifier, onSize ->
-                            EmulatorPicture(remember { session.emulatorSource(screenKey) }, modifier, onSize)
+                            EmulatorPicture(remember { session.emulatorSource(screenKey) }, modifier, onSize, allowHd)
                         },
                         onBounds = { send(TerminalsIntent.WindowBounds(screenKey, it)) },
                         onEvent = { send(TerminalsIntent.ScreenEvent(it, screenKey)) },

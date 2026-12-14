@@ -1,6 +1,6 @@
 # Emulator windows (ADR-040)
 
-Desktop only. Steps 1 and 2 merged on 2026-12-08. Step 3 is implemented locally. Step 4 was measured on 2026-12-14 and the recording limit remains 720 pixels on the shorter side.
+Desktop only. Steps 1 and 2 merged on 2026-12-08. Step 3 is implemented locally. Step 4 is available locally as an opt-in after measurements on 2026-12-14.
 
 ## What the owner asked for
 
@@ -13,6 +13,7 @@ An emulator that is not fixed beside the terminal: it can be moved, made larger 
 - The window has six keys (Back, Home, Recents, Power and both volume keys; the pane itself has only the first three), takes taps, drags, the wheel and typing, and has two buttons of its own: "Keep on top" and "Back to the pane". Closing the window returns the emulator to the list without opening a closed pane. "Back to the pane" opens the pane and selects the emulator.
 - Every emulator can have its window, of this computer or of another device, so two emulators of the PC are two windows on the Mac. Detaching the last emulator collapses the pane. Manually opening it again shows where the windows went.
 - The title names the emulator and, for another device's, the device.
+- Terminals keeps an “Open windows” row outside the split. “Show” restores and raises the selected window, and “Back to pane” returns its emulator directly. Opening a second window brings the other visible emulator windows forward too. The user's “Keep on top” choices are unchanged.
 - All windows close with the main window, when the workspace is locked or left, and when the emulator stops or is withdrawn.
 
 ## What does not change
@@ -123,4 +124,6 @@ Both samples fit the 400 KiB frame and 2 MiB/s relay limits. With two emulators 
 
 The repeat used two different API 37 profiles, KVM, SwiftShader, Vulkan disabled, two virtual CPUs and 4 GiB each. Both finished. At 720 the two recordings ran at 5.59 and 4.74 fps, dropping to 4.41 and 4.07 at 1080. At 1080 the sum of the individual peak rates was 716,563 B/s. Parallel offline decoding delivered every frame, averaging 3.38 and 3.42 ms at 720 versus 8.32 and 8.36 ms at 1080.
 
-Keep the 720 cap for now. Even with bandwidth to spare, the higher resolution reduced motion smoothness and more than doubled decode time. Before adding viewer-requested resolution to the protocol, repeat on a GPU-backed host with two live Ultima windows and measure interactive latency. Native dialog stacking and monitor placement still need manual verification on the target window managers.
+Keep 720 as the default. Adaptive 1080p is opt-in per session. A large viewer waits 600 ms before requesting higher resolution. The source maintains a single recording shared by all viewers. A missing first frame after four seconds, encoder failure or queue congestion triggers a 30-second fallback. Remote viewers send an optional authenticated quality proof with screen readiness. A missing or invalid proof gives standard quality.
+
+Before changing the default, repeat on a GPU-backed host with two live Ultima windows and measure interactive latency. Native dialog stacking and monitor placement still need manual verification on the target window managers.

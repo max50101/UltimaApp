@@ -42,7 +42,7 @@ import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.launch
 
 /** Tab actions the widget takes from the keyboard itself, so they never reach the shell. */
-enum class TerminalCommand(val title: String, internal val keys: List<KeyStroke>) {
+enum class TerminalCommand(val title: String, shortcuts: List<KeyStroke>) {
     NEW("New terminal", listOf(stroke(KeyEvent.VK_T, true))),
     CLOSE("Close terminal", listOf(stroke(KeyEvent.VK_W, true))),
     NEXT("Next terminal", listOf(stroke(KeyEvent.VK_RIGHT, true))),
@@ -55,6 +55,18 @@ enum class TerminalCommand(val title: String, internal val keys: List<KeyStroke>
     ),
     ZOOM_OUT("Smaller text", listOf(stroke(KeyEvent.VK_MINUS, false), stroke(KeyEvent.VK_SUBTRACT, false))),
     ZOOM_RESET("Normal text size", listOf(stroke(KeyEvent.VK_0, false))),
+    FULLSCREEN("Toggle fullscreen", listOf(KeyStroke.getKeyStroke(KeyEvent.VK_F11, 0)));
+
+    internal val keys = if (System.getProperty("os.name").startsWith("Mac", ignoreCase = true)) {
+        shortcuts + shortcuts.mapNotNull { key ->
+            when (key.keyCode) {
+                KeyEvent.VK_EQUALS, KeyEvent.VK_MINUS, KeyEvent.VK_0 ->
+                    KeyStroke.getKeyStroke(key.keyCode, (key.modifiers and InputEvent.SHIFT_DOWN_MASK) or InputEvent.META_DOWN_MASK)
+                KeyEvent.VK_F11 -> KeyStroke.getKeyStroke(KeyEvent.VK_F, InputEvent.CTRL_DOWN_MASK or InputEvent.META_DOWN_MASK)
+                else -> null
+            }
+        }
+    } else shortcuts
 }
 
 private fun stroke(key: Int, shift: Boolean): KeyStroke =
@@ -213,6 +225,14 @@ class TerminalComponent(
                 override fun setNextProvider(provider: TerminalActionProvider?) = Unit
             }
         widget.start()
+    }
+
+    /** Use JediTerm's selection and bracketed paste handling, including the OS clipboard. */
+    fun clipboard(paste: Boolean) {
+        val name = if (paste) settings.pasteActionPresentation.name else settings.copyActionPresentation.name
+        val action = widget.terminalPanel.actions.firstOrNull { it.name == name } ?: return
+        if (action.isEnabled(null)) action.actionPerformed(null)
+        focus()
     }
 
     /** Gives the keyboard to the terminal; call once it is on screen. */

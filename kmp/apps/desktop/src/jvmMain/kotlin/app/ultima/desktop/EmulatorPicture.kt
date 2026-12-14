@@ -11,7 +11,12 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.unit.dp
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.ui.Modifier
@@ -43,6 +48,7 @@ internal class EmulatorSource(
     val stills: Flow<ScreenPicture>,
     /** False for an emulator of another device, which is shown as video or not at all. */
     val hasStills: Boolean = true,
+    val hdVideo: Flow<ScreenVideoUnit> = video,
     val requestKeyFrame: () -> Unit,
 )
 
@@ -56,17 +62,24 @@ internal class EmulatorView(val picture: ImageBitmap? = null, val note: String? 
  * current one, the pane says why instead of looking alive.
  */
 @Composable
-internal fun EmulatorPicture(source: EmulatorSource, modifier: Modifier, onSize: (Int, Int) -> Unit) {
+internal fun EmulatorPicture(source: EmulatorSource, modifier: Modifier, onSize: (Int, Int) -> Unit, allowHd: Boolean) {
+    var large by remember { mutableStateOf(false) }
+    var hd by remember(source) { mutableStateOf(false) }
+    // A resize should not restart the encoder on every pointer movement.
+    LaunchedEffect(allowHd, large, source) {
+        if (allowHd) delay(600)
+        hd = allowHd && large
+    }
     val size by rememberUpdatedState(onSize)
     val view =
-        produceState(EmulatorView(note = WAITING), source) {
-            emulatorViews(source).collect {
+        produceState(EmulatorView(note = WAITING), source, hd) {
+            emulatorViews(source, hd).collect {
                 it.picture?.let { picture -> size(picture.width, picture.height) }
                 value = it
             }
         }
     // The pane names the emulator and gives the picture its shape; here it only fills that shape.
-    Box(modifier, contentAlignment = Alignment.Center) {
+    Box(modifier.onSizeChanged { large = minOf(it.width, it.height) > 720 }, contentAlignment = Alignment.Center) {
         view.value.picture?.let {
             Image(it, contentDescription = null, Modifier.fillMaxSize(), contentScale = ContentScale.FillBounds)
         }
@@ -96,7 +109,7 @@ private const val VIDEO_RETRY_MILLIS = 3_000L
 
 internal fun emulatorPictures(source: EmulatorSource): Flow<ImageBitmap> = emulatorViews(source).mapNotNull { it.picture }
 
-internal fun emulatorViews(source: EmulatorSource): Flow<EmulatorView> =
+internal fun emulatorViews(source: EmulatorSource, hd: Boolean = false): Flow<EmulatorView> =
     channelFlow {
             var last: ImageBitmap? = null
             suspend fun show(picture: ImageBitmap) {
@@ -124,7 +137,7 @@ internal fun emulatorViews(source: EmulatorSource): Flow<EmulatorView> =
                 var failures = 0
                 try {
                     // A short queue: a decoder that cannot keep up is told so by the source's own rule.
-                    source.video.buffer(VIDEO_BUFFER).takeWhile { unit ->
+                    (if (hd) source.hdVideo else source.video).buffer(VIDEO_BUFFER).takeWhile { unit ->
                         val picture = decoder.decode(unit.bytes)
                         if (picture == null) {
                             // Every later frame builds on this one, so only a key frame helps.

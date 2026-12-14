@@ -341,7 +341,10 @@ internal class TerminalRelay(
 
     /** The sender must be the named endpoint and the viewer must still be attached. */
     private fun exchange(connection: TerminalConnection, frame: Exchange) {
-        if (!connection.secure || terminalPayloadBytes(frame.data) !in 1..1024)
+        if (!connection.secure || terminalPayloadBytes(frame.data) !in 1..1024 ||
+            (frame.qualityProof.isNotEmpty() &&
+                (!frame.screen || frame.kind != "ready" || terminalPayloadBytes(frame.qualityProof) != 16))
+        )
             return send(connection, Failure("invalid_frame"))
         val fromViewer = when (frame.kind) {
             "offer", "ready" -> true

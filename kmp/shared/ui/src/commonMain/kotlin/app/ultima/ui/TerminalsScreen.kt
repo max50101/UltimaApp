@@ -3,6 +3,8 @@ package app.ultima.ui
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.runtime.rememberUpdatedState
@@ -40,17 +42,23 @@ import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.*
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import androidx.compose.ui.text.font.FontFamily
 import app.ultima.domain.RelayState
 import app.ultima.domain.SCREEN_PANE_SHARE_MAX
 import app.ultima.domain.SCREEN_PANE_SHARE_MIN
 import app.ultima.domain.RemoteStarter
 import app.ultima.domain.RemoteTerminal
+import app.ultima.domain.TERMINAL_FONT_DEFAULT
+import app.ultima.domain.TERMINAL_FONT_MAX
+import app.ultima.domain.TERMINAL_FONT_MIN
 import app.ultima.domain.TERMINAL_SESSION_LIMIT
 import app.ultima.domain.TERMINAL_TITLE_LIMIT
 import app.ultima.domain.TerminalSession
 import app.ultima.presentation.PaneLayout
 import app.ultima.presentation.TerminalsIntent
 import app.ultima.presentation.TerminalsState
+import app.ultima.presentation.WorkspaceDestination
 import kotlin.time.Duration.Companion.milliseconds
 import kotlin.time.TimeMark
 import kotlin.time.TimeSource
@@ -74,6 +82,12 @@ fun TerminalsScreen(
     surface: @Composable (TerminalSession, Modifier) -> Unit,
     remoteSurface: @Composable (RemoteTerminal, Modifier) -> Unit = { _, _ -> },
     emulatorPicture: EmulatorPicture = { _, _, _ -> },
+    showEmulatorWindow: (String) -> Unit = {},
+    terminalFullscreen: Boolean = false,
+    toggleTerminalFullscreen: () -> Unit = {},
+    terminalClipboard: (paste: Boolean) -> Unit = {},
+    allowHd: Boolean = false,
+    onAllowHd: (Boolean) -> Unit = {},
 ) {
     ScreenSurface {
         var prompt by remember(state.sharing.starters) { mutableStateOf<RemoteStarter?>(null) }
@@ -83,6 +97,7 @@ fun TerminalsScreen(
                 onIntent(TerminalsIntent.StartRemote(target.deviceId, password))
             }
         }
+        var settingsOpen by remember { mutableStateOf(false) }
         val viewing = state.viewing
         val current = state.sessions.find { it.id == state.selected }.takeIf { viewing == null }
         // A second click on a tab soon after the first starts renaming it.
@@ -167,6 +182,17 @@ fun TerminalsScreen(
                             Text("New terminal on ${target.name.shortened()}")
                         }
                     }
+                    if (current != null || viewing != null) {
+                        TextButton(onClick = { terminalClipboard(false) }) { Text("Copy") }
+                        TextButton(
+                            onClick = { terminalClipboard(true) },
+                            enabled = current?.running == true ||
+                                (viewing?.input == true && state.sharing.relay == RelayState.ONLINE),
+                        ) { Text("Paste") }
+                    }
+                    TextButton(onClick = toggleTerminalFullscreen) {
+                        Text(if (terminalFullscreen) "Exit fullscreen" else "Fullscreen")
+                    }
                 }
                 if (state.pane.offered)
                     FilterChip(
@@ -188,6 +214,11 @@ fun TerminalsScreen(
                     current.id in state.sharing.shares -> ScreenBadge("Shared", BadgeTone.GREEN)
                     else -> ScreenBadge("Private")
                 }
+                TerminalSettingsMenu(
+                    settingsOpen, { settingsOpen = it }, state.preferences.fontSize, viewing != null,
+                    onZoom = { onIntent(TerminalsIntent.Zoom(it)) },
+                    allowHd = allowHd, onAllowHd = onAllowHd, emulators = state.pane.offered,
+                )
                 if (current != null) {
                     if (current.running) {
                         val shared = current.id in state.sharing.shares
@@ -239,6 +270,34 @@ fun TerminalsScreen(
                 )
             }
             TerminalStatusLine(state, current, onIntent)
+            // Keep detached emulators reachable even after the last one closes the split.
+            // A disconnected screen has no native window until the source lists it again.
+            val screens = state.pane.items.associateBy { it.key }
+            val windows = state.pane.windows.mapNotNull { screens[it] }
+            if (windows.isNotEmpty()) {
+                Row(
+                    Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Text("Open windows", style = MaterialTheme.typography.labelLarge)
+                    windows.forEachIndexed { index, screen ->
+                        val label = "${index + 1} · ${screen.title.shortened()}" +
+                            (screen.owner?.let { " · ${it.shortened()}" } ?: "")
+                        AppOutlinedButton(
+                            onClick = { showEmulatorWindow(screen.key) },
+                            modifier = Modifier.testTag("show-window-${screen.key}"),
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                        ) { Text("Show $label") }
+                        TextButton(
+                            onClick = { onIntent(TerminalsIntent.AttachScreen(screen.key)) },
+                            modifier = Modifier.testTag("return-window-${screen.key}").semantics {
+                                contentDescription = "Return $label to the pane"
+                            },
+                        ) { Text("Back to pane") }
+                    }
+                }
+            }
             // Shown whichever terminal is open and whether or not the pane is: somebody else
             // looking at this computer's emulator is never something to find out later.
             if (state.pane.watched.isNotEmpty())
@@ -252,8 +311,19 @@ fun TerminalsScreen(
                     style = MaterialTheme.typography.bodySmall,
                 )
             val terminal: @Composable (Modifier) -> Unit = { modifier ->
-                // Keep the native terminal widget out of the password dialog's focus path.
+                // Swing draws above Compose popups. The desktop keeps the widget and shell alive.
                 if (prompt != null) Box(modifier)
+                else if (settingsOpen && (viewing != null || current != null))
+                    Box(
+                        modifier.background(Color(0xFF242532), RoundedCornerShape(14.dp)),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Text(
+                            "Close settings to return to the terminal.",
+                            Modifier.padding(16.dp),
+                            color = Color(0xFFE6E8F0),
+                        )
+                    }
                 else if (viewing != null)
                     TerminalFrame(modifier) {
                         androidx.compose.runtime.key(viewing.sourceDeviceId, viewing.id) {
@@ -323,6 +393,83 @@ fun TerminalsScreen(
                         }
                         emulator(Modifier.fillMaxWidth().weight(1f - share))
                     }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun TerminalSettingsMenu(
+    expanded: Boolean,
+    onExpanded: (Boolean) -> Unit,
+    size: Int,
+    remote: Boolean,
+    onZoom: (Int) -> Unit,
+    allowHd: Boolean,
+    onAllowHd: (Boolean) -> Unit,
+    emulators: Boolean,
+) {
+    Box {
+        IconButton(
+            onClick = { onExpanded(true) },
+            modifier = Modifier.size(34.dp).semantics { contentDescription = "Terminal settings" },
+        ) {
+            WorkspaceIcon(WorkspaceDestination.SETTINGS, LocalContentColor.current)
+        }
+        DropdownMenu(expanded = expanded, onDismissRequest = { onExpanded(false) }) {
+            Column(
+                Modifier.width(272.dp).padding(horizontal = 16.dp, vertical = 8.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                Text("Font size", style = MaterialTheme.typography.titleSmall)
+                Row(
+                    Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    FilledTonalIconButton(
+                        onClick = { onZoom(-1) },
+                        enabled = size > TERMINAL_FONT_MIN,
+                        modifier = Modifier.semantics { contentDescription = "Decrease font size" },
+                    ) { Text("−", fontSize = 20.sp) }
+                    Text("$size pt", style = MaterialTheme.typography.titleMedium)
+                    FilledTonalIconButton(
+                        onClick = { onZoom(1) },
+                        enabled = size < TERMINAL_FONT_MAX,
+                        modifier = Modifier.semantics { contentDescription = "Increase font size" },
+                    ) { Text("+", fontSize = 20.sp) }
+                }
+                Box(
+                    Modifier.fillMaxWidth().height(64.dp).background(Color(0xFF242532), RoundedCornerShape(8.dp)),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Text("Aa 0O 1l >_", fontFamily = FontFamily.Monospace, fontSize = size.sp, color = Color(0xFFE6E8F0))
+                }
+                Text(
+                    if (remote) "Remote text scales to fit the shared screen. This adjusts the size on this device."
+                    else "Applies to all terminals on this device.",
+                    style = MaterialTheme.typography.bodySmall,
+                )
+                if (emulators) {
+                    HorizontalDivider()
+                    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                        Text("Adaptive 1080p", Modifier.weight(1f), style = MaterialTheme.typography.titleSmall)
+                        Switch(
+                            checked = allowHd, onCheckedChange = onAllowHd,
+                            modifier = Modifier.semantics { contentDescription = "Adaptive 1080p for emulators" },
+                        )
+                    }
+                    Text(
+                        "Request sharper video for large emulator windows this session. Uses more CPU and bandwidth.",
+                        style = MaterialTheme.typography.bodySmall,
+                    )
+                }
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                    TextButton(onClick = { onZoom(0) }, enabled = size != TERMINAL_FONT_DEFAULT) {
+                        Text("Reset to $TERMINAL_FONT_DEFAULT pt")
+                    }
+                    TextButton(onClick = { onExpanded(false) }) { Text("Done") }
                 }
             }
         }

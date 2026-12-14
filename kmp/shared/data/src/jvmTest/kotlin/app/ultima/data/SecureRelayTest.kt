@@ -148,6 +148,31 @@ class SecureRelayTest {
     }
 
     @Test
+    fun onlyTheCurrentViewerCanRequestHdAndMissingProofUsesStandardQuality() {
+        source.outgoing(ScreenPublish("screen", "Pixel", 1080, 2400, listOf(one.id)))
+        fun ready(hd: Boolean): Exchange {
+            val attach = ScreenAttach(host.id, "screen", hd)
+            assertFalse(assertIs<ScreenAttach>(decodeTerminalFrame(attach.encode())).hd)
+            val offer = viewer.outgoing(attach).filterIsInstance<Exchange>().single()
+            val replies = mutableListOf<TerminalFrame>()
+            assertNull(source.incoming(offer, replies::add))
+            val answer = replies.single()
+            replies.clear()
+            viewer.incoming(answer, replies::add)
+            return assertIs<Exchange>(decodeTerminalFrame(replies.single().encode()))
+        }
+        val high = ready(true)
+        assertTrue(assertIs<ScreenViewerAttached>(source.incoming(high, ::deliverKey)).hd)
+        assertNull(source.receive(high))
+        val stale = ready(false).copy(qualityProof = high.qualityProof)
+        assertFalse(assertIs<ScreenViewerAttached>(source.incoming(stale, ::deliverKey)).hd)
+        val legacy = ready(true).copy(qualityProof = "")
+        assertFalse(assertIs<ScreenViewerAttached>(source.incoming(legacy, ::deliverKey)).hd)
+        assertNull(source.receive(ScreenViewerAttached("screen", one.id, true)))
+        assertNull(source.receive(ScreenAttach(host.id, "screen", true)))
+    }
+
+    @Test
     fun videoAuthenticatesSequenceAndKeyFrameFlagAndScreenInputIsOpaque() {
         source.outgoing(ScreenPublish("screen", "Pixel", 720, 1280, listOf(one.id), control = true))
         attach(one, screen = true)

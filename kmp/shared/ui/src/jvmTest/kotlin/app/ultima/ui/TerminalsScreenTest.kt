@@ -14,6 +14,76 @@ class TerminalsScreenTest {
         List(count) { TerminalSession("t${it + 1}", "Terminal ${it + 1}", 80, 24, it != 1) }
 
     @org.junit.Test(timeout = 30000)
+    fun toolbarTogglesFullscreenAndQualityButOnlyPastesWithWriteAccess() =
+        runDesktopComposeUiTest(width = 1400, height = 900) {
+            var full by mutableStateOf(false)
+            var hd by mutableStateOf(false)
+            val remote = RemoteTerminal("pc", "PC", "r1", "Shell", 120, 40)
+            var state by mutableStateOf(TerminalsState(sessions(1), "t1", pane = EmulatorPaneState(offered = true)))
+            val clipboard = mutableListOf<Boolean>()
+            setContent {
+                WorkspaceTheme {
+                    TerminalsScreen(
+                        state, {}, surface = { _, _ -> },
+                        terminalFullscreen = full, toggleTerminalFullscreen = { full = !full },
+                        terminalClipboard = { clipboard += it }, allowHd = hd, onAllowHd = { hd = it },
+                    )
+                }
+            }
+            onNodeWithText("Fullscreen").performClick()
+            onNodeWithText("Exit fullscreen").performClick()
+            onNodeWithText("Copy").performClick()
+            onNodeWithText("Paste").performClick()
+            assertEquals(listOf(false, true), clipboard)
+            state = state.copy(viewing = remote, sharing = TerminalSharingStatus(true, RelayState.ONLINE, remote = listOf(remote)))
+            onNodeWithText("Paste").assertIsNotEnabled()
+            onNodeWithText("Copy").assertIsEnabled()
+            state = state.copy(viewing = remote.copy(input = true))
+            onNodeWithText("Paste").assertIsEnabled()
+            state = state.copy(sharing = state.sharing.copy(relay = RelayState.OFFLINE))
+            onNodeWithText("Paste").assertIsNotEnabled()
+            onNodeWithContentDescription("Terminal settings").performClick()
+            onNodeWithContentDescription("Adaptive 1080p for emulators").assertIsOff().performClick().assertIsOn()
+        }
+
+    @org.junit.Test(timeout = 30000)
+    fun settingsAdjustTextOnThisDeviceEvenForViewOnlyRemoteSessions() =
+        runDesktopComposeUiTest(width = 1100, height = 750) {
+            val remote = RemoteTerminal("pc", "PC", "r1", "Shell", 120, 40)
+            var state by mutableStateOf(TerminalsState(sessions(1), "t1"))
+            val events = mutableListOf<TerminalsIntent>()
+            setContent {
+                WorkspaceTheme {
+                    TerminalsScreen(
+                        state, { events += it },
+                        surface = { _, _ -> Text("local shell") },
+                        remoteSurface = { _, _ -> Text("remote shell") },
+                    )
+                }
+            }
+            onNodeWithContentDescription("Terminal settings").performClick()
+            onNodeWithText("14 pt").assertExists()
+            onNodeWithText("Reset to 14 pt").assertIsNotEnabled()
+            onNodeWithContentDescription("Increase font size").performClick()
+            assertEquals(TerminalsIntent.Zoom(1), events.single())
+            state = state.copy(preferences = state.preferences.copy(fontSize = TERMINAL_FONT_MAX))
+            onNodeWithText("28 pt").assertExists()
+            onNodeWithContentDescription("Increase font size").assertIsNotEnabled()
+            onNodeWithText("Done").performClick()
+            onNodeWithText("local shell").assertExists()
+            state = state.copy(viewing = remote, preferences = state.preferences.copy(fontSize = TERMINAL_FONT_MIN))
+            onNodeWithContentDescription("Terminal settings").performClick()
+            onNodeWithContentDescription("Decrease font size").assertIsNotEnabled()
+            state = state.copy(preferences = state.preferences.copy(fontSize = 12))
+            onNodeWithContentDescription("Decrease font size").performClick()
+            assertEquals(TerminalsIntent.Zoom(-1), events.last())
+            onNodeWithText("Reset to 14 pt").performClick()
+            assertEquals(TerminalsIntent.Zoom(0), events.last())
+            onNodeWithText("Done").performClick()
+            onNodeWithText("remote shell").assertExists()
+        }
+
+    @org.junit.Test(timeout = 30000)
     fun navigationOpensTerminalsAndOnlyTheSelectedSessionIsShown() =
         runDesktopComposeUiTest(width = 1440, height = 1000) {
             var activity by mutableStateOf(ActivityState(loading = false))
@@ -544,6 +614,7 @@ class TerminalsScreenTest {
         runDesktopComposeUiTest(width = 1400, height = 900) {
             val tablet = DeviceScreen("emulator-5556", "Tablet", 2000, 1000, true)
             var state by mutableStateOf(TerminalsState(sessions(1), "t1", pane = pane(pixel, tablet)))
+            val raised = mutableListOf<String>()
             val events = mutableListOf<TerminalsIntent>()
             setContent {
                 WorkspaceTheme {
@@ -551,6 +622,7 @@ class TerminalsScreenTest {
                         state,
                         { events += it },
                         surface = { session, modifier -> Text("surface ${session.id}", modifier) },
+                        showEmulatorWindow = { raised += it },
                         emulatorPicture = { screen, modifier, _ -> Text("picture ${screen.key}", modifier) },
                     )
                 }
@@ -566,12 +638,61 @@ class TerminalsScreenTest {
             onNodeWithText("Show Pixel_10_Pro").assertDoesNotExist()
             onNodeWithText("picture emulator-5554").assertDoesNotExist()
 
+            onNodeWithTag("show-window-emulator-5554").performClick()
+            assertEquals(listOf("emulator-5554"), raised)
+            onNodeWithText("Open in a window").performClick()
+            assertEquals(TerminalsIntent.DetachScreen("emulator-5556"), events.last())
+
+            // Detaching the second closes the pane. Both windows remain reachable by key.
+            state = state.copy(pane = state.pane.copy(open = false, windows = listOf("emulator-5554", "emulator-5556")))
+            waitForIdle()
+            onNodeWithTag("emulator-pane").assertDoesNotExist()
+            onNodeWithTag("show-window-emulator-5556").performClick()
+            onNodeWithTag("show-window-emulator-5554").performClick()
+            assertEquals(listOf("emulator-5554", "emulator-5556", "emulator-5554"), raised)
+            onNodeWithTag("return-window-emulator-5554").performClick()
+            assertEquals(TerminalsIntent.AttachScreen("emulator-5554"), events.last())
+
             // Both in windows: the pane says where they are instead of that none is running.
-            state = state.copy(pane = state.pane.copy(windows = listOf("emulator-5554", "emulator-5556")))
+            state = state.copy(pane = state.pane.copy(open = true, windows = listOf("emulator-5554", "emulator-5556")))
             waitForIdle()
             onNodeWithText("Every emulator is in its own window.", substring = true).assertExists()
             onNodeWithText("Open in a window").assertDoesNotExist()
             onNodeWithText("No Android emulator is running", substring = true).assertDoesNotExist()
+        }
+
+    @org.junit.Test(timeout = 30000)
+    fun sameNamedRemoteWindowsAreAddressedIndividuallyWhenThePaneIsClosed() =
+        runDesktopComposeUiTest(width = 1150, height = 800) {
+            val first = RemoteScreen("pc", "PC", "emulator-5554", "Pixel", 1080, 2400, control = true)
+            val second = first.copy(id = "emulator-5556")
+            val keys = listOf(remoteKey(first), remoteKey(second))
+            var pane by mutableStateOf(
+                EmulatorPaneState(offered = true, remote = listOf(first, second), windows = keys)
+            )
+            val raised = mutableListOf<String>()
+            val events = mutableListOf<TerminalsIntent>()
+            setContent {
+                WorkspaceTheme {
+                    TerminalsScreen(
+                        TerminalsState(pane = pane), { events += it }, surface = { _, _ -> },
+                        showEmulatorWindow = { raised += it },
+                    )
+                }
+            }
+            onNodeWithText("Show 2 · Pixel · PC").performClick()
+            onNodeWithText("Show 1 · Pixel · PC").performClick()
+            assertEquals(keys.reversed(), raised)
+            onNodeWithTag("return-window-${keys.first()}").performClick()
+            assertEquals(TerminalsIntent.AttachScreen(keys.first()), events.single())
+            // The session keeps the keys through a disconnect but has no frames to focus.
+            pane = pane.copy(remote = emptyList())
+            waitForIdle()
+            onNodeWithText("Open windows").assertDoesNotExist()
+            pane = pane.copy(remote = listOf(second, first))
+            waitForIdle()
+            onNodeWithText("Show 1 · Pixel · PC").performClick()
+            assertEquals(keys.first(), raised.last())
         }
 
     @org.junit.Test(timeout = 30000)

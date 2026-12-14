@@ -38,6 +38,8 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.buffer
 import kotlinx.coroutines.flow.channelFlow
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.mapLatest
 import kotlinx.coroutines.flow.emptyFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
@@ -73,6 +75,7 @@ class DesktopScreenSharing(
     override val protocol = TERMINAL_PROTOCOL_SCREENS
 
     private class Viewer(val name: String, val since: Long) {
+        var hd = false
         var events = 0L
         var controlSince = 0L
         /** A touch this device began and has not ended. */
@@ -81,6 +84,7 @@ class DesktopScreenSharing(
 
     private class Offered(var screen: DeviceScreen, var recipients: List<String>, var control: Boolean) {
         val viewers = LinkedHashMap<String, Viewer>()
+        val hd = MutableStateFlow(false)
         var pump: Job? = null
     }
 
@@ -255,7 +259,7 @@ class DesktopScreenSharing(
             // nobody attaches again.
             for ((id, entry) in offered)
                 if (entry.viewers.isNotEmpty() && entry.pump?.isActive != true)
-                    entry.pump = host.io(id)?.let { io -> serving?.launch { pump(id, io, line) } }
+                    entry.pump = host.io(id)?.let { io -> serving?.launch { pump(id, io, line, entry.hd) } }
             announce()
         }
     }
@@ -281,6 +285,7 @@ class DesktopScreenSharing(
     /** One viewer stopped watching, for whatever reason. Gate held. */
     private suspend fun left(id: String, entry: Offered, viewer: String) {
         val state = entry.viewers.remove(viewer) ?: return
+        if (entry.viewers.isNotEmpty()) entry.hd.value = entry.viewers.values.any { it.hd }
         endControl(id, entry, viewer, state)
         unwritten += TerminalAuditEntry(TerminalAuditKind.SCREEN_WATCHED, state.since, now(), entry.screen.title, viewer, state.name)
         if (entry.viewers.isEmpty()) {
@@ -380,21 +385,29 @@ class DesktopScreenSharing(
             if (frame.viewerDeviceId !in entry.recipients) return@change
             if (frame.viewerDeviceId !in entry.viewers)
                 entry.viewers[frame.viewerDeviceId] = Viewer(names[frame.viewerDeviceId] ?: "A paired device", now())
+            entry.viewers.getValue(frame.viewerDeviceId).hd = frame.hd
+            entry.hd.value = entry.viewers.values.any { it.hd }
             announce()
             val io = host.io(frame.screenId) ?: return@change
             if (entry.pump?.isActive == true) io.requestKeyFrame()
             else {
                 val id = frame.screenId
-                entry.pump = serving?.launch { pump(id, io, line) }
+                entry.pump = serving?.launch { pump(id, io, line, entry.hd) }
             }
         }
     }
 
     /** Sends the recording while somebody watches. A frame that cannot go out means a new key frame. */
-    private suspend fun pump(id: String, io: DeviceScreenIo, line: RelayLine) {
+    @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
+    private suspend fun pump(id: String, io: DeviceScreenIo, line: RelayLine, quality: StateFlow<Boolean>) {
+        // Normal EOF must finish the pump so publication can restart it.
+        quality.mapLatest { hd -> sendRecording(id, io, line, hd) }.first()
+    }
+
+    private suspend fun sendRecording(id: String, io: DeviceScreenIo, line: RelayLine, hd: Boolean) {
         var skipping = false
         try {
-            io.video.collect { unit ->
+            io.videoAt(hd).collect { unit ->
                 if (unit.keyFrame) skipping = false
                 if (skipping) return@collect
                 // A frame the server would refuse is not sent; a key frame that large would be
@@ -404,7 +417,7 @@ class DesktopScreenSharing(
                 if (!sent) {
                     // What follows builds on this frame, so it is of no use to anybody.
                     skipping = true
-                    if (fits || !unit.keyFrame) io.requestKeyFrame()
+                    if (hd) io.videoCongested() else if (fits || !unit.keyFrame) io.requestKeyFrame()
                 }
             }
         } catch (cancelled: CancellationException) {
@@ -459,7 +472,9 @@ class DesktopScreenSharing(
 
             override val frames: Flow<ScreenPicture> = emptyFlow()
 
-            override val video: Flow<ScreenVideoUnit> =
+            override val video: Flow<ScreenVideoUnit> get() = videoAt(false)
+
+            override fun videoAt(hd: Boolean): Flow<ScreenVideoUnit> =
                 channelFlow {
                         val watch = Watch(key, this)
                         val listed =
@@ -470,7 +485,7 @@ class DesktopScreenSharing(
                                     return@change false
                                 watches.getOrPut(key) { mutableSetOf() } += watch
                                 // Also when somebody watches it already: the newcomer needs a key frame.
-                                line?.control(ScreenAttach(key.sourceDeviceId, key.screenId))
+                                line?.control(ScreenAttach(key.sourceDeviceId, key.screenId, hd))
                                 true
                             }
                         if (!listed) return@channelFlow

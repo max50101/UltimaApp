@@ -7,6 +7,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.awt.SwingPanel
@@ -31,6 +32,10 @@ internal class TerminalWidgets {
         open.keys.filter { it !in keys }.forEach { open.remove(it)?.dispose() }
     }
 
+    fun clipboard(key: String, paste: Boolean) {
+        open[key]?.clipboard(paste)
+    }
+
     fun disposeAll() = retain(emptySet())
 }
 
@@ -47,7 +52,8 @@ internal fun TerminalSurface(
     onCommand: (TerminalCommand) -> Unit,
 ) {
     if (terminal == null) return
-    LaunchedEffect(terminal) { terminal.commands.collect { onCommand(it) } }
+    val currentCommand = rememberUpdatedState(onCommand)
+    LaunchedEffect(terminal) { terminal.commands.collect { currentCommand.value(it) } }
     if (covered)
         Box(
             modifier.background(MaterialTheme.colorScheme.surfaceVariant),

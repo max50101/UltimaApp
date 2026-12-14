@@ -56,7 +56,12 @@ class PtyTerminalHost(
                 }
             val process =
                 PtyProcessBuilder(command.toTypedArray())
-                    .setEnvironment(System.getenv() + ("TERM" to "xterm-256color"))
+                    // The launcher may suppress its own colours. The interactive PTY and
+                    // remote viewer both support indexed and full RGB escape sequences.
+                    .setEnvironment(
+                        (System.getenv() - "NO_COLOR") +
+                            mapOf("TERM" to "xterm-256color", "COLORTERM" to "truecolor")
+                    )
                     .setDirectory(directory)
                     .setInitialColumns(80)
                     .setInitialRows(24)

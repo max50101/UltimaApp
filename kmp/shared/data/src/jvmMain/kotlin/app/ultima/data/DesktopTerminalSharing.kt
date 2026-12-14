@@ -234,6 +234,7 @@ class DesktopTerminalSharing(
         startGate.withLock {
             val policy = startPolicy ?: return
             if (!access.enabled) return
+            if (gate.withLock { devices.none { it.id == frame.viewerDeviceId && !it.revoked } }) return
             channel.receive(frame) { viewer, password, created ->
                 val at = System.nanoTime()
                 val previous = lastStart[viewer]
@@ -266,7 +267,7 @@ class DesktopTerminalSharing(
         currentCoroutineContext().ensureActive()
         if (host.sessions.value.size >= TERMINAL_SESSION_LIMIT) return "limit"
         if (!current() || !identity.active() || viewer !in identity.peers || startAccess?.enabled != true) return "not_allowed"
-        val name = gate.withLock { devices.find { it.id == viewer && !it.revoked }?.name } ?: viewer
+        val name = sync.pairedDevices().find { it.id == viewer && !it.revoked }?.name ?: return "not_allowed"
         // Finish bookkeeping even if the socket closes while the process is being created.
         val job = currentCoroutineContext().job
         return withContext(NonCancellable) {
@@ -277,6 +278,7 @@ class DesktopTerminalSharing(
                 gate.withLock {
                     val session = host.sessions.value.find { it.id == id && it.running } ?: return@withLock "busy"
                     if (!current() || !job.isActive || !identity.active() || streamIdentity !== identity) return@withLock "not_allowed"
+                    if (devices.none { it.id == viewer && !it.revoked }) return@withLock "not_allowed"
                     val at = now()
                     audit?.record(TerminalAuditEntry(TerminalAuditKind.STARTED_REMOTELY, at, at, session.label, viewer, name))
                     if (!current() || !job.isActive || !identity.active()) return@withLock "not_allowed"

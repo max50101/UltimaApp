@@ -8,6 +8,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 
@@ -31,6 +32,25 @@ class PtyTerminalHostTest {
         fun text() = synchronized(bytes) { bytes.toString(Charsets.UTF_8) }
 
         override fun close() = job.cancel()
+    }
+
+    @Test
+    fun interactiveShellAdvertisesTrueColorAndTheRemoteCopyRetainsRgb() = runBlocking {
+        try {
+            val io = assertNotNull(host.io(host.start()))
+            Capture(this, io).use { local ->
+                io.input(
+                    ("printf 'caps:%s:%s:%s\\n' \"\$TERM\" \"\$COLORTERM\" \"\${NO_COLOR-unset}\"\n" +
+                        "printf '\\033[38;2;80;170;235mcolored-output\\033[0m\\n'\n").toByteArray()
+                )
+                waitFor(local::text, "caps:xterm-256color:truecolor:unset")
+                waitFor(local::text, "\u001b[38;2;80;170;235mcolored-output")
+                val copy = io.screenThenOutput(100_000).first()
+                assertContains(copy.decodeToString(), "38;2;80;170;235mcolored-output")
+            }
+        } finally {
+            host.closeAll()
+        }
     }
 
     @Test

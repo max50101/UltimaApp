@@ -1,6 +1,7 @@
 package app.ultima.desktop
 
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
@@ -21,6 +22,7 @@ import app.ultima.ui.EmulatorPicture
 import app.ultima.ui.EmulatorWindowContent
 import app.ultima.ui.WorkspaceTheme
 import java.awt.Dimension
+import java.awt.Frame
 import java.awt.GraphicsConfiguration
 import java.awt.GraphicsEnvironment
 import java.awt.Rectangle
@@ -43,6 +45,37 @@ internal class EmulatorWindowPlace(val window: WindowState, onTop: Boolean = fal
     fun aboveMain(mainOverlay: Boolean) = top && !mainOverlay
 }
 
+/** Native frames of one workspace, accessed only on the Swing event thread. */
+internal class EmulatorWindows {
+    private val frames = mutableMapOf<String, Frame>()
+
+    fun register(key: String, frame: Frame) {
+        frames[key] = frame
+    }
+
+    fun unregister(key: String, frame: Frame) {
+        frames.remove(key, frame)
+    }
+
+    fun show(key: String) {
+        val frame = frames[key] ?: return
+        frame.extendedState = frame.extendedState and Frame.ICONIFIED.inv()
+        frame.toFront()
+        frame.requestFocus()
+    }
+
+    // Clicking the main window to detach another emulator can bury all the earlier ones.
+    // Bring them forward together, leaving deliberately minimized windows alone.
+    fun opened(key: String, frame: Frame) {
+        if (frames[key] !== frame || frames.size < 2) return
+        for (other in frames.values) {
+            if (other !== frame && other.isShowing && other.extendedState and Frame.ICONIFIED == 0)
+                other.toFront()
+        }
+        frame.toFront()
+    }
+}
+
 /**
  * An emulator in a window of its own (ADR-040). The operating system moves and resizes it; the
  * close button dismisses the window. Only “Back to the pane” explicitly opens the pane.
@@ -52,6 +85,7 @@ internal fun EmulatorWindow(
     screen: PaneScreen,
     place: EmulatorWindowPlace,
     icon: Painter?,
+    windows: EmulatorWindows,
     mainOverlay: Boolean,
     onBounds: (EmulatorWindowBounds) -> Unit,
     picture: EmulatorPicture,
@@ -76,6 +110,14 @@ internal fun EmulatorWindow(
         icon = icon,
         alwaysOnTop = place.aboveMain(mainOverlay),
     ) {
+        DisposableEffect(windows, screen.key, window) {
+            val frame = window
+            windows.register(screen.key, frame)
+            onDispose { windows.unregister(screen.key, frame) }
+        }
+        LaunchedEffect(window) {
+            if (!mainOverlay) windows.opened(screen.key, window)
+        }
         SideEffect { window.minimumSize = Dimension(EMULATOR_WINDOW_MIN_WIDTH, EMULATOR_WINDOW_MIN_HEIGHT) }
         WorkspaceTheme {
             EmulatorWindowContent(screen, picture, place.top, onEvent, { place.top = it }, onAttach)
