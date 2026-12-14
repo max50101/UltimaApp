@@ -10,8 +10,8 @@ An emulator that is not fixed beside the terminal: it can be moved, made larger 
 
 - The pane's header gets a button "Open in a window" for the emulator it shows. The emulator leaves the pane and appears in a window of its own.
 - The window is an ordinary window of the operating system: moved and resized as any other, also onto a second display. The picture keeps its shape and fills the window as far as the shape allows.
-- The window has six keys (Back, Home, Recents, Power and both volume keys; the pane itself has only the first three), takes taps, drags, the wheel and typing, and has two buttons of its own: "Keep on top" and "Back to the pane". Closing the window is the same as "Back to the pane".
-- Every emulator can have its window, of this computer or of another device, so two emulators of the PC are two windows on the Mac. The pane keeps showing whichever emulators are not in a window, and says so when all are.
+- The window has six keys (Back, Home, Recents, Power and both volume keys; the pane itself has only the first three), takes taps, drags, the wheel and typing, and has two buttons of its own: "Keep on top" and "Back to the pane". Closing the window returns the emulator to the list without opening a closed pane. "Back to the pane" opens the pane and selects the emulator.
+- Every emulator can have its window, of this computer or of another device, so two emulators of the PC are two windows on the Mac. Detaching the last emulator collapses the pane. Manually opening it again shows where the windows went.
 - The title names the emulator and, for another device's, the device.
 - All windows close with the main window, when the workspace is locked or left, and when the emulator stops or is withdrawn.
 
@@ -39,7 +39,7 @@ The wire, the server, the two permissions of ADR-039 and the limits (two screens
 ### Application (`kmp/apps/desktop`)
 
 - `DesktopApplication.kt`: inside the same `application` scope, after the main `Window`, one `Window` per key in `windows`, keyed by the screen key. `onCloseRequest` sends `AttachScreen`. `alwaysOnTop` from the window's own state.
-- First size: the screen's shape at 80 % of the display's usable height, placed beside the main window. The size and place are remembered per screen for as long as the application runs.
+- First size: the screen's shape at 80 % of the display's usable height, placed beside the main window. Size and position persist in local workspace settings. On opening a window, placement considers already visible siblings and minimizes overlap if space is tight.
 - Each window gets its picture from `session.emulatorSource(key)`, as the pane does, so a window has its own decoder.
 
 ### Storage
@@ -99,6 +99,10 @@ Commit `e8727f0` on the same branch. The review found nothing high; fixed:
 Left as it is: a window kept on top can cover the "Close Ultima?" dialog of the main window (a small fix exists: drop "on top" while such a dialog is open). A narrow ordering problem when the listing stops matters only once step 3 restores windows at start; step 3 must not drop windows while the first list is still being read.
 
 Tests after the fixes: `TerminalsPresenterTest` 18 of 18, `./release-checks.sh clients` passes.
+
+## Split and window placement update (2026-12-14)
+
+The native terminal stays in the same Compose slot across side, stacked and closed layouts. The remote terminal refits the existing grid when space returns. Moving the last emulator out releases the split. The native close button leaves a closed pane closed, superseding the earlier close behavior. On a maximized desktop, the first new window favors the left edge while another emulator is still in the side pane. New and restored windows consider other visible emulators before choosing a position.
 
 ## Window restoration and recording measurements (2026-12-14)
 

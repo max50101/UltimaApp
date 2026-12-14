@@ -9,6 +9,45 @@ import kotlin.test.*
 @OptIn(ExperimentalTestApi::class)
 class SettingsScreenTest {
     @org.junit.Test(timeout = 30000)
+    fun privacyUsesLivePermissionsAndRespectsHiddenTerminals() =
+        runDesktopComposeUiTest(width = 1440, height = 1100) {
+            var activity by mutableStateOf(ActivityState(loading = false, destination = WorkspaceDestination.SETTINGS))
+            var terminals by mutableStateOf(
+                TerminalsState(pane = EmulatorPaneState(offered = true, sharing = true))
+            )
+            val events = mutableListOf<TerminalsIntent>()
+            setContent {
+                DesktopWorkspaceScreen(
+                    TaskBoardState(loading = false), activity, {}, {},
+                    terminals = terminals, onTerminals = { events += it },
+                )
+            }
+            onNodeWithTag("settings-PRIVACY").performClick()
+            onNodeWithTag("terminals-type-new").assertIsNotEnabled()
+            onNodeWithTag("terminals-start-new").assertIsNotEnabled()
+            onNodeWithTag("terminals-share-new").performScrollTo().assertIsOff().performClick()
+            assertEquals(TerminalsIntent.ShareNew(true), events.single())
+            terminals = terminals.copy(preferences = terminals.preferences.copy(shareNew = true, typeNew = true))
+            onNodeWithTag("terminals-type-new").assertIsOn()
+            onNodeWithTag("terminals-start-new").performScrollTo().assertIsEnabled().performClick()
+            assertEquals(TerminalsIntent.StartNew(true), events.last())
+            onNodeWithTag("emulator-control").assertIsNotEnabled()
+            onNodeWithTag("emulator-offer").performScrollTo().performClick()
+            assertEquals(TerminalsIntent.OfferScreens(true), events.last())
+            terminals = terminals.copy(pane = terminals.pane.copy(offer = true))
+            onNodeWithTag("emulator-control").performScrollTo().performClick()
+            assertEquals(TerminalsIntent.ControlScreens(true), events.last())
+            onNodeWithTag("settings-FEATURES").performScrollTo().performClick()
+            onNodeWithTag("terminals-share-new").assertIsOn()
+            onNodeWithTag("emulator-offer").assertIsOn()
+            activity = activity.copy(hidden = setOf(WorkspaceDestination.TERMINALS))
+            onNodeWithTag("settings-PRIVACY").performScrollTo().performClick()
+            onNodeWithTag("terminals-share-new").assertDoesNotExist()
+            onNodeWithTag("emulator-offer").assertDoesNotExist()
+            onNodeWithText("Show Terminals in Features", substring = true).assertExists()
+        }
+
+    @org.junit.Test(timeout = 30000)
     fun featureSwitchesRemoveDestinationsFromTheMenuAndShowAllRestoresThem() =
         runDesktopComposeUiTest(width = 1440, height = 1100) {
             var activity by
@@ -92,7 +131,8 @@ class SettingsScreenTest {
             onNodeWithText("No matching settings.").assertExists()
             onNodeWithText("Search settings").performTextClearance()
             onNodeWithTag("settings-PRIVACY").performClick()
-            onNodeWithText("View only").assertExists()
+            onNodeWithText("View only").assertDoesNotExist()
+            onNodeWithTag("terminals-share-new").assertIsOff()
             onNodeWithTag("settings-APPEARANCE").performClick()
             onNodeWithText("Light").assertExists()
         }

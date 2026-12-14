@@ -917,11 +917,16 @@ class TerminalsPresenterTest {
         presenter.handle(TerminalsIntent.Pane(true))
         withTimeout(5_000) { presenter.state.first { it.pane.shown?.key == "emulator-5554" } }
 
-        // The user closes a window while the pane is closed: the pane opens and shows that
+        // The user selects Back to the pane while it is closed: the pane opens and shows that
         // emulator, whatever it showed before, so it never just vanishes.
         presenter.handle(TerminalsIntent.DetachScreen("emulator-5554"))
         assertEquals("emulator-5556", pane().selected)
-        presenter.handle(TerminalsIntent.Pane(false))
+        assertTrue(pane().open)
+        presenter.handle(TerminalsIntent.DetachScreen("emulator-5556"))
+        assertFalse(pane().open)
+        assertEquals(listOf("emulator-5554", "emulator-5556"), pane().windows)
+        presenter.handle(TerminalsIntent.AttachScreen("emulator-5556", show = false))
+        assertFalse(pane().open)
         presenter.handle(TerminalsIntent.AttachScreen("emulator-5554"))
         assertTrue(pane().open && pane().windows.isEmpty())
         assertEquals("Pixel 5554", pane().shown?.title)

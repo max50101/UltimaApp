@@ -45,7 +45,7 @@ internal class EmulatorWindowPlace(val window: WindowState, onTop: Boolean = fal
 
 /**
  * An emulator in a window of its own (ADR-040). The operating system moves and resizes it; the
- * content is the shared one, and closing the window puts the emulator back into the pane.
+ * close button dismisses the window. Only “Back to the pane” explicitly opens the pane.
  */
 @Composable
 internal fun EmulatorWindow(
@@ -57,6 +57,7 @@ internal fun EmulatorWindow(
     picture: EmulatorPicture,
     onEvent: (ScreenInput) -> Unit,
     onAttach: () -> Unit,
+    onClose: () -> Unit,
 ) {
     LaunchedEffect(place) {
         var last: EmulatorWindowBounds? = null
@@ -68,7 +69,7 @@ internal fun EmulatorWindow(
         }
     }
     Window(
-        onCloseRequest = onAttach,
+        onCloseRequest = onClose,
         state = place.window,
         // Another device's emulator is named with its device.
         title = screen.owner?.let { "${screen.title} · $it" } ?: screen.title,
@@ -82,41 +83,36 @@ internal fun EmulatorWindow(
     }
 }
 
-/**
- * The first place of a window: the emulator's shape at about four fifths of the usable height of
- * the display the main window is on, beside the main window where there is room. [index] moves
- * each further window a little, so two never open exactly on top of each other.
- */
+/** Restore placement when possible, otherwise start beside the main window. */
 internal fun emulatorWindowPlace(
     screen: PaneScreen,
     main: WindowState,
-    index: Int,
     saved: EmulatorWindowBounds?,
+    occupied: List<EmulatorWindowBounds>,
+    keepRightClear: Boolean,
 ): EmulatorWindowPlace {
     val position = main.position
     val environment = GraphicsEnvironment.getLocalGraphicsEnvironment()
     val displays = environment.screenDevices.map { usableDisplay(it.defaultConfiguration) }
     val usable = displays.find { position.isSpecified && it.contains(position.x.value.toInt(), position.y.value.toInt()) }
         ?: usableDisplay(environment.defaultScreenDevice.defaultConfiguration)
-    if (saved != null) {
-        val bounds = fitEmulatorWindow(saved, displays, usable)
-        return EmulatorWindowPlace(
-            WindowState(position = WindowPosition(bounds.x.dp, bounds.y.dp), size = DpSize(bounds.width.dp, bounds.height.dp)),
-            bounds.onTop,
+    val preferred = saved ?: run {
+        val (width, height) = emulatorWindowSize(screen.width, screen.height, usable.width, usable.height)
+        val right = if (position.isSpecified) position.x.value.toInt() + main.size.width.value.toInt()
+            else usable.x + usable.width - width
+        EmulatorWindowBounds(
+            // A maximized main window leaves no space on its right. Keep the second
+            // emulator and its detach button accessible in the side pane.
+            if (keepRightClear && right + width > usable.x + usable.width) usable.x
+            else right.coerceAtMost(usable.x + usable.width - width),
+            usable.y + (usable.height - height) / 2, width, height, false,
         )
     }
-    val (width, height) = emulatorWindowSize(screen.width, screen.height, usable.width, usable.height)
-    val place =
-        if (!position.isSpecified) WindowPosition.PlatformDefault
-        else {
-            val step = index * 32
-            val right = position.x.value.toInt() + main.size.width.value.toInt()
-            WindowPosition(
-                (right + step).coerceAtMost(usable.x + usable.width - width).coerceAtLeast(usable.x).dp,
-                (usable.y + (usable.height - height) / 2 + step).coerceAtMost(usable.y + usable.height - height).coerceAtLeast(usable.y).dp,
-            )
-        }
-    return EmulatorWindowPlace(WindowState(position = place, size = DpSize(width.dp, height.dp)))
+    val bounds = fitEmulatorWindow(preferred, displays, usable, occupied)
+    return EmulatorWindowPlace(
+        WindowState(position = WindowPosition(bounds.x.dp, bounds.y.dp), size = DpSize(bounds.width.dp, bounds.height.dp)),
+        bounds.onTop,
+    )
 }
 
 /** Prefer the screen containing most of the window, or the main window's display if it disappeared. */
@@ -124,6 +120,7 @@ internal fun fitEmulatorWindow(
     saved: EmulatorWindowBounds,
     displays: List<Rectangle>,
     fallback: Rectangle,
+    occupied: List<EmulatorWindowBounds> = emptyList(),
 ): EmulatorWindowBounds {
     val frame = Rectangle(saved.x, saved.y, saved.width, saved.height)
     val display = displays.filter { it.intersects(frame) }
@@ -131,12 +128,37 @@ internal fun fitEmulatorWindow(
         ?: fallback
     val width = saved.width.coerceAtLeast(EMULATOR_WINDOW_MIN_WIDTH).coerceAtMost(display.width)
     val height = saved.height.coerceAtLeast(EMULATOR_WINDOW_MIN_HEIGHT).coerceAtMost(display.height)
-    return saved.copy(
+    val fitted = saved.copy(
         x = saved.x.coerceIn(display.x, display.x + display.width - width),
         y = saved.y.coerceIn(display.y, display.y + display.height - height),
         width = width,
         height = height,
     )
+    val others = occupied.map { Rectangle(it.x, it.y, it.width, it.height) }.filter { display.intersects(it) }
+    if (others.isEmpty()) return fitted
+
+    // Clamping two staggered windows against the right edge used to stack them almost exactly.
+    // Consider both sides of each sibling and the display edges, including negative monitor origins.
+    val right = display.x + display.width - width
+    val bottom = display.y + display.height - height
+    val xs = mutableSetOf(fitted.x, display.x, right)
+    val ys = mutableSetOf(fitted.y, display.y, bottom)
+    for (other in others) {
+        xs += (other.x - width).coerceIn(display.x, right)
+        xs += (other.x + other.width).coerceIn(display.x, right)
+        ys += (other.y - height).coerceIn(display.y, bottom)
+        ys += (other.y + other.height).coerceIn(display.y, bottom)
+    }
+    val candidates = xs.flatMap { x -> ys.map { y -> Rectangle(x, y, width, height) } }
+    val best = candidates.minWith(
+        compareBy<Rectangle> { candidate ->
+            others.sumOf { other ->
+                val part = candidate.intersection(other)
+                if (part.isEmpty) 0L else part.width.toLong() * part.height
+            }
+        }.thenBy { it.location.distance(fitted.x.toDouble(), fitted.y.toDouble()) }
+    )
+    return fitted.copy(x = best.x, y = best.y)
 }
 
 private fun usableDisplay(configuration: GraphicsConfiguration): Rectangle {

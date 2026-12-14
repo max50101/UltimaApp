@@ -73,9 +73,10 @@ internal fun EmulatorPane(
     ) {
         Column(Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
             val shown = pane.shown
-            Row(
+            FlowRow(
                 Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
+                itemVerticalAlignment = Alignment.CenterVertically,
+                verticalArrangement = Arrangement.spacedBy(4.dp),
                 horizontalArrangement = Arrangement.spacedBy(6.dp),
             ) {
                 Text(
@@ -136,7 +137,7 @@ internal fun EmulatorPane(
                     )
                 pane.windows.isNotEmpty() && pane.inPane.isEmpty() ->
                     Text(
-                        "Every emulator is in its own window. Close a window to bring its emulator back here.",
+                        "Every emulator is in its own window. Choose “Back to the pane” in a window to show it here.",
                         Modifier.semantics { liveRegion = LiveRegionMode.Polite },
                         color = WorkspaceStyle.muted,
                         style = MaterialTheme.typography.bodySmall,

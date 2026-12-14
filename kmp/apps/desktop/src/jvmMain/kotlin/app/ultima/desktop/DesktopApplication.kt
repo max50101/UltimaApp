@@ -9,6 +9,7 @@ import androidx.compose.ui.graphics.toComposeImageBitmap
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Window
 import androidx.compose.ui.window.rememberWindowState
+import app.ultima.domain.EmulatorWindowBounds
 import app.ultima.domain.ReminderStatus
 import app.ultima.domain.TransferPhase
 import app.ultima.platform.desktop.TerminalCommand
@@ -17,6 +18,7 @@ import app.ultima.platform.desktop.chooseTransferFile
 import app.ultima.platform.desktop.chooseWorkspaceDirectory
 import app.ultima.presentation.FileIntent
 import app.ultima.presentation.InboxIntent
+import app.ultima.presentation.PaneLayout
 import app.ultima.presentation.TerminalsIntent
 import app.ultima.presentation.WorkspaceDestination
 import app.ultima.ui.DesktopWorkspaceScreen
@@ -230,7 +232,7 @@ internal fun DesktopApplication(controller: DesktopController, exit: () -> Unit)
                                     TerminalSurface(
                                         widgets.get(terminal.id) {
                                             session.terminalIo(terminal.id)?.let {
-                                                TerminalComponent(it, font = terminalFont)
+                                                TerminalComponent(it, font = terminalFont, initialGrid = terminal.cols to terminal.rows)
                                             }
                                         },
                                         terminalCovered,
@@ -255,6 +257,7 @@ internal fun DesktopApplication(controller: DesktopController, exit: () -> Unit)
                                                     .map { it.cols to it.rows }
                                                     .distinctUntilChanged(),
                                                 terminalFont,
+                                                initialGrid = remote.cols to remote.rows,
                                             )
                                         },
                                         terminalCovered,
@@ -296,13 +299,21 @@ internal fun DesktopApplication(controller: DesktopController, exit: () -> Unit)
             val current = controller.state.value
             if (current.session === session && !current.locked) controller.sendTerminals(intent)
         }
-        pane.windows.forEachIndexed { index, screenKey ->
+        // Include windows created during this same composition, before their first bounds event.
+        val occupied = mutableListOf<EmulatorWindowBounds>()
+        pane.windows.forEach { screenKey ->
             val screen = pane.items.find { it.key == screenKey }
-            if (screen != null)
-                key(session, screenKey) {
-                    val place = remember {
-                        emulatorWindowPlace(screen, mainWindow, index, pane.windowBounds[screenKey])
+            if (screen != null) {
+                val place = key(session, screenKey) {
+                    remember {
+                        emulatorWindowPlace(
+                            screen, mainWindow, pane.windowBounds[screenKey], occupied,
+                            keepRightClear = pane.open && pane.layout == PaneLayout.SIDE && pane.shown != null,
+                        )
                     }
+                }
+                place.bounds(pane.windowBounds[screenKey])?.let { occupied.add(it) }
+                key(session, screenKey) {
                     EmulatorWindow(
                         screen,
                         place,
@@ -314,8 +325,10 @@ internal fun DesktopApplication(controller: DesktopController, exit: () -> Unit)
                         onBounds = { send(TerminalsIntent.WindowBounds(screenKey, it)) },
                         onEvent = { send(TerminalsIntent.ScreenEvent(it, screenKey)) },
                         onAttach = { send(TerminalsIntent.AttachScreen(screenKey)) },
+                        onClose = { send(TerminalsIntent.AttachScreen(screenKey, show = false)) },
                     )
                 }
+            }
         }
     }
 }

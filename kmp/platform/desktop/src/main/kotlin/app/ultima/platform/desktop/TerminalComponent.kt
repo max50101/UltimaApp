@@ -1,6 +1,11 @@
 package app.ultima.platform.desktop
 
+import app.ultima.domain.TERMINAL_FONT_DEFAULT
+import app.ultima.domain.TERMINAL_FONT_MAX
+import app.ultima.domain.TERMINAL_FONT_MIN
 import app.ultima.domain.TerminalIo
+import com.jediterm.core.Color
+import com.jediterm.terminal.emulator.ColorPalette
 import com.jediterm.core.util.TermSize
 import com.jediterm.terminal.TerminalColor
 import com.jediterm.terminal.TerminalStarter
@@ -69,11 +74,13 @@ class TerminalComponent(
     /**
      * For a terminal watched from another device: the columns and rows of its source. The widget
      * then shows exactly that grid, so lines wrap and full-screen programs look as they do there.
-     * The font shrinks to fit the available area down to [MIN_FONT]; below that the area scrolls.
+     * At normal zoom the font shrinks to [MIN_FIT_FONT] before scrolling. Larger text takes priority over fitting.
      */
     grid: Flow<Pair<Int, Int>>? = null,
-    /** Font size in points chosen on this device; for a watched terminal the largest size used. */
+    /** Font size in points chosen on this device; shared by local and watched terminals. */
     font: Flow<Int>? = null,
+    /** Output can arrive before Swing layout or the first size event. Parse it at the known PTY size. */
+    initialGrid: Pair<Int, Int> = 80 to 24,
 ) {
     private val issued = MutableSharedFlow<TerminalCommand>(extraBufferCapacity = 8)
 
@@ -87,7 +94,8 @@ class TerminalComponent(
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val connector = Connector(io)
     private val settings = DarkSettings()
-    @Volatile private var fixed: TermSize? = null
+    private val initial = TermSize(initialGrid.first, initialGrid.second)
+    @Volatile private var fixed: TermSize? = initial.takeIf { grid != null }
     @Volatile private var base = BASE_FONT
     private val widget = Widget()
     private val scroller =
@@ -107,7 +115,7 @@ class TerminalComponent(
         get() = scroller ?: widget
 
     /** The widget with a panel that can be held to a given grid instead of its pixel size. */
-    private inner class Widget : JediTermWidget(80, 24, settings) {
+    private inner class Widget : JediTermWidget(initial.columns, initial.rows, settings) {
         override fun createTerminalPanel(
             settingsProvider: SettingsProvider,
             styleState: StyleState,
@@ -135,25 +143,32 @@ class TerminalComponent(
         fun refit(): Dimension
     }
 
-    /** Largest font, down to [MIN_FONT], at which the fixed grid fits the visible area. */
+    /** Keep the source grid intact. An explicit zoom above normal must work even in a small viewport. */
     private fun fit() {
         val size = fixed ?: return
         val pane = scroller ?: return
         val panel = widget.terminalPanel as Refit
         val bar = pane.verticalScrollBar.preferredSize.width
-        var font = base
-        while (true) {
-            settings.fontSize = font
+        fun measure(font: Int): Dimension {
+            settings.fontSize = font.toFloat()
             val cell = panel.refit()
-            val wanted =
-                Dimension(size.columns * cell.width + bar + 2 * EDGE, size.rows * cell.height + 2 * EDGE)
-            if (font <= MIN_FONT || (wanted.width <= pane.width && wanted.height <= pane.height)) {
-                widget.preferredSize = wanted
-                break
-            }
-            font -= 1f
+            return Dimension(size.columns * cell.width + bar + 2 * EDGE, size.rows * cell.height + 2 * EDGE)
         }
+
+        // Recompute from the available area in both directions. A small remote PTY can use
+        // the space recovered from the emulator without changing the source's row wrapping.
+        var low = MIN_FIT_FONT
+        var high = MAX_FIT_FONT
+        while (low < high) {
+            val mid = (low + high + 1) / 2
+            val wanted = measure(mid)
+            if (wanted.width <= pane.width && wanted.height <= pane.height) low = mid
+            else high = mid - 1
+        }
+        val zoom = base.toInt() - TERMINAL_FONT_DEFAULT
+        widget.preferredSize = measure((low + zoom).coerceIn(TERMINAL_FONT_MIN, TERMINAL_FONT_MAX))
         pane.viewport.revalidate()
+        pane.viewport.repaint()
     }
 
     init {
@@ -290,15 +305,30 @@ class TerminalComponent(
 
         override fun getTerminalFontSize() = fontSize
 
+        override fun getTerminalColorPalette() = DarkPalette
+
         override fun getDefaultBackground() = TerminalColor.rgb(0x24, 0x25, 0x32)
 
         override fun getDefaultForeground() = TerminalColor.rgb(0xE6, 0xE8, 0xF0)
     }
 
+    /** Higher contrast for ANSI status lines and diffs on the dark surface. RGB and 256-colour
+     * escapes outside the basic sixteen are resolved directly by JediTerm. */
+    private object DarkPalette : ColorPalette() {
+        private val colors = listOf(
+            0x14151D, 0xFF828D, 0x80D5A1, 0xEAC779, 0x86B8FF, 0xD5A4FA, 0x77D4DA, 0xDFE2ED,
+            0xA1A7BB, 0xFFA8AE, 0xA3E9B8, 0xFFE19C, 0xAECFFF, 0xE6C3FF, 0xA0EBEE, 0xFFFFFF,
+        ).map { Color(it) }
+
+        override fun getForegroundByColorIndex(colorIndex: Int) = colors[colorIndex]
+        override fun getBackgroundByColorIndex(colorIndex: Int) = colors[colorIndex]
+    }
+
     private companion object {
         val END = ByteArray(0)
-        const val BASE_FONT = 14f
-        const val MIN_FONT = 8f
+        const val BASE_FONT = TERMINAL_FONT_DEFAULT * 1f
+        const val MIN_FIT_FONT = 11
+        const val MAX_FIT_FONT = 22
         const val EDGE = 6
     }
 }

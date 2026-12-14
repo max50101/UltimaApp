@@ -44,6 +44,21 @@ class EmulatorWindowTest {
     }
 
     @Test
+    fun twoEmulatorsAtTheSameEdgeGetSeparateWindowsEvenAfterRestore() {
+        val display = Rectangle(0, 25, 1440, 850)
+        val first = EmulatorWindowBounds(1090, 80, 350, 720, true)
+        val second = fitEmulatorWindow(first.copy(y = 112), listOf(display), display, listOf(first))
+        assertEquals(first.copy(x = 740, y = 112), second)
+        assertEquals(second, fitEmulatorWindow(second, listOf(display), display, listOf(first)))
+        val left = Rectangle(-1440, 0, 1440, 900)
+        val saved = first.copy(x = -350)
+        assertEquals(saved.copy(x = -700), fitEmulatorWindow(saved, listOf(left, display), display, listOf(saved)))
+        // Two landscape windows can fit above one another instead.
+        val wide = first.copy(x = 0, y = 25, width = 900, height = 400)
+        assertEquals(wide.copy(y = 425), fitEmulatorWindow(wide, listOf(display), display, listOf(wide)))
+    }
+
+    @Test
     fun temporaryPlacementAndDialogsPreserveNormalBoundsAndTheUsersChoice() {
         val window = WindowState(size = DpSize(410.dp, 810.dp))
         val place = EmulatorWindowPlace(window, onTop = true)

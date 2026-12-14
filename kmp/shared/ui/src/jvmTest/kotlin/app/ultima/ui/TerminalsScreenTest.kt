@@ -300,6 +300,36 @@ class TerminalsScreenTest {
         )
 
     @org.junit.Test(timeout = 30000)
+    fun closingEitherSplitReturnsAllSpaceWithoutRecreatingTheTerminal() =
+        runDesktopComposeUiTest(width = 1400, height = 900) {
+            var state by mutableStateOf(TerminalsState(sessions(1), "t1", pane = pane(pixel).copy(open = false)))
+            var mounts = 0
+            setContent {
+                WorkspaceTheme {
+                    TerminalsScreen(state, {}, surface = { _, modifier ->
+                        DisposableEffect(Unit) {
+                            mounts++
+                            onDispose {}
+                        }
+                        Text("live terminal", modifier)
+                    })
+                }
+            }
+            fun bounds() = onNodeWithText("live terminal").fetchSemanticsNode().boundsInRoot
+            val full = bounds()
+            for (layout in listOf(PaneLayout.SIDE, PaneLayout.STACKED)) {
+                state = state.copy(pane = pane(pixel, layout = layout))
+                waitForIdle()
+                if (layout == PaneLayout.SIDE) assertTrue(bounds().width < full.width)
+                else assertTrue(bounds().height < full.height)
+                state = state.copy(pane = state.pane.copy(open = false))
+                waitForIdle()
+                assertEquals(full, bounds())
+                assertEquals(1, mounts)
+            }
+        }
+
+    @org.junit.Test(timeout = 30000)
     fun theEmulatorPaneSitsBesideTheTerminalAndTurnsThePointerIntoInput() =
         runDesktopComposeUiTest(width = 1400, height = 900) {
             var state by mutableStateOf(TerminalsState(sessions(1), "t1", pane = EmulatorPaneState(offered = true)))
@@ -607,7 +637,7 @@ class TerminalsScreenTest {
             // The pane is closed; the line is there all the same.
             state = state.copy(pane = state.pane.copy(offer = true, watched = mapOf("emulator-5554" to listOf("Mac"))))
             waitForIdle()
-            onNodeWithText("An Android emulator of this computer is shown to Mac, view only. Switch it off in Settings, Features.").assertExists()
+            onNodeWithText("An Android emulator of this computer is shown to Mac, view only. Switch it off in Settings, Privacy.").assertExists()
             state = state.copy(pane = pane(pixel).copy(offer = true, control = true, sharing = true, watched = mapOf("emulator-5554" to listOf("Mac", "Phone"))))
             waitForIdle()
             onNodeWithText("is shown to Mac, Phone, which can control it.", substring = true).assertExists()

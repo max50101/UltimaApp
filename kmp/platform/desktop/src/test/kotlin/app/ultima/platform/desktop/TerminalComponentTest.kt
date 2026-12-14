@@ -25,6 +25,41 @@ import org.junit.Assume
 
 class TerminalComponentTest {
     @Test
+    fun fullScreenOutputUsesSourceDimensionsBeforeTheFirstResizeEvent() = runBlocking {
+        Assume.assumeFalse("Needs a display", GraphicsEnvironment.isHeadless())
+        val io = object : TerminalIo {
+            override val output = kotlinx.coroutines.flow.flowOf(
+                "\u001b[?1049h\u001b[2J\u001b[1;110Htop\u001b[35;1Hprompt".toByteArray()
+            )
+            override fun screenThenOutput(maxBytes: Int) = output
+            override fun input(bytes: ByteArray) = Unit
+            override fun resize(cols: Int, rows: Int) = Unit
+        }
+        lateinit var terminal: TerminalComponent
+        SwingUtilities.invokeAndWait { terminal = TerminalComponent(io, emptyFlow(), initialGrid = 120 to 40) }
+        try {
+            val widget = (terminal.component as javax.swing.JScrollPane).viewport.view as JediTermWidget
+            val buffer = widget.terminalTextBuffer
+            // The parser switches buffers on a worker thread. Read both rows under its lock.
+            fun ready(): Boolean {
+                buffer.lock()
+                try {
+                    if (buffer.height < 35 || !buffer.getLine(34).text.startsWith("prompt")) return false
+                    assertEquals(120, buffer.width)
+                    assertEquals(40, buffer.height)
+                    assertEquals(109, buffer.getLine(0).text.indexOf("top"))
+                    return true
+                } finally {
+                    buffer.unlock()
+                }
+            }
+            withTimeout(5000) { while (!ready()) delay(20) }
+        } finally {
+            SwingUtilities.invokeAndWait { terminal.dispose() }
+        }
+    }
+
+    @Test
     fun tabShortcutsAreTakenByTheWidgetAndNeverTypedIntoTheShell() = runBlocking {
         Assume.assumeFalse("Needs a display", GraphicsEnvironment.isHeadless())
         val typed = CopyOnWriteArrayList<String>()
@@ -97,8 +132,9 @@ class TerminalComponentTest {
                 override fun resize(cols: Int, rows: Int) = Unit
             }
         val grid = MutableStateFlow(100 to 30)
+        val font = MutableStateFlow(14)
         lateinit var terminal: TerminalComponent
-        SwingUtilities.invokeAndWait { terminal = TerminalComponent(io, grid) }
+        SwingUtilities.invokeAndWait { terminal = TerminalComponent(io, grid, font) }
         try {
             val pane = terminal.component as javax.swing.JScrollPane
             val widget = pane.viewport.view as JediTermWidget
@@ -120,6 +156,13 @@ class TerminalComponentTest {
             val roomy = wanted()
             assertTrue(roomy.width <= 1800 && roomy.height <= 1000, "does not fit: $roomy")
 
+            // A side pane takes space and releases it again, without a remote PTY resize.
+            size(750, 1000)
+            withTimeout(5000) { while (wanted().width >= roomy.width) delay(20) }
+            size(1800, 1000)
+            withTimeout(5000) { while (wanted() != roomy) delay(20) }
+            shows(100, 30)
+
             // The source is resized: the viewer follows. A small area shrinks the font; when even
             // the smallest font does not fit, the area scrolls instead of changing the grid.
             grid.value = 160 to 50
@@ -134,6 +177,13 @@ class TerminalComponentTest {
             assertTrue(smallest.width <= shrunk.width)
             // Per column the font is now smaller than it was in the large area.
             assertTrue(smallest.width / 160.0 < roomy.width / 100.0)
+
+            // Zoom must still enlarge a remote session when the grid already overflows the pane.
+            font.value = 18
+            withTimeout(5000) { while (wanted().width <= smallest.width) delay(20) }
+            shows(160, 50)
+            font.value = 14
+            withTimeout(5000) { while (wanted() != smallest) delay(20) }
         } finally {
             SwingUtilities.invokeAndWait { terminal.dispose() }
         }

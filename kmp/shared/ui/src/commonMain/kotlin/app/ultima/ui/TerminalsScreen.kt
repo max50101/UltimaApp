@@ -246,7 +246,7 @@ fun TerminalsScreen(
                     "An Android emulator of this computer is shown to " +
                         state.pane.watched.values.flatten().distinct().joinToString() +
                         (if (state.pane.control) ", which can control it." else ", view only.") +
-                        " Switch it off in Settings, Features.",
+                        " Switch it off in Settings, Privacy.",
                     Modifier.testTag("emulator-watched").semantics { liveRegion = LiveRegionMode.Polite },
                     color = MaterialTheme.colorScheme.primary,
                     style = MaterialTheme.typography.bodySmall,
@@ -281,46 +281,50 @@ fun TerminalsScreen(
             LaunchedEffect(viewing?.sourceDeviceId, viewing?.id) {
                 if (viewing != null) showEmulator = false
             }
-            if (!state.pane.open) terminal(Modifier.fillMaxWidth().weight(1f))
-            else
-                BoxWithConstraints(Modifier.fillMaxWidth().weight(1f)) {
-                    val emulator: @Composable (Modifier) -> Unit = { modifier ->
-                        EmulatorPane(state.pane, onIntent, emulatorPicture, modifier)
+            // Keep the Swing terminal in the same composition slot. Reparenting it between
+            // different split layouts can leave the native view at its old size on macOS.
+            BoxWithConstraints(Modifier.fillMaxWidth().weight(1f)) {
+                val narrow = state.pane.open && maxWidth < 620.dp
+                val split = state.pane.open && !narrow
+                val side = split && state.pane.layout == PaneLayout.SIDE
+                val stacked = split && !side
+                val width = constraints.maxWidth.coerceAtLeast(1)
+                val height = constraints.maxHeight.coerceAtLeast(1)
+                val emulator: @Composable (Modifier) -> Unit = { modifier ->
+                    EmulatorPane(state.pane, onIntent, emulatorPicture, modifier)
+                }
+                Column(Modifier.fillMaxSize()) {
+                    if (narrow) {
+                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            listOf("Terminal" to false, "Emulator screen" to true).forEach { (name, value) ->
+                                FilterChip(
+                                    selected = showEmulator == value,
+                                    onClick = { showEmulator = value },
+                                    label = { Text(name) },
+                                    modifier = Modifier.semantics { role = Role.Tab },
+                                )
+                            }
+                        }
+                        Spacer(Modifier.height(8.dp))
                     }
-                    // Too narrow for two: one at a time, chosen by two tabs.
-                    if (maxWidth < 620.dp) {
-                        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                                listOf("Terminal" to false, "Emulator screen" to true).forEach { (name, value) ->
-                                    FilterChip(
-                                        selected = showEmulator == value,
-                                        onClick = { showEmulator = value },
-                                        label = { Text(name) },
-                                        modifier = Modifier.semantics { role = Role.Tab },
-                                    )
-                                }
+                    Row(Modifier.fillMaxWidth().weight(if (stacked) share else 1f)) {
+                        if (narrow && showEmulator) emulator(Modifier.fillMaxSize())
+                        else terminal(Modifier.fillMaxHeight().weight(if (side) share else 1f))
+                        if (side) {
+                            SplitDivider(vertical = true, keepShare) {
+                                share = (share + it / width).coerceIn(SCREEN_PANE_SHARE_MIN, SCREEN_PANE_SHARE_MAX)
                             }
-                            if (showEmulator) emulator(Modifier.fillMaxWidth().weight(1f))
-                            else terminal(Modifier.fillMaxWidth().weight(1f))
+                            emulator(Modifier.fillMaxHeight().weight(1f - share))
                         }
-                    } else {
-                        if (state.pane.layout == PaneLayout.SIDE) {
-                            val total = constraints.maxWidth.coerceAtLeast(1)
-                            Row(Modifier.fillMaxSize()) {
-                                terminal(Modifier.fillMaxHeight().weight(share))
-                                SplitDivider(vertical = true, keepShare) { share = (share + it / total).coerceIn(SCREEN_PANE_SHARE_MIN, SCREEN_PANE_SHARE_MAX) }
-                                emulator(Modifier.fillMaxHeight().weight(1f - share))
-                            }
-                        } else {
-                            val total = constraints.maxHeight.coerceAtLeast(1)
-                            Column(Modifier.fillMaxSize()) {
-                                terminal(Modifier.fillMaxWidth().weight(share))
-                                SplitDivider(vertical = false, keepShare) { share = (share + it / total).coerceIn(SCREEN_PANE_SHARE_MIN, SCREEN_PANE_SHARE_MAX) }
-                                emulator(Modifier.fillMaxWidth().weight(1f - share))
-                            }
+                    }
+                    if (stacked) {
+                        SplitDivider(vertical = false, keepShare) {
+                            share = (share + it / height).coerceIn(SCREEN_PANE_SHARE_MIN, SCREEN_PANE_SHARE_MAX)
                         }
+                        emulator(Modifier.fillMaxWidth().weight(1f - share))
                     }
                 }
+            }
         }
     }
 }

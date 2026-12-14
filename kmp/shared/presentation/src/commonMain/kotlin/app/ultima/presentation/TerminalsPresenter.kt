@@ -563,6 +563,7 @@ class TerminalsPresenter(
                     state.copy(
                         pane =
                             pane.copy(
+                                open = pane.open && next != null,
                                 windows = pane.windows + intent.key,
                                 selected = if (pane.selected == intent.key) next ?: pane.selected else pane.selected,
                             )
