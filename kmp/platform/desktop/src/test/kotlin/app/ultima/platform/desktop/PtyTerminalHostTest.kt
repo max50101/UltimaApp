@@ -38,7 +38,7 @@ class PtyTerminalHostTest {
     fun ultimaCommandBelongsOnlyToTheCurrentWorkspace() = runBlocking {
         if (!System.getProperty("os.name").startsWith("Linux")) return@runBlocking
         val commands = TerminalAppCommands()
-        val server = launch { commands.serve { "Received $it" } }
+        val server = launch { commands.serve({ app.ultima.domain.TerminalFolder() }) { "Received $it" } }
         val shell = PtyTerminalHost(listOf("/bin/sh"), appCommands = { commands.directory })
         try {
             kotlinx.coroutines.withTimeout(5000) { while (commands.directory == null) kotlinx.coroutines.delay(20) }

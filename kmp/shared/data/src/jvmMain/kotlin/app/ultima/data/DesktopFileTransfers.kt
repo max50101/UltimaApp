@@ -109,6 +109,7 @@ class DesktopFileTransfers(
                         receipt?.pending == 1L,
                         receipt?.error,
                         it.id in attached,
+                        it.source_device,
                     )
                 },
                 q.notice().executeAsOneOrNull(),

@@ -500,7 +500,7 @@ class TerminalsPresenterTest {
         val shared = Shared()
         val windows = object : ApplicationWindows {
             override val active = MutableStateFlow<WindowOffer?>(null)
-            override suspend fun serveCommands(handle: suspend (String) -> String) { handler.complete(handle) }
+
             override suspend fun choose() = error("No picker for a terminal launch")
             override suspend fun open(app: DesktopApp, control: Boolean) {
                 val remote = RemoteScreen("pc", "PC", "app-test", app.label, 720, 480, control)
@@ -509,7 +509,10 @@ class TerminalsPresenterTest {
             }
             override fun stop() { active.value = null }
         }
-        val presenter = TerminalsPresenter(Host(), screens = Screens(), screenSharing = shared, applications = windows)
+        val presenter = TerminalsPresenter(Host(), screens = Screens(), screenSharing = shared, applications = windows,
+            commands = object : TerminalCommands {
+                override suspend fun serve(folder: () -> TerminalFolder, handle: suspend (String) -> String) { handler.complete(handle) }
+            })
         val running = launch { presenter.run() }
         try {
             withTimeout(5000) {

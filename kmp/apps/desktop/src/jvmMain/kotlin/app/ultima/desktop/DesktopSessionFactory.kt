@@ -89,8 +89,11 @@ internal class DesktopSessionFactory : WorkspaceSessionFactory {
                 manageHost = LocalDockerServer()::manage,
             )
         val locked = queries.locked().executeAsOne() != 0L
-        val applications = X11Applications.available()
-        val terminalHost = PtyTerminalHost(appCommands = { applications?.commandDirectory })
+        val applications = DesktopApplications.available()
+        val transfers =
+            DesktopFileTransfers(database, dispatcher, sync, resources.transport, resources.directory)
+        val commands = TerminalAppCommands()
+        val terminalHost = PtyTerminalHost(appCommands = { commands.directory })
         val terminalAudit = SqlTerminalAudit(database, dispatcher)
         val screenHost = AdbScreenHost()
         val screenSharing = DesktopScreenSharing(screenHost, sync, terminalAudit, applications)
@@ -103,8 +106,7 @@ internal class DesktopSessionFactory : WorkspaceSessionFactory {
                 listOf(screenSharing),
                 startAccess = RemoteStartAccess(database, dispatcher, credentials, resources.directory.toString()),
             )
-        val transfers =
-            DesktopFileTransfers(database, dispatcher, sync, resources.transport, resources.directory)
+        commands.files = TerminalFiles(transfers, terminalSharing::fileRecipient)
         return DesktopSession(
             resources,
             board,
@@ -123,6 +125,7 @@ internal class DesktopSessionFactory : WorkspaceSessionFactory {
                 SqlDeviceScreenSettings(database, dispatcher),
                 screenSharing,
                 applications,
+                commands,
                 calendar::display,
             ),
             terminalHost,

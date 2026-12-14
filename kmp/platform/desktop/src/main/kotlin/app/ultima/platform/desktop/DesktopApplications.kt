@@ -11,8 +11,8 @@ import kotlinx.coroutines.*
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.*
 
-/** One local picker per workspace. The child owns the native window reference and all X11 operations. */
-class X11Applications : ApplicationWindows {
+/** One local picker per workspace. The child owns the native window reference. */
+class DesktopApplications internal constructor(private val launcher: suspend (List<String>) -> Process) : ApplicationWindows {
     private val child = AtomicReference<Process?>()
     private val selected = MutableStateFlow<WindowOffer?>(null)
     override val active = selected.asStateFlow()
@@ -22,19 +22,12 @@ class X11Applications : ApplicationWindows {
         child.get()?.destroyForcibly()
     }
 
-    private val commands = TerminalAppCommands()
-    val commandDirectory get() = commands.directory
-    override suspend fun serveCommands(handle: suspend (String) -> String) = commands.serve(handle)
-
     override suspend fun choose() = runPicker(emptyList())
     override suspend fun open(app: DesktopApp, control: Boolean) =
         runPicker(listOf(app.name.lowercase(), if (control) "control" else "view"))
 
     private suspend fun runPicker(arguments: List<String>) = withContext(Dispatchers.IO) {
-        val script = checkNotNull(X11Applications::class.java.getResource("application_window.py")).readText()
-        val process = ProcessBuilder(listOf("/usr/bin/python3", "-I", "-u", "-c", script) + arguments)
-            .redirectError(ProcessBuilder.Redirect.DISCARD)
-            .apply { environment()["GDK_BACKEND"] = "x11" }.start()
+        val process = launcher(arguments)
         if (!child.compareAndSet(null, process)) {
             process.destroyForcibly()
             return@withContext
@@ -53,6 +46,9 @@ class X11Applications : ApplicationWindows {
             }
             if (header.isNotEmpty()) {
                 val (name, width, height, input) = header.split('|')
+                require(input == "0" || input == "1")
+                require(arguments.isEmpty() || (input == "1") == (arguments.last() == "control"))
+                require(width.toInt() > 0 && height.toInt() > 0)
                 val scale = minOf(1.0, 1600.0 / width.toInt(), 1000.0 / height.toInt())
                 val screen = DeviceScreen(
                     "app-" + UUID.randomUUID(), name,
@@ -78,9 +74,21 @@ class X11Applications : ApplicationWindows {
     }
 
     companion object {
-        fun available(): X11Applications? =
-            if (System.getenv("XDG_SESSION_TYPE") == "x11" && Files.isExecutable(Path.of("/usr/bin/python3")))
-                X11Applications() else null
+        fun available(): DesktopApplications? = when {
+            System.getProperty("os.name").startsWith("Mac") &&
+                (System.getProperty("os.version").substringBefore('.').toIntOrNull() ?: 0) >= 14 -> DesktopApplications { args ->
+                ProcessBuilder(listOf(macWindowHelper().toString()) + args)
+                    .redirectError(ProcessBuilder.Redirect.DISCARD).start()
+            }
+            System.getenv("XDG_SESSION_TYPE") == "x11" && Files.isExecutable(Path.of("/usr/bin/python3")) ->
+                DesktopApplications { args ->
+                    val script = checkNotNull(DesktopApplications::class.java.getResource("application_window.py")).readText()
+                    ProcessBuilder(listOf("/usr/bin/python3", "-I", "-u", "-c", script) + args)
+                        .redirectError(ProcessBuilder.Redirect.DISCARD)
+                        .apply { environment()["GDK_BACKEND"] = "x11" }.start()
+                }
+            else -> null
+        }
     }
 }
 

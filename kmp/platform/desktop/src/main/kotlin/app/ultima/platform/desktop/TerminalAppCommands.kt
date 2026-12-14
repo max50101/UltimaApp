@@ -1,5 +1,7 @@
 package app.ultima.platform.desktop
 
+import app.ultima.domain.TerminalCommands
+import app.ultima.domain.TerminalFolder
 import java.io.IOException
 import java.net.StandardProtocolFamily
 import java.net.UnixDomainSocketAddress
@@ -12,11 +14,12 @@ import java.nio.file.attribute.PosixFilePermissions
 import kotlinx.coroutines.*
 
 /** A private local endpoint for a workspace's shells. No shell text is evaluated by the app. */
-internal class TerminalAppCommands {
+class TerminalAppCommands : TerminalCommands {
+    var files: TerminalFiles? = null
     @Volatile var directory: String? = null
         private set
 
-    suspend fun serve(handle: suspend (String) -> String) = withContext(Dispatchers.IO) {
+    override suspend fun serve(folder: () -> TerminalFolder, handle: suspend (String) -> String) = withContext(Dispatchers.IO) {
         try {
             val mode = PosixFilePermissions.fromString("rwx------")
             val dir = Files.createTempDirectory(Path.of("/tmp"), "ultima-apps-", PosixFilePermissions.asFileAttribute(mode))
@@ -28,14 +31,18 @@ internal class TerminalAppCommands {
                 socket.toFile().deleteOnExit()
                 ServerSocketChannel.open(StandardProtocolFamily.UNIX).use { server ->
                     server.bind(UnixDomainSocketAddress.of(socket))
-                    Files.setPosixFilePermissions(Files.writeString(cli, CLIENT), mode)
+                    val script = checkNotNull(TerminalAppCommands::class.java.getResource("ultima.py")).readText()
+                    Files.setPosixFilePermissions(Files.writeString(cli, script), mode)
                     directory = dir.toString()
                     while (isActive) {
                         runInterruptible { server.accept() }.use clientSession@{ client ->
                             try {
                                 client.configureBlocking(false)
                                 val command = readCommand(client) ?: return@clientSession
-                                val response = ByteBuffer.wrap((handle(command) + "\n").encodeToByteArray())
+                                val reply = if (command.startsWith("file\t")) {
+                                    files?.execute(folder(), command) ?: "File access unavailable."
+                                } else handle(command)
+                                val response = ByteBuffer.wrap((reply + "\n").encodeToByteArray())
                                 withTimeoutOrNull(1000) {
                                     while (response.hasRemaining()) if (client.write(response) == 0) delay(10)
                                 }
@@ -57,7 +64,7 @@ internal class TerminalAppCommands {
     }
 
     private suspend fun readCommand(client: SocketChannel): String? = withTimeoutOrNull(1500) {
-        val bytes = ByteBuffer.allocate(64)
+        val bytes = ByteBuffer.allocate(16384)
         while (bytes.hasRemaining()) {
             val n = client.read(bytes)
             if (n < 0) return@withTimeoutOrNull bytes.array().decodeToString(0, bytes.position())
@@ -66,26 +73,4 @@ internal class TerminalAppCommands {
         null
     }
 
-    private companion object {
-        const val CLIENT = """#!/usr/bin/python3 -I
-import os, socket, sys
-args = sys.argv[1:]
-if args not in (['apps'], ['stop']) and not (len(args) == 2 and args[0] == 'open' and args[1] in ('telegram','chrome','chromium','studio')):
-    sys.exit('Usage: ultima apps | ultima open telegram|chrome|chromium|studio | ultima stop')
-try:
-    with socket.socket(socket.AF_UNIX) as client:
-        client.settimeout(50)
-        client.connect(os.path.join(os.path.dirname(os.path.realpath(__file__)), 'commands.sock'))
-        client.sendall(' '.join(args).encode())
-        client.shutdown(socket.SHUT_WR)
-        reply = client.makefile().read(4096)
-        if not reply:
-            sys.exit('Ultima did not answer.')
-        print(reply, end='')
-        if args[0] == 'open' and not reply.startswith('Sharing '):
-            sys.exit(1)
-except OSError:
-    sys.exit('Ultima session unavailable. Open a new Ultima terminal.')
-"""
-    }
 }

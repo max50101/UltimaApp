@@ -257,9 +257,13 @@ enum class DesktopApp(val label: String) {
 
 enum class AppAccess { OFF, VIEW, CONTROL }
 
+data class TerminalFolder(val path: String = "", val writable: Boolean = false)
+
+interface TerminalCommands {
+    suspend fun serve(folder: () -> TerminalFolder, handle: suspend (String) -> String)
+}
+
 interface ApplicationWindows {
-    /** Only available to a shell of this workspace. The presenter owns local consent. */
-    suspend fun serveCommands(handle: suspend (String) -> String) {}
     suspend fun open(app: DesktopApp, control: Boolean) { error("Unavailable") }
     val active: StateFlow<WindowOffer?>
     /** Returns when the picker or its sharing session closes. */

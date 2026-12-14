@@ -55,6 +55,7 @@ class PtyTerminalHost(
                     check(open.size < TERMINAL_SESSION_LIMIT) { "Terminal limit reached" }
                     ++started
                 }
+            val id = UUID.randomUUID().toString()
             val process =
                 PtyProcessBuilder(command.toTypedArray())
                     // The launcher may suppress its own colours. The interactive PTY and
@@ -62,7 +63,7 @@ class PtyTerminalHost(
                     .setEnvironment(
                         (System.getenv() - "NO_COLOR") +
                             mapOf("TERM" to "xterm-256color", "COLORTERM" to "truecolor") +
-                            (appCommands?.invoke()?.let { mapOf("PATH" to "$it:${System.getenv("PATH") ?: "/usr/bin:/bin"}") }
+                            (appCommands?.invoke()?.let { mapOf("ULTIMA_SESSION_ID" to id, "PATH" to "$it:${System.getenv("PATH") ?: "/usr/bin:/bin"}") }
                                 ?: emptyMap())
                     )
                     .setDirectory(directory)
@@ -70,7 +71,7 @@ class PtyTerminalHost(
                     .setInitialRows(24)
                     .start()
             val session =
-                Session(UUID.randomUUID().toString(), "Terminal $number", process, ::announce)
+                Session(id, "Terminal $number", process, ::announce)
             synchronized(lock) { open[session.id] = session }
             announce()
             session.read()

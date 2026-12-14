@@ -375,6 +375,17 @@ class DesktopTerminalSharing(
             announce()
         }
 
+    /** Never guess the destination from the most recent tab or from a supplied device name. */
+    suspend fun fileRecipient(id: String): String? = gate.withLock {
+        val share = shares[id] ?: return@withLock null
+        val peer = share.recipients.singleOrNull() ?: return@withLock null
+        val identity = streamIdentity ?: return@withLock null
+        peer.takeIf {
+            share.typing && share.viewers.singleOrNull() == peer && peer in share.typists &&
+                identity.active() && peer in identity.peers
+        }
+    }
+
     override suspend fun allowTyping(id: String, allowed: Boolean): Unit =
         gate.withLock {
             val share = shares[id] ?: throw SyncFailure("This terminal is not shared.")

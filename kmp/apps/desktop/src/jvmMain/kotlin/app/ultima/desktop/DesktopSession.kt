@@ -91,6 +91,7 @@ internal class DesktopSession(
                                 .collect { (switches, windowState) ->
                                     val (windows, choosing) = windowState
                                     val (hidden, offer, open) = switches
+                                    if (hidden) terminals.handle(TerminalsIntent.FileAccess(TerminalFolder()))
                                     if (hidden) terminals.state.value.appAccess.keys.forEach {
                                         terminals.handle(TerminalsIntent.TerminalAppAccess(it, AppAccess.OFF))
                                     }

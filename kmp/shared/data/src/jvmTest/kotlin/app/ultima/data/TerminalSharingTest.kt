@@ -1177,11 +1177,13 @@ class TerminalSharingTest {
                         // Allowed: keys and a paste larger than one frame reach the session in order.
                         source.allowTyping("t1", true)
                         assertTrue(source.status.value.shares.getValue("t1").typing)
+                        assertEquals(null, source.fileRecipient("t1"))
                         until("viewer may type") { viewer.status.value.remote.singleOrNull()?.input == true }
                         io.input("ls\n".toByteArray())
                         val paste = String(CharArray(10_000) { 'a' + it % 26 })
                         io.input(paste.toByteArray())
                         until("typed") { host.received == "ls\n$paste" }
+                        assertEquals(laptop, source.fileRecipient("t1"))
                         until("typing just now") { source.status.value.shares.getValue("t1").typingNow == setOf(laptop) }
                         io.resize(10, 10)
                         assertEquals(80, host.session.cols)
@@ -1204,6 +1206,7 @@ class TerminalSharingTest {
                         // Switched off: the viewer's tab returns to view-only and injected input
                         // is dropped as well.
                         source.allowTyping("t1", false)
+                        assertEquals(null, source.fileRecipient("t1"))
                         until("view-only again") { viewer.status.value.remote.singleOrNull()?.input == false }
                         assertTrue(source.status.value.shares.getValue("t1").typingNow.isEmpty())
                         io.input("x".toByteArray())

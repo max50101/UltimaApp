@@ -35,6 +35,7 @@ data class FileTransferItem(
     val receiptNotice: String? = null,
     /** A message on this device carries this file. */
     val attached: Boolean = false,
+    val sourceDeviceId: String? = null,
 )
 
 data class FileTransferStatus(

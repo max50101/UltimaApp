@@ -1,5 +1,7 @@
 package app.ultima.presentation
 
+import app.ultima.domain.TerminalFolder
+import app.ultima.domain.TerminalCommands
 import app.ultima.domain.ApplicationWindows
 import app.ultima.domain.AppAccess
 import app.ultima.domain.DesktopApp
@@ -125,6 +127,8 @@ data class TerminalsState(
     val audit: List<String> = emptyList(),
     val pane: EmulatorPaneState = EmulatorPaneState(),
     val canShareWindow: Boolean = false,
+    val filesAvailable: Boolean = false,
+    val folder: TerminalFolder = TerminalFolder(),
     val appAccess: Map<DesktopApp, AppAccess> = emptyMap(),
     val choosingWindow: Boolean = false,
     val sharedWindow: String? = null,
@@ -135,6 +139,7 @@ data class TerminalsState(
 }
 
 sealed interface TerminalsIntent {
+    data class FileAccess(val folder: TerminalFolder) : TerminalsIntent
     data class TerminalAppAccess(val app: DesktopApp, val access: AppAccess) : TerminalsIntent
     data object ShareWindow : TerminalsIntent
     data object StopWindow : TerminalsIntent
@@ -231,12 +236,14 @@ class TerminalsPresenter(
     /** Shows this computer's emulators to other devices and theirs here; null where there is no server stream. */
     private val screenSharing: ScreenSharing? = null,
     private val applications: ApplicationWindows? = null,
+    private val commands: TerminalCommands? = null,
     private val display: (Long) -> String = { it.toString() },
 ) {
     private val mutable =
         MutableStateFlow(
             TerminalsState(
                 pane = EmulatorPaneState(offered = screens != null, sharing = screens != null && screenSharing != null),
+                filesAvailable = commands != null,
                 canShareWindow = applications != null && screenSharing != null,
             )
         )
@@ -253,11 +260,14 @@ class TerminalsPresenter(
             }
         }
         if (sharing != null) launch { sharing.run() }
-        applications?.let { windows ->
+        commands?.let {
             val owner = this
-            launch {
-                windows.serveCommands { command -> terminalCommand(owner, command) }
-            }
+            launch { it.serve({ mutable.value.folder }) { command ->
+                if (applications == null) "Window sharing requires macOS 14+ or Linux X11."
+                else terminalCommand(owner, command)
+            } }
+        }
+        applications?.let { windows ->
             launch {
                 try {
                     windows.active.collect { app ->
@@ -527,7 +537,7 @@ class TerminalsPresenter(
         }
         val app = DesktopApp.entries.find { command == "open ${it.name.lowercase()}" } ?: return "Unknown app."
         val access = mutable.value.appAccess[app] ?: AppAccess.OFF
-        if (access == AppAccess.OFF) return "Allow ${app.label} in Terminals → gear → Terminal app access on the PC first."
+        if (access == AppAccess.OFF) return "Allow ${app.label} in Terminals → gear → Terminal app access on the host first."
         if (screenSharing?.status?.value?.available != true) return "The encrypted screen relay is offline."
         if (picker.isLocked) return "Another picker or share is open. Use ultima stop for a terminal-launched share."
         val ready = CompletableDeferred<Boolean>()
@@ -536,7 +546,7 @@ class TerminalsPresenter(
         val opened = withTimeoutOrNull(45_000) { ready.await() }
         if (opened == null) job.cancelAndJoin()
         return if (opened == true) "Sharing ${app.label} ($access). Open it in Ultima → Terminals. Run ultima stop to end sharing."
-        else "Could not open ${app.label}. Check that it is installed and available on the PC."
+        else "Could not open ${app.label}. Check the host app and its screen recording and control permissions."
     }
 
     private suspend fun shareWindow(app: DesktopApp?, access: AppAccess, ready: CompletableDeferred<Boolean>? = null) {
@@ -558,7 +568,7 @@ class TerminalsPresenter(
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (_: Exception) {
-            mutable.update { it.copy(error = "Window sharing stopped. Check the app, X11 compositing and GStreamer on this PC.") }
+            mutable.update { it.copy(error = "Window sharing stopped. Check the app. Mac requires macOS 14+, Command Line Tools, Screen Recording and Accessibility for control. Linux requires X11 and GStreamer.") }
         } finally {
             commandWindow.value = null
             pickerJob.value = null
@@ -569,6 +579,7 @@ class TerminalsPresenter(
 
     suspend fun handle(intent: TerminalsIntent) {
         when (intent) {
+            is TerminalsIntent.FileAccess -> return mutable.update { it.copy(folder = intent.folder) }
             is TerminalsIntent.TerminalAppAccess -> {
                 mutable.update { it.copy(appAccess = it.appAccess + (intent.app to intent.access)) }
                 if (commandWindow.value == intent.app) handle(TerminalsIntent.StopWindow)

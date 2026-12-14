@@ -14,6 +14,17 @@ jobs:
       - uses: gradle/actions/setup-gradle@v4
       - run: ./release-checks.sh clients
       - run: ./gradlew :apps:desktop:packageDeb --no-daemon
+  mac-window-helper:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Compile the Mac window helper
+        run: |
+          xcrun clang -fobjc-arc -fblocks -mmacosx-version-min=14.0 \
+            -framework Cocoa -framework ApplicationServices -framework ScreenCaptureKit \
+            -framework VideoToolbox -framework CoreMedia -framework CoreVideo \
+            kmp/platform/desktop/src/main/resources/app/ultima/platform/desktop/application_window.m \
+            -o "$RUNNER_TEMP/UltimaWindow"
   backend:
     runs-on: ubuntu-latest
     steps:

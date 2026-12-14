@@ -44,6 +44,21 @@ class TerminalsScreenTest {
             assertEquals(TerminalsIntent.StopWindow, events.last())
         }
 
+    @org.junit.Test(timeout = 30000)
+    fun filesCanBeEnabledWithoutWindowSharing() =
+        runDesktopComposeUiTest(width = 1200, height = 850) {
+            val events = mutableListOf<TerminalsIntent>()
+            val state = TerminalsState(filesAvailable = true)
+            setContent { WorkspaceTheme { TerminalsScreen(state, events::add, surface = { _, _ -> }) } }
+            onNodeWithContentDescription("Terminal settings").performClick()
+            onNodeWithText("Terminal file access").performClick()
+            onNodeWithText("Allow for this session").assertIsNotEnabled()
+            onNode(hasSetTextAction()).performTextInput("/Users/test/Projects")
+            onNodeWithText("Allow uploads and file changes").performClick()
+            onNodeWithText("Allow for this session").performClick()
+            assertEquals(TerminalsIntent.FileAccess(TerminalFolder("/Users/test/Projects", true)), events.single())
+        }
+
     private fun sessions(count: Int) =
         List(count) { TerminalSession("t${it + 1}", "Terminal ${it + 1}", 80, 24, it != 1) }
 

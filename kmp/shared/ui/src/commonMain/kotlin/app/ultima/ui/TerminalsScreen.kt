@@ -45,6 +45,7 @@ import androidx.compose.ui.semantics.*
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.text.font.FontFamily
+import app.ultima.domain.TerminalFolder
 import app.ultima.domain.AppAccess
 import app.ultima.domain.DesktopApp
 import app.ultima.domain.RelayState
@@ -102,6 +103,35 @@ fun TerminalsScreen(
         }
         var settingsOpen by remember { mutableStateOf(false) }
         var appSettings by remember { mutableStateOf(false) }
+        var fileSettings by remember { mutableStateOf(false) }
+        if (fileSettings) {
+            var path by remember { mutableStateOf(state.folder.path) }
+            var write by remember { mutableStateOf(state.folder.writable) }
+            AlertDialog(
+                onDismissRequest = { fileSettings = false },
+                title = { Text("Terminal file access") },
+                text = {
+                    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                        Text("Allow one folder on this computer for this workspace session. Share the terminal with one trusted device and allow typing. Shell access itself remains unrestricted.")
+                        OutlinedTextField(path, { path = it }, singleLine = true, label = { Text("Absolute folder path") })
+                        FilterChip(selected = write, onClick = { write = !write }, label = { Text("Allow uploads and file changes") })
+                        Text("Run ultima files in a new terminal. Transfers use Inbox storage on your server.")
+                    }
+                },
+                confirmButton = {
+                    TextButton(enabled = path.startsWith("/") && path.trim('/').isNotBlank(), onClick = {
+                        onIntent(TerminalsIntent.FileAccess(TerminalFolder(path, write)))
+                        fileSettings = false
+                    }) { Text("Allow for this session") }
+                },
+                dismissButton = {
+                    TextButton(onClick = {
+                        onIntent(TerminalsIntent.FileAccess(TerminalFolder()))
+                        fileSettings = false
+                    }) { Text("Turn off") }
+                },
+            )
+        }
         if (appSettings) AppAccessDialog(state, onIntent) { appSettings = false }
         val viewing = state.viewing
         val current = state.sessions.find { it.id == state.selected }.takeIf { viewing == null }
@@ -238,6 +268,7 @@ fun TerminalsScreen(
                 }
                 TerminalSettingsMenu(
                     settingsOpen, { settingsOpen = it }, state.preferences.fontSize, viewing != null,
+                    fileAccess = if (state.filesAvailable) ({ settingsOpen = false; fileSettings = true }) else null,
                     accessSettings = if (state.canShareWindow) ({ settingsOpen = false; appSettings = true }) else null,
                     onZoom = { onIntent(TerminalsIntent.Zoom(it)) },
                     allowHd = allowHd, onAllowHd = onAllowHd, emulators = state.pane.offered,
@@ -342,7 +373,7 @@ fun TerminalsScreen(
                 )
             val terminal: @Composable (Modifier) -> Unit = { modifier ->
                 // Swing draws above Compose popups. The desktop keeps the widget and shell alive.
-                if (prompt != null || appSettings) Box(modifier)
+                if (prompt != null || appSettings || fileSettings) Box(modifier)
                 else if (settingsOpen && (viewing != null || current != null))
                     Box(
                         modifier.background(Color(0xFF242532), RoundedCornerShape(14.dp)),
@@ -456,7 +487,7 @@ private fun AppAccessDialog(state: TerminalsState, onIntent: (TerminalsIntent) -
                         }
                     }
                 }
-                Text("Run ultima apps, ultima open telegram or ultima stop in a PC terminal.", style = MaterialTheme.typography.bodySmall)
+                Text("Run ultima apps, ultima open telegram or ultima stop in a host terminal.", style = MaterialTheme.typography.bodySmall)
             }
         },
         confirmButton = {
@@ -481,6 +512,7 @@ private fun TerminalSettingsMenu(
     allowHd: Boolean,
     onAllowHd: (Boolean) -> Unit,
     emulators: Boolean,
+    fileAccess: (() -> Unit)?,
     accessSettings: (() -> Unit)?,
 ) {
     Box {
@@ -495,6 +527,9 @@ private fun TerminalSettingsMenu(
                 Modifier.width(272.dp).padding(horizontal = 16.dp, vertical = 8.dp),
                 verticalArrangement = Arrangement.spacedBy(10.dp),
             ) {
+                if (fileAccess != null) {
+                    AppOutlinedButton(onClick = fileAccess, modifier = Modifier.fillMaxWidth()) { Text("Terminal file access") }
+                }
                 if (accessSettings != null) {
                     AppOutlinedButton(onClick = accessSettings, modifier = Modifier.fillMaxWidth()) { Text("Terminal app access") }
                     HorizontalDivider()
