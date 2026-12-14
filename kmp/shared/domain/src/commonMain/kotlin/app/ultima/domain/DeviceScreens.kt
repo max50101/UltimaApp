@@ -149,6 +149,9 @@ interface DeviceScreenHost {
     /** A new value whenever an emulator starts, stops or changes its screen size. */
     val screens: StateFlow<List<DeviceScreen>>
 
+    /** Completed listings only. A host whose initial state is a placeholder overrides this. */
+    val listings: Flow<List<DeviceScreen>> get() = screens
+
     /** Null once the emulator is gone. */
     fun io(id: String): DeviceScreenIo?
 
@@ -163,6 +166,9 @@ interface DeviceScreenHost {
     suspend fun locate(toolsPath: String?): ScreenToolStatus
 }
 
+/** Floating window bounds in desktop logical pixels. A monitor left of the primary has negative x. */
+data class EmulatorWindowBounds(val x: Int, val y: Int, val width: Int, val height: Int, val onTop: Boolean)
+
 /** Emulator choices of this device (ADR-039). Everything is off unless chosen. */
 data class DeviceScreenPreferences(
     /** This computer's running emulators are offered to the account's other devices. */
@@ -175,6 +181,8 @@ data class DeviceScreenPreferences(
     val paneStacked: Boolean = false,
     /** The terminal's part of the split, from [SCREEN_PANE_SHARE_MIN] to [SCREEN_PANE_SHARE_MAX]. */
     val paneShare: Float = 0.6f,
+    val windows: List<String> = emptyList(),
+    val windowBounds: Map<String, EmulatorWindowBounds> = emptyMap(),
 )
 
 /** Kept in the workspace's local database only: never synchronized, never in the outbox. */

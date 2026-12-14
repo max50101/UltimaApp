@@ -19,6 +19,10 @@ data class AccountJoinRecord(
     val declineReason: String? = null,
     /** The connected device that sent the approver's value; only it may allow. */
     val approverDevice: UUID? = null,
+    /** ADR-042: a device of the account compares the number only; no credential is issued. */
+    val confirmOnly: Boolean = false,
+    /** What the asking device said about its number; passed on, never used by the server. */
+    val form: String? = null,
 )
 
 /**
@@ -41,6 +45,8 @@ interface AccountJoinRepository {
         commitment: String,
         now: Long,
         expiresAt: Long,
+        confirmOnly: Boolean = false,
+        form: String? = null,
     )
     /** The request, only when [secretHash] belongs to it. */
     fun find(id: UUID, secretHash: String): AccountJoinRecord?

@@ -20,6 +20,10 @@ data class TerminalPreferences(
     val fontSize: Int = TERMINAL_FONT_DEFAULT,
     /** A new terminal shared at once also lets those devices type. Off unless chosen; needs [shareNew]. */
     val typeNew: Boolean = false,
+    /** Remote starts require both sharing and typing. Only this device can enable them. */
+    val startNew: Boolean = false,
+    /** The verifier itself stays in this computer's key store. */
+    val startPassword: Boolean = false,
 )
 
 /** Kept in the workspace's local database only: never synchronized, never in the outbox. */
@@ -40,6 +44,8 @@ enum class TerminalAuditKind {
     SCREEN_WATCHED,
     /** One device controlled an emulator while watching; `bytes` counts its input events. */
     SCREEN_CONTROLLED,
+    /** A confirmed device asked this computer to open a terminal. */
+    STARTED_REMOTELY,
 }
 
 /** One line of the local typing log (ADR-033). Never holds what was typed. */
@@ -150,6 +156,9 @@ data class TerminalShare(
     val typingNow: Set<String> = emptySet(),
 )
 
+/** A confirmed computer that offers remote starts on the current encrypted connection. */
+data class RemoteStarter(val deviceId: String, val name: String, val password: Boolean)
+
 data class TerminalSharingStatus(
     val linked: Boolean = false,
     val relay: RelayState = RelayState.OFFLINE,
@@ -167,6 +176,11 @@ data class TerminalSharingStatus(
     val typingAvailable: Boolean = false,
     /** Why the last thing typed here into a remote terminal was not sent, until the next one is. */
     val typingNotice: String? = null,
+    val starters: List<RemoteStarter> = emptyList(),
+    /** Local session ID to the name of the device which requested it. */
+    val startedFrom: Map<String, String> = emptyMap(),
+    val startLocked: Boolean = false,
+    val startUnavailable: Boolean = false,
 )
 
 /**
@@ -181,6 +195,17 @@ interface TerminalSharing {
 
     /** Ends a wait between connection attempts, so the next attempt starts at once. */
     fun reconnectNow()
+
+    /** [reenable] must only be requested by a local user switching starts on. */
+    suspend fun configureStarts(
+        preferences: TerminalPreferences,
+        password: String? = null,
+        reenable: Boolean = false,
+    ) {}
+
+    /** Opens the target's default shell. The caller must not store the password. */
+    suspend fun startRemote(deviceId: String, password: String): RemoteTerminal =
+        throw SyncFailure("This device cannot start a remote terminal.")
 
     suspend fun share(id: String, recipientDeviceIds: List<String>)
 

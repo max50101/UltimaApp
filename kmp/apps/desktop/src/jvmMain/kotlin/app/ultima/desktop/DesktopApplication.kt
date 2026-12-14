@@ -18,6 +18,7 @@ import app.ultima.platform.desktop.chooseWorkspaceDirectory
 import app.ultima.presentation.FileIntent
 import app.ultima.presentation.InboxIntent
 import app.ultima.presentation.TerminalsIntent
+import app.ultima.presentation.WorkspaceDestination
 import app.ultima.ui.DesktopWorkspaceScreen
 import app.ultima.ui.WorkspaceMenu
 import app.ultima.ui.WorkspaceTheme
@@ -44,7 +45,9 @@ internal fun DesktopApplication(controller: DesktopController, exit: () -> Unit)
     val server = session?.serverState?.collectAsState()?.value
     val focus = session?.focusState?.collectAsState()?.value
     val files = session?.fileState?.collectAsState()?.value
-    val terminals = session?.terminalState?.collectAsState()?.value
+    val terminals = key(session) { session?.terminalState?.collectAsState()?.value }
+    val mainOverlay = menuOpen || transition != null || confirmClose || picking || pickingFile ||
+        activity?.reminderEditor != null || activity?.completionPrompt != null
 
     fun finishClose() {
         scope.launch {
@@ -163,12 +166,7 @@ internal fun DesktopApplication(controller: DesktopController, exit: () -> Unit)
                         val fileState by session.fileState.collectAsState()
                         val terminalState by session.terminalState.collectAsState()
                         // The native terminal widget cannot be drawn under a menu or dialog.
-                        val terminalCovered =
-                            menuOpen ||
-                                transition != null ||
-                                confirmClose ||
-                                activityState.reminderEditor != null ||
-                                activityState.completionPrompt != null
+                        val terminalCovered = mainOverlay
                         val widgets = remember(session) { TerminalWidgets() }
                         DisposableEffect(widgets) { onDispose { widgets.disposeAll() } }
                         SideEffect {
@@ -291,30 +289,35 @@ internal fun DesktopApplication(controller: DesktopController, exit: () -> Unit)
     }
     // Emulators that left the pane for a window of their own (ADR-040). They belong to the open,
     // unlocked workspace, so they close when it is locked or left, and with the main window.
-    val emulatorPlaces = remember { mutableMapOf<String, EmulatorWindowPlace>() }
     val pane = terminals?.pane
-    if (session != null && pane != null && !state.locked)
+    if (session != null && pane != null && !state.locked && activity?.hidden?.contains(WorkspaceDestination.TERMINALS) != true) {
+        // A disposed window may still report a final event as the workspace changes.
+        fun send(intent: TerminalsIntent) {
+            val current = controller.state.value
+            if (current.session === session && !current.locked) controller.sendTerminals(intent)
+        }
         pane.windows.forEachIndexed { index, screenKey ->
             val screen = pane.items.find { it.key == screenKey }
             if (screen != null)
                 key(session, screenKey) {
+                    val place = remember {
+                        emulatorWindowPlace(screen, mainWindow, index, pane.windowBounds[screenKey])
+                    }
                     EmulatorWindow(
                         screen,
-                        // Where the window was is remembered for as long as the application runs.
-                        remember {
-                            emulatorPlaces.getOrPut(screenKey) { firstEmulatorWindowPlace(screen, mainWindow, index) }
-                                // A window minimised when it was closed opens where it can be seen.
-                                .also { it.window.isMinimized = false }
-                        },
+                        place,
                         icon,
+                        mainOverlay = mainOverlay,
                         picture = { _, modifier, onSize ->
                             EmulatorPicture(remember { session.emulatorSource(screenKey) }, modifier, onSize)
                         },
-                        onEvent = { controller.sendTerminals(TerminalsIntent.ScreenEvent(it, screenKey)) },
-                        onAttach = { controller.sendTerminals(TerminalsIntent.AttachScreen(screenKey)) },
+                        onBounds = { send(TerminalsIntent.WindowBounds(screenKey, it)) },
+                        onEvent = { send(TerminalsIntent.ScreenEvent(it, screenKey)) },
+                        onAttach = { send(TerminalsIntent.AttachScreen(screenKey)) },
                     )
                 }
         }
+    }
 }
 
 @Composable

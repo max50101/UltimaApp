@@ -59,15 +59,17 @@ internal class DesktopSessionFactory : WorkspaceSessionFactory {
                 desktopLoginStartup(),
                 SqlFeatureVisibility(database, dispatcher),
             )
+        val credentials = desktopCredentials()
         val sync =
             SqlServerSync(
                 database,
                 dispatcher,
                 resources.transport,
-                desktopCredentials(),
+                credentials,
                 System::currentTimeMillis,
                 clock,
                 joinRandom = { size -> ByteArray(size).also(java.security.SecureRandom()::nextBytes) },
+                deviceCrypto = JdkDeviceCrypto(),
             )
         val discovery = LanServerDiscovery()
         val server =
@@ -83,6 +85,7 @@ internal class DesktopSessionFactory : WorkspaceSessionFactory {
                 hostName(),
                 joining = sync,
                 discovery = discovery,
+                confirming = sync,
             )
         val locked = queries.locked().executeAsOne() != 0L
         val terminalHost = PtyTerminalHost()
@@ -90,7 +93,14 @@ internal class DesktopSessionFactory : WorkspaceSessionFactory {
         val screenHost = AdbScreenHost()
         val screenSharing = DesktopScreenSharing(screenHost, sync, terminalAudit)
         val terminalSharing =
-            DesktopTerminalSharing(terminalHost, sync, resources.transport, terminalAudit, listOf(screenSharing))
+            DesktopTerminalSharing(
+                terminalHost,
+                sync,
+                resources.transport,
+                terminalAudit,
+                listOf(screenSharing),
+                startAccess = RemoteStartAccess(database, dispatcher, credentials, resources.directory.toString()),
+            )
         val transfers =
             DesktopFileTransfers(database, dispatcher, sync, resources.transport, resources.directory)
         return DesktopSession(

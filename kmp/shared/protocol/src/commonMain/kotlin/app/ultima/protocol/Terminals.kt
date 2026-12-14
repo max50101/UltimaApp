@@ -15,7 +15,7 @@ import kotlinx.serialization.json.Json
  */
 const val TERMINAL_PROTOCOL = 1
 
-/** The newest protocol: typing into a shared session (ADR-033). */
+/** Protocol 2: typing into a shared session (ADR-033). */
 const val TERMINAL_PROTOCOL_INPUT = 2
 
 /**
@@ -24,6 +24,12 @@ const val TERMINAL_PROTOCOL_INPUT = 2
  * frames, see [ScreenVideoFrame]. A peer of an older protocol is never sent anything about screens.
  */
 const val TERMINAL_PROTOCOL_SCREENS = 3
+
+/** Protocol 4 (ADR-042): the public stream requires authenticated, encrypted payloads. */
+const val TERMINAL_PROTOCOL_SECURE = 4
+const val TERMINAL_TAG_BYTES = 16
+const val SCREEN_VIDEO_OVERHEAD = 8 + TERMINAL_TAG_BYTES
+const val SCREEN_INPUT_ENCODED_MAX_BYTES = 16 * 1024
 
 const val TERMINAL_STREAM_PATH = "/v1/terminals/stream"
 
@@ -99,8 +105,41 @@ data class ScreenSource(
     val control: Boolean = false,
 )
 
+/** A connected computer advertising remote starts (ADR-041). No password leaves the endpoints. */
+@Serializable
+data class TerminalStarter(val deviceId: String, val name: String, val password: Boolean)
+
 @Serializable
 sealed interface TerminalFrame {
+    /** Protocol 4 only. This advertisement lasts for this connection. */
+    @Serializable
+    @SerialName("start_offer")
+    data class StartOffer(val enabled: Boolean, val password: Boolean = false) : TerminalFrame
+
+    /** A fresh pairwise handshake followed by one opaque request and its opaque result. */
+    @Serializable
+    @SerialName("start_exchange")
+    data class StartExchange(
+        val sourceDeviceId: String,
+        val viewerDeviceId: String,
+        val requestId: String,
+        val kind: String,
+        val data: String,
+    ) : TerminalFrame
+
+
+    /** Protocol 4. Pairwise handshake and wrapped stream keys for an attached viewer. */
+    @Serializable
+    @SerialName("exchange")
+    data class Exchange(
+        val sourceDeviceId: String,
+        val viewerDeviceId: String,
+        val id: String,
+        val screen: Boolean,
+        val kind: String,
+        val data: String,
+    ) : TerminalFrame
+
     /** Client to relay, always first. */
     @Serializable @SerialName("client_hello") data class ClientHello(val protocol: Int) : TerminalFrame
 
@@ -117,6 +156,7 @@ sealed interface TerminalFrame {
         val sources: List<TerminalSource>,
         /** Protocol 3: the emulator screens this device may watch. */
         val screens: List<ScreenSource> = emptyList(),
+        val starters: List<TerminalStarter> = emptyList(),
     ) : TerminalFrame
 
     /** Source to relay: share or re-share a session with these devices of the same account. */
@@ -145,6 +185,7 @@ sealed interface TerminalFrame {
         val seq: Long,
         val data: String,
         val sourceDeviceId: String = "",
+        val counter: Long = -1,
     ) : TerminalFrame
 
     /** Source to one newly attached viewer: recent output to start from. */
@@ -158,6 +199,7 @@ sealed interface TerminalFrame {
         val rows: Int,
         val data: String,
         val sourceDeviceId: String = "",
+        val counter: Long = -1,
     ) : TerminalFrame
 
     @Serializable
@@ -167,6 +209,8 @@ sealed interface TerminalFrame {
         val cols: Int,
         val rows: Int,
         val sourceDeviceId: String = "",
+        val counter: Long = -1,
+        val data: String = "",
     ) : TerminalFrame
 
     /**
@@ -181,6 +225,7 @@ sealed interface TerminalFrame {
         val sessionId: String,
         val data: String,
         val viewerDeviceId: String = "",
+        val counter: Long = -1,
     ) : TerminalFrame
 
     /** Viewer to relay. Start and stop watching. */
@@ -276,6 +321,8 @@ sealed interface TerminalFrame {
         val viewerDeviceId: String = "",
         val dx: Float = 0f,
         val dy: Float = 0f,
+        val counter: Long = -1,
+        val data: String = "",
     ) : TerminalFrame
 
     /**
@@ -317,7 +364,7 @@ val SCREEN_TOUCH_PHASES = setOf("down", "move", "up", "cancel")
 val SCREEN_KEYS =
     setOf("back", "home", "recents", "power", "volume_up", "volume_down", "enter", "delete", "up", "down", "left", "right")
 
-/** True for an input event a screen could carry out; checked by the relay and again by the source. */
+/** True for an input event a screen could carry out; checked by the source after decryption. */
 fun TerminalFrame.ScreenInput.wellFormed(): Boolean =
     when (kind) {
         "touch" -> phase in SCREEN_TOUCH_PHASES && x in 0f..1f && y in 0f..1f
@@ -366,7 +413,7 @@ class ScreenVideoFrame(
 private const val SCREEN_VIDEO_KIND: Byte = 1
 
 /** Null for anything that is not a well-formed video frame within the limits. */
-fun decodeScreenVideoFrame(bytes: ByteArray): ScreenVideoFrame? {
+fun decodeScreenVideoFrame(bytes: ByteArray, encrypted: Boolean = false): ScreenVideoFrame? {
     if (bytes.size < 12 || bytes[0] != SCREEN_VIDEO_KIND || bytes[1].toInt() !in 0..1) return null
     var sequence = 0L
     for (index in 0 until 8) sequence = (sequence shl 8) or (bytes[2 + index].toLong() and 0xff)
@@ -375,7 +422,8 @@ fun decodeScreenVideoFrame(bytes: ByteArray): ScreenVideoFrame? {
     val screenLength = bytes[11 + sourceLength].toInt() and 0xff
     val start = 12 + sourceLength + screenLength
     if (screenLength !in 1..SCREEN_ID_MAX_CHARS || bytes.size <= start) return null
-    if (sequence < 0 || bytes.size - start > SCREEN_VIDEO_MAX_BYTES) return null
+    val overhead = if (encrypted) SCREEN_VIDEO_OVERHEAD else 0
+    if (sequence < 0 || bytes.size - start - overhead !in 1..SCREEN_VIDEO_MAX_BYTES) return null
     return try {
         ScreenVideoFrame(
             bytes.decodeToString(11, 11 + sourceLength, throwOnInvalidSequence = true),

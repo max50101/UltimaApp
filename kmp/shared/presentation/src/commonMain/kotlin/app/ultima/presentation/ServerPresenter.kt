@@ -2,6 +2,7 @@ package app.ultima.presentation
 
 import app.ultima.domain.*
 import kotlin.random.Random
+import kotlin.time.TimeSource
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.*
 import kotlinx.coroutines.sync.Mutex
@@ -17,21 +18,61 @@ class ServerPresenter(
     private val joining: AccountJoining? = null,
     /** Finds servers on the local network for joining; without it the address is typed. */
     private val discovery: ServerDiscovery? = null,
+    /** Confirming device keys without relying on the server (ADR-042); without it nothing is confirmed. */
+    private val confirming: KeyConfirming? = null,
+    /** Milliseconds that only move forward: how long a number has been on screen (ADR-042). */
+    private val monotonic: () -> Long = TimeSource.Monotonic.markNow().let { start -> { start.elapsedNow().inWholeMilliseconds } },
 ) {
     private val mutable =
-        MutableStateFlow(ServerState(defaultDeviceName = deviceName, joinAvailable = joining != null))
+        MutableStateFlow(
+            ServerState(
+                defaultDeviceName = deviceName,
+                joinAvailable = joining != null,
+                confirmAvailable = confirming != null && joining != null,
+            )
+        )
     val state = mutable.asStateFlow()
     private val gate = Mutex()
     private var observedVersion = -1L
     private var pendingPair: ServerIntent.Pair? = null
     private var linkExpiresAt = 0L
     private var joinExpiresAt = 0L
+    /** Until then the device list is read again with every synchronization; see [followConfirmation]. */
+    private var confirmingUntil = 0L
     private val declined = mutableSetOf<String>()
+
+    /** Join requests the user declined or whose number ran out here; not shown again whatever the server lists. */
+    private val closedJoins = MutableStateFlow(emptySet<String>())
+
+    /**
+     * When each number now on screen was first shown, by [monotonic]. Like [closedJoins] it is
+     * replaced whole, because the timer that takes numbers off the screen does not wait for the
+     * gate: a server that keeps a call hanging must not keep a number up.
+     */
+    private val numberShownAt = MutableStateFlow(emptyMap<String, Long>())
 
     private fun List<PairRequest>.undeclined() = filterNot { it.id in declined }
 
     private suspend fun loadDevices() {
-        val (devices, requests) = sync.devices()
+        val (devices, requests) =
+            try {
+                sync.devices()
+            } catch (failure: Exception) {
+                // What the list said about keys came from an earlier reading and no longer stands.
+                if (failure !is CancellationException)
+                    mutable.update {
+                        it.copy(
+                            status =
+                                it.status.copy(
+                                    devices =
+                                        it.status.devices.map { device ->
+                                            if (device.trust == KeyTrust.THIS_DEVICE) device else device.copy(trust = KeyTrust.UNKNOWN)
+                                        }
+                                )
+                        )
+                    }
+                throw failure
+            }
         mutable.update {
             it.copy(status = it.status.copy(devices = devices, requests = requests.undeclined()))
         }
@@ -43,6 +84,7 @@ class ServerPresenter(
             changed()
             observedVersion = status.workspaceVersion
         }
+        val check = if (status.connected) confirming?.keyCheck() else null
         val age = status.lastSync?.let { ((now() - it).coerceAtLeast(0) / 1000) }
         val label =
             when {
@@ -53,6 +95,7 @@ class ServerPresenter(
             }
         mutable.update {
             it.copy(
+                keyCheck = check,
                 lastSyncLabel = label,
                 pausedLabels =
                     status.time?.pausedSessions.orEmpty().associate { row ->
@@ -77,6 +120,7 @@ class ServerPresenter(
         launch { awaitApproval() }
         launch { followJoin() }
         launch { watchJoinRequests() }
+        launch { expireShownNumbers() }
         gate.withLock {
             protect(userIntent = false) {
                 sync.reconnect()
@@ -89,12 +133,27 @@ class ServerPresenter(
                 protect(userIntent = false) {
                     sync.synchronize()
                     refresh()
+                    followConfirmation()
                     failures = 0
                 }
                 if (state.value.error != null) failures = (failures + 1).coerceAtMost(5)
             }
             delay((5_000L shl failures) + Random.nextLong(1000))
         }
+    }
+
+    /**
+     * Two devices confirm each other in turns, each when it next looks at the server. For a while
+     * after this device did its part the list is read again, so what the other device answered
+     * shows by itself. Runs inside the gate.
+     */
+    private suspend fun followConfirmation() {
+        if (confirming == null || now() >= confirmingUntil || !state.value.status.connected) return
+        loadDevices()
+    }
+
+    private fun expectConfirmation() {
+        confirmingUntil = now() + CONFIRM_FOLLOW_MILLIS
     }
 
     /**
@@ -110,6 +169,7 @@ class ServerPresenter(
                 while (true) {
                     val left = ((linkExpiresAt - now()) / 1000).toInt()
                     if (left <= 0) {
+                        confirming?.dropLinkSecret()
                         mutable.update { it.copy(pairingLink = null, pairingSecondsLeft = 0) }
                         break
                     }
@@ -148,6 +208,7 @@ class ServerPresenter(
                                 )
                             ) {
                                 pendingPair = null
+                                expectConfirmation()
                                 refresh()
                                 mutable.update { it.copy(waitingApproval = false, error = null) }
                             }
@@ -244,6 +305,7 @@ class ServerPresenter(
                 JoinRequestState.EXPIRED -> JoinStage.EXPIRED
             }
         if (next == null) {
+            expectConfirmation()
             refresh()
             mutable.update { it.copy(join = null, error = null) }
         } else
@@ -270,15 +332,18 @@ class ServerPresenter(
                     val requests =
                         gate.withLock {
                             try {
-                                joining.joinRequests()
+                                listJoins(joining)
                             } catch (cancelled: CancellationException) {
                                 throw cancelled
                             } catch (_: Exception) {
-                                // An older server or a lost connection; the periodic synchronization reports it.
+                                // An older server or a lost connection; the periodic synchronization
+                                // reports it. Nothing can be said about the requests now, so nothing
+                                // stays on screen: a number the server may have dropped is not left
+                                // there for the user to compare.
+                                mutable.update { it.copy(joinApprovals = emptyList()) }
                                 null
                             }
                         }
-                    if (requests != null) mutable.update { it.copy(joinApprovals = requests.open()) }
                     delay(if (requests.isNullOrEmpty()) JOIN_WATCH_MILLIS else REQUEST_POLL_MILLIS)
                 }
             }
@@ -286,14 +351,49 @@ class ServerPresenter(
 
     private fun List<JoinApproval>.open() =
         filter {
-            it.state == JoinRequestState.WAITING_FOR_APPROVER ||
-                it.state == JoinRequestState.WAITING_FOR_REVEAL ||
-                it.state == JoinRequestState.READY_TO_COMPARE
+            it.id !in closedJoins.value &&
+                (it.state == JoinRequestState.WAITING_FOR_APPROVER ||
+                    it.state == JoinRequestState.WAITING_FOR_REVEAL ||
+                    it.state == JoinRequestState.READY_TO_COMPARE)
         }
+
+    /**
+     * Reads the join requests into the state, with the warning about one that ended abnormally,
+     * and notes when a number first came on screen. Runs inside the gate.
+     */
+    private suspend fun listJoins(joining: AccountJoining): List<JoinApproval> {
+        val requests = joining.joinRequests().open()
+        val warning = joining.joinWarning()
+        val at = monotonic()
+        numberShownAt.update { earlier ->
+            requests.filter { it.code != null }.associate { it.id to (earlier[it.id] ?: at) }
+        }
+        mutable.update { it.copy(joinApprovals = requests, joinWarning = warning ?: it.joinWarning) }
+        return requests
+    }
+
+    /**
+     * A number leaves the screen after [NUMBER_LIFE_MILLIS] by this device's own clock, whether
+     * or not the server answers anything in the meantime (ADR-042): a number the user can still
+     * read is a number the user can still be made to confirm.
+     */
+    private suspend fun expireShownNumbers() {
+        while (true) {
+            delay(1_000)
+            val at = monotonic()
+            val old = numberShownAt.value.filterValues { at - it >= NUMBER_LIFE_MILLIS }.keys.toSet()
+            if (old.isEmpty()) continue
+            closedJoins.update { it + old }
+            numberShownAt.update { it - old }
+            mutable.update { it.copy(joinApprovals = it.joinApprovals.open()) }
+        }
+    }
 
     private suspend fun pair(attempt: ServerIntent.Pair) {
         pendingPair = null
         mutable.update { it.copy(waitingApproval = false) }
+        // Kept in memory only, for the device that made the link to recognize this one's keys.
+        confirming?.useLinkSecret(attempt.linkSecret)
         val paired =
             sync.pair(
                 attempt.connection,
@@ -305,7 +405,7 @@ class ServerPresenter(
         if (!paired) {
             pendingPair = attempt
             mutable.update { it.copy(waitingApproval = true) }
-        }
+        } else expectConfirmation()
     }
 
     /**
@@ -341,21 +441,39 @@ class ServerPresenter(
         protect {
             when (intent) {
                 ServerIntent.FindServers -> Unit
+                ServerIntent.DismissJoinWarning -> {
+                    mutable.update { it.copy(joinWarning = null) }
+                    return@protect
+                }
                 is ServerIntent.StartJoin -> startJoin(intent)
                 ServerIntent.CancelJoin -> {
                     joining?.cancelJoin()
                     mutable.update { it.copy(join = null) }
                 }
+                is ServerIntent.ShowJoinNumber -> {
+                    val joining = joining ?: return@protect
+                    try {
+                        joining.answerJoin(intent.id)
+                    } finally {
+                        // Also after a refusal: what is open may have changed.
+                        listJoins(joining)
+                    }
+                }
                 is ServerIntent.AllowJoin -> {
                     val joining = joining ?: return@protect
                     joining.allowJoin(intent.id)
-                    mutable.update { it.copy(joinApprovals = joining.joinRequests().open()) }
+                    expectConfirmation()
+                    listJoins(joining)
                     loadDevices()
                 }
                 is ServerIntent.DeclineJoin -> {
                     val joining = joining ?: return@protect
+                    // Declined here is gone here, also when the server does not take the decline
+                    // or keeps listing the request: the dialog must not be kept open from outside.
+                    closedJoins.update { it + intent.id }
+                    mutable.update { it.copy(joinApprovals = it.joinApprovals.open()) }
                     joining.declineJoin(intent.id)
-                    mutable.update { it.copy(joinApprovals = joining.joinRequests().open()) }
+                    listJoins(joining)
                 }
                 is ServerIntent.Pair -> pair(intent)
                 is ServerIntent.PairWithLink -> {
@@ -367,14 +485,28 @@ class ServerPresenter(
                             intent.deviceName,
                             intent.linkGuest,
                             intent.sessionOnly,
+                            link.secret,
                         )
                     )
+                }
+                ServerIntent.CompareNumber -> {
+                    val confirming = confirming ?: throw SyncFailure("Confirming devices is unavailable here.")
+                    val progress = confirming.startKeyComparison()
+                    joinExpiresAt = progress.expiresAt
+                    mutable.update { it.copy(join = JoinView(JoinStage.WAITING)) }
+                }
+                is ServerIntent.AnswerKeyCheck -> {
+                    confirming?.answerKeyCheck(intent.same)
+                    expectConfirmation()
+                    if (sync.status().connected) loadDevices()
                 }
                 ServerIntent.CancelPairing -> {
                     pendingPair = null
                     mutable.update { it.copy(waitingApproval = false) }
                 }
                 is ServerIntent.Decline -> {
+                    // The device the link was for is turned away; its secret part goes too.
+                    confirming?.dropLinkSecret()
                     declined += intent.id
                     mutable.update {
                         it.copy(status = it.status.copy(requests = it.status.requests.undeclined()))
@@ -399,7 +531,10 @@ class ServerPresenter(
                     val connection =
                         sync.status().account?.connection
                             ?: throw SyncFailure("Connect this workspace before adding a device.")
-                    val link = PairingLink(connection, code).encode()
+                    // The secret part stays out of every request; the device that pastes the
+                    // link and this one use it to recognize each other's keys (ADR-042).
+                    val link = PairingLink(connection, code, confirming?.newLinkSecret()).encode()
+                    expectConfirmation()
                     linkExpiresAt = now() + LINK_LIFE_MILLIS
                     declined.clear()
                     mutable.update {
@@ -409,13 +544,19 @@ class ServerPresenter(
                         )
                     }
                 }
-                ServerIntent.HideCode -> mutable.update { it.copy(pairingLink = null) }
+                ServerIntent.HideCode -> {
+                    // A link taken off the screen before a device was approved is given up whole.
+                    // After approval the link is gone already and its secret part is still owed.
+                    if (state.value.pairingLink != null) confirming?.dropLinkSecret()
+                    mutable.update { it.copy(pairingLink = null) }
+                }
                 ServerIntent.RefreshDevices -> {
                     loadDevices()
                     return@protect
                 }
                 is ServerIntent.Confirm -> {
                     sync.confirmPairing(intent.id)
+                    expectConfirmation()
                     // The link has done its job; the joining device finishes by itself.
                     mutable.update { it.copy(pairingLink = null) }
                     loadDevices()
@@ -438,6 +579,8 @@ class ServerPresenter(
         const val JOIN_WATCH_MILLIS = 5_000L
         const val BROWSE_MILLIS = 3_000L
         const val EXPIRY_GRACE_MILLIS = 30_000L
+        const val CONFIRM_FOLLOW_MILLIS = 120_000L
+        const val NUMBER_LIFE_MILLIS = 180_000L
         const val UNAVAILABLE =
             "Server unavailable or request rejected. Local work is preserved. Check the connection or re-pair if this device was revoked."
     }

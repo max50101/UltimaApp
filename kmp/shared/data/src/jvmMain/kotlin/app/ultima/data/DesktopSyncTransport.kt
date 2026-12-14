@@ -432,8 +432,28 @@ class DesktopSyncTransport(
     override suspend fun confirm(connection: ServerConnection, token: String, id: String) =
         request<Unit>(connection, token, "/v1/pair/${safeId(id)}/confirm", "{}")
 
+    override suspend fun revokeSigned(connection: ServerConnection, token: String, removal: DeviceRemoval) =
+        request<Unit>(connection, token, "/v1/devices/revoke-signed", json.encodeToString(removal))
+
     override suspend fun revoke(connection: ServerConnection, token: String, id: String) =
         request<Unit>(connection, token, "/v1/devices/${safeId(id)}/revoke", "{}")
+
+    override suspend fun publishDeviceKeys(
+        connection: ServerConnection,
+        token: String,
+        deviceId: String,
+        keys: DevicePublicKeys,
+    ) = request<Unit>(connection, token, "/v1/devices/${safeId(deviceId)}/keys", json.encodeToString(keys))
+
+    override suspend fun deviceKeys(connection: ServerConnection, token: String) =
+        request<List<DeviceKeyEntry>>(connection, token, "/v1/devices/keys")
+
+    override suspend fun signDeviceKeys(
+        connection: ServerConnection,
+        token: String,
+        deviceId: String,
+        request: SignDeviceKeys,
+    ) = request<Unit>(connection, token, "/v1/devices/${safeId(deviceId)}/signature", json.encodeToString(request))
 
     override suspend fun requestAccountJoin(endpoint: String, request: AccountJoinRequest): RecordedJoin {
         val connection = ServerConnection(endpoint)
@@ -451,6 +471,9 @@ class DesktopSyncTransport(
             client.close()
         }
     }
+
+    override suspend fun requestAccountJoinTrusted(connection: ServerConnection, request: AccountJoinRequest) =
+        request<AccountJoinTicket>(connection, null, "/v1/join/request", json.encodeToString(request))
 
     override suspend fun accountJoinStatus(connection: ServerConnection, poll: AccountJoinPoll) =
         request<AccountJoinStatus>(connection, null, "/v1/join/status", json.encodeToString(poll))

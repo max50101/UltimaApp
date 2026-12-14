@@ -91,6 +91,27 @@ class TerminalsPresenterTest {
             get() = state.value.remote
             set(value) = state.update { it.copy(remote = value) }
 
+        var startsEnabled = false
+        var locked: Boolean
+            get() = state.value.startLocked
+            set(value) = state.update { it.copy(startLocked = value) }
+        var starters: List<RemoteStarter>
+            get() = state.value.starters
+            set(value) = state.update { it.copy(starters = value) }
+        var keyringAvailable = true
+        override suspend fun configureStarts(preferences: TerminalPreferences, password: String?, reenable: Boolean) {
+            startsEnabled = false
+            if (preferences.startPassword && !keyringAvailable) throw SyncFailure("Unlock the key store.")
+            if (reenable) locked = false
+            startsEnabled = preferences.startNew && !locked
+        }
+
+        override suspend fun startRemote(deviceId: String, password: String): RemoteTerminal {
+            if (password != "example") throw SyncFailure("Wrong password.")
+            return RemoteTerminal(deviceId, "Laptop", "remote", "Terminal 1", 80, 24, input = true)
+                .also { remote = listOf(it) }
+        }
+
         override suspend fun run() = Unit
 
         override fun reconnectNow() {
@@ -238,6 +259,70 @@ class TerminalsPresenterTest {
     }
 
     @Test
+    fun startsNeedBothSwitchesAndLockoutNeedsAnExplicitLocalAction() = runBlocking {
+        val sharing = Sharing(emptyList())
+        val stored = Stored()
+        val presenter = TerminalsPresenter(Host(), sharing, stored)
+        presenter.handle(TerminalsIntent.StartNew(true))
+        assertFalse(stored.saved.startNew)
+        presenter.handle(TerminalsIntent.ShareNew(true))
+        presenter.handle(TerminalsIntent.TypeNew(true))
+        presenter.handle(TerminalsIntent.StartPassword("example"))
+        presenter.handle(TerminalsIntent.StartNew(true))
+        assertTrue(stored.saved.startPassword)
+        assertTrue(sharing.startsEnabled)
+        presenter.handle(TerminalsIntent.TypeNew(false))
+        assertFalse(sharing.startsEnabled)
+        presenter.handle(TerminalsIntent.TypeNew(true))
+        assertFalse(stored.saved.startNew)
+        presenter.handle(TerminalsIntent.StartNew(true))
+        presenter.handle(TerminalsIntent.ShareNew(false))
+        assertFalse(sharing.startsEnabled)
+        presenter.handle(TerminalsIntent.ShareNew(true))
+        presenter.handle(TerminalsIntent.StartNew(true))
+
+        sharing.locked = true
+        val reopened = TerminalsPresenter(Host(), sharing, stored)
+        val running = launch { reopened.run() }
+        withTimeout(5000) { reopened.state.first { it.sharing.startLocked } }
+        assertFalse(reopened.state.value.preferences.startNew)
+        reopened.handle(TerminalsIntent.Zoom(1))
+        assertTrue(sharing.locked)
+        reopened.handle(TerminalsIntent.StartNew(true))
+        assertTrue(sharing.startsEnabled)
+        assertFalse(sharing.locked)
+        running.cancelAndJoin()
+
+        sharing.keyringAvailable = false
+        val missing = TerminalsPresenter(Host(), sharing, stored)
+        val retry = launch { missing.run() }
+        withTimeout(5000) { missing.state.first { it.error != null } }
+        assertFalse(missing.state.value.preferences.startNew)
+        assertTrue(missing.state.value.preferences.startPassword)
+        assertFalse(sharing.startsEnabled)
+        retry.cancelAndJoin()
+    }
+
+    @Test
+    fun startingElsewhereSelectsTheReturnedSessionAndNeverOpensALocalOne() = runBlocking {
+        val host = Host()
+        val sharing = Sharing(emptyList())
+        val presenter = TerminalsPresenter(host, sharing)
+        presenter.handle(TerminalsIntent.StartRemote("laptop", "example"))
+        assertContains(presenter.state.value.error.orEmpty(), "no longer offering")
+        sharing.starters = listOf(RemoteStarter("laptop", "Laptop", password = true))
+        presenter.handle(TerminalsIntent.StartRemote("laptop"))
+        assertContains(presenter.state.value.error.orEmpty(), "Enter the password")
+        presenter.handle(TerminalsIntent.StartRemote("laptop", "wrong"))
+        assertEquals("Wrong password.", presenter.state.value.error)
+        assertNull(presenter.state.value.viewing)
+        presenter.handle(TerminalsIntent.StartRemote("laptop", "example"))
+        assertEquals(sharing.remote.single(), presenter.state.value.viewing)
+        assertNull(presenter.state.value.error)
+        assertTrue(host.open.isEmpty())
+    }
+
+    @Test
     fun aNewTerminalIsSharedOnlyWhenThisDeviceChoseSoAndStartsPrivateWhenSharingIsImpossible() = runBlocking {
         val laptop = PairedDevice("laptop", "Laptop", false)
         val sharing = Sharing(listOf(laptop))
@@ -338,18 +423,20 @@ class TerminalsPresenterTest {
         assertContains(presenter.state.value.error.orEmpty(), "does not support typing")
 
         // The log is read again when the shares change, and says who, when and how much.
+        log.record(TerminalAuditEntry(TerminalAuditKind.STARTED_REMOTELY, 0, 0, "build", "laptop", "Laptop"))
         log.record(TerminalAuditEntry(TerminalAuditKind.ALLOWED, 1, 1, "build"))
         log.record(TerminalAuditEntry(TerminalAuditKind.TYPING, 2, 3, "build", "laptop", "Laptop", 1))
         log.record(TerminalAuditEntry(TerminalAuditKind.TYPING, 4, 5, "build", "gone", null, 12))
         log.record(TerminalAuditEntry(TerminalAuditKind.STOPPED, 6, 6, "build"))
         presenter.handle(TerminalsIntent.Share("t1", false))
-        withTimeout(5000) { presenter.state.first { it.audit.size == 4 } }
+        withTimeout(5000) { presenter.state.first { it.audit.size == 5 } }
         assertEquals(
             listOf(
                 "at 6 · Typing stopped in “build”",
                 "at 4 – at 5 · A paired device typed 12 bytes in “build”",
                 "at 2 – at 3 · Laptop typed 1 byte in “build”",
                 "at 1 · Typing allowed in “build”",
+                "at 0 · Laptop started “build”",
             ),
             presenter.state.value.audit,
         )
@@ -677,6 +764,52 @@ class TerminalsPresenterTest {
         assertEquals('6'.code.toByte(), withTimeout(5_000) { presenter.frames("emulator-5556").first() }.bytes[0])
         assertNull(kotlinx.coroutines.withTimeoutOrNull(700) { presenter.frames("emulator-9999").first() })
         running.cancelAndJoin()
+    }
+
+    @Test
+    fun restartWaitsForRealListingsAndFlushesTheLastResizeOnShutdown() = runBlocking {
+        val local = emulator(5554)
+        val remote = RemoteScreen("mac-1", "Mac", local.id, "Pixel", 720, 1600, control = false)
+        val shared = Shared()
+        val screens = Screens()
+        val complete = kotlinx.coroutines.CompletableDeferred<Unit>()
+        val starting = object : DeviceScreenHost by screens {
+            override val listings = kotlinx.coroutines.flow.flow {
+                complete.await()
+                screens.screens.collect { emit(it) }
+            }
+        }
+        val both = listOf(remoteKey(remote), local.id)
+        val store = ScreenStore(DeviceScreenPreferences(windows = both))
+        fun presenter() = TerminalsPresenter(Host(), screens = starting, screenSettings = store, screenSharing = shared)
+        val first = presenter()
+        val running = launch { first.run() }
+        withTimeout(5000) { first.state.first { it.pane.looking } }
+        assertEquals(both, first.state.value.pane.windows)
+        screens.listed.value = listOf(local)
+        complete.complete(Unit)
+        shared.state.value = ScreenSharingStatus(listOf(remote), available = true, listed = true)
+        val restored = withTimeout(5000) { first.state.first { it.pane.items.size == 2 } }.pane
+        assertEquals(both, restored.windows)
+        assertFalse(restored.open)
+        assertTrue(restored.inPane.isEmpty())
+        val bounds = EmulatorWindowBounds(-800, 22, 400, 800, true)
+        first.handle(TerminalsIntent.WindowBounds(local.id, bounds))
+        first.handle(TerminalsIntent.WindowBounds("unknown", bounds))
+        first.handle(TerminalsIntent.AttachScreen(remoteKey(remote)))
+        running.cancelAndJoin()
+        assertEquals(listOf(local.id), store.stored.windows)
+        assertEquals(mapOf(local.id to bounds), store.stored.windowBounds)
+        val again = presenter()
+        val reopened = launch { again.run() }
+        val pane = withTimeout(5000) { again.state.first { it.pane.screens.isNotEmpty() } }.pane
+        assertEquals(bounds, pane.windowBounds[local.id])
+        assertEquals(listOf(local.id), pane.windows)
+        screens.listed.value = emptyList()
+        withTimeout(5000) { again.state.first { it.pane.windows.isEmpty() } }
+        reopened.cancelAndJoin()
+        assertTrue(store.stored.windows.isEmpty())
+        assertEquals(bounds, store.stored.windowBounds[local.id])
     }
 
     @Test

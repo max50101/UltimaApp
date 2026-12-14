@@ -9,7 +9,7 @@ import java.util.UUID
 
 internal class PgAccountJoinRepository(private val connection: Connection) : AccountJoinRepository {
     private val columns =
-        "id, account_number, device_id, device_name, commitment, approver_value, new_value, state, collected, expires_at, decline_reason, approver_device"
+        "id, account_number, device_id, device_name, commitment, approver_value, new_value, state, collected, expires_at, decline_reason, approver_device, confirm_only, form"
 
     private val live = "expires_at > ? AND state <> 'DECLINED' AND collected = FALSE"
 
@@ -38,14 +38,16 @@ internal class PgAccountJoinRepository(private val connection: Connection) : Acc
         commitment: String,
         now: Long,
         expiresAt: Long,
+        confirmOnly: Boolean,
+        form: String?,
     ) {
         connection.execute(
             """
             INSERT INTO account_join(id, account_number, device_id, device_name, secret_hash, commitment,
-                state, created_at, expires_at)
-            VALUES (?, ?, ?, ?, ?, ?, 'WAITING_FOR_APPROVER', ?, ?)
+                state, created_at, expires_at, confirm_only, form)
+            VALUES (?, ?, ?, ?, ?, ?, 'WAITING_FOR_APPROVER', ?, ?, ?, ?)
             """.trimIndent(),
-            id, number, deviceId, deviceName, secretHash, commitment, now, expiresAt,
+            id, number, deviceId, deviceName, secretHash, commitment, now, expiresAt, confirmOnly, form,
         )
     }
 
@@ -99,5 +101,7 @@ internal class PgAccountJoinRepository(private val connection: Connection) : Acc
             row.getLong("expires_at"),
             row.getString("decline_reason"),
             row.getObject("approver_device", UUID::class.java),
+            row.getBoolean("confirm_only"),
+            row.getString("form"),
         )
 }

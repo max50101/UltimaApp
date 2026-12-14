@@ -1,6 +1,8 @@
 package app.ultima.data
 
 import app.ultima.data.db.UltimaDatabase
+import app.ultima.domain.CredentialStore
+import app.ultima.domain.SyncFailure
 import app.ultima.domain.TERMINAL_FONT_DEFAULT
 import app.ultima.domain.TERMINAL_FONT_MAX
 import app.ultima.domain.TerminalPreferences
@@ -28,6 +30,106 @@ class TerminalSettingsTest {
             assertEquals(TERMINAL_FONT_MAX, settings.load().fontSize)
             UltimaDatabase(driver).deviceSettingsQueries.put("terminal.font_size", "big")
             assertEquals(TERMINAL_FONT_DEFAULT, settings.load().fontSize)
+        }
+    }
+
+    private val guarded = TerminalPreferences(shareNew = true, typeNew = true, startNew = true, startPassword = true)
+
+    private class Vault : CredentialStore {
+        val records = mutableMapOf<String, String>()
+        var available = true
+        override suspend fun read(key: String) = if (available) records[key] else null
+        override suspend fun write(key: String, credential: String): Boolean {
+            if (!available) return false
+            records[key] = credential
+            return true
+        }
+        override suspend fun remove(key: String) = records.remove(key) != null
+    }
+
+    @Test
+    fun remoteStartRequiresSharingTypingAndVisibleTerminals() = runBlocking {
+        val path = Files.createTempDirectory("ultima-start-").resolve("ultima.db")
+        openDesktopDatabase(path).use { driver ->
+            val settings = SqlTerminalSettings(driver, Dispatchers.Unconfined)
+            val access = RemoteStartAccess(driver, Dispatchers.Unconfined, Vault(), path.toString())
+            assertFalse(access.verify(""))
+            val open = guarded.copy(startPassword = false)
+            for (off in listOf(open.copy(shareNew = false), open.copy(typeNew = false), open.copy(startNew = false))) {
+                settings.save(off)
+                access.configure(off, null)
+                assertFalse(access.enabled)
+                assertFalse(settings.load().startNew)
+            }
+            settings.save(open)
+            access.configure(settings.load(), null)
+            assertTrue(access.verify(""))
+            SqlFeatureVisibility(driver, Dispatchers.Unconfined).setHidden("TERMINALS", true)
+            access.configure(settings.load(), null)
+            assertFalse(access.enabled)
+            SqlFeatureVisibility(driver, Dispatchers.Unconfined).showAll()
+            assertFalse(settings.load().startNew)
+            settings.save(open)
+            val unavailable = Vault().also { it.available = false }
+            val change = RemoteStartAccess(driver, Dispatchers.Unconfined, unavailable, path.toString())
+            change.configure(settings.load(), null)
+            assertTrue(change.enabled)
+            assertFailsWith<SyncFailure> { change.configure(guarded, "a new password") }
+            assertFalse(change.enabled)
+            assertFalse(settings.load().startNew)
+            Unit
+        }
+    }
+
+    @Test
+    fun verifierStaysInTheWorkspaceKeyStoreAndFiveFailuresLockAcrossRestarts() = runBlocking {
+        val path = Files.createTempDirectory("ultima-start-").resolve("ultima.db")
+        val store = Vault()
+        val password = "local workspace test"
+        openDesktopDatabase(path).use { driver ->
+            val settings = SqlTerminalSettings(driver, Dispatchers.Unconfined)
+            val access = RemoteStartAccess(driver, Dispatchers.Unconfined, store, path.toString())
+            access.configure(guarded, password, reenable = true)
+            settings.save(guarded)
+            val record = store.records.values.single()
+            assertTrue(Regex("[0-9a-f]{64}").matches(record))
+            assertTrue(UltimaDatabase(driver).deviceSettingsQueries.all().executeAsList().none {
+                it.value_ == record || it.value_ == password
+            })
+            assertTrue(access.verify(password))
+            val other = RemoteStartAccess(driver, Dispatchers.Unconfined, store, "another workspace")
+            assertFailsWith<SyncFailure> { other.configure(guarded, null) }
+            assertFalse(other.enabled)
+            repeat(4) { assertFalse(access.verify("wrong")) }
+            assertTrue(access.enabled)
+        }
+        openDesktopDatabase(path).use { driver ->
+            val settings = SqlTerminalSettings(driver, Dispatchers.Unconfined)
+            val access = RemoteStartAccess(driver, Dispatchers.Unconfined, store, path.toString())
+            access.configure(settings.load(), null)
+            assertTrue(access.enabled)
+            assertFalse(access.verify("wrong"))
+            assertTrue(access.locked)
+            assertFalse(access.enabled)
+            assertFalse(settings.load().startNew)
+            // A stale save from the presenter must not undo the lockout.
+            settings.save(guarded)
+            assertFalse(settings.load().startNew)
+            val reopened = RemoteStartAccess(driver, Dispatchers.Unconfined, store, path.toString())
+            reopened.configure(guarded, null)
+            assertTrue(reopened.locked)
+            assertFalse(reopened.verify(password))
+            reopened.configure(guarded, null, reenable = true)
+            assertFalse(reopened.locked)
+            assertTrue(reopened.verify(password))
+            settings.save(guarded)
+            store.available = false
+            assertFalse(reopened.verify(password))
+            assertFalse(settings.load().startNew)
+            assertFalse(reopened.enabled)
+            assertFailsWith<SyncFailure> { reopened.configure(guarded, password, reenable = true) }
+            assertFalse(reopened.enabled)
+            assertEquals(0L, UltimaDatabase(driver).outboxQueries.changedRows().executeAsOne())
         }
     }
 }

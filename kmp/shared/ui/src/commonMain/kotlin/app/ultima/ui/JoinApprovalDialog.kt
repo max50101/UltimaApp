@@ -23,6 +23,14 @@ import app.ultima.presentation.*
  * ADR-034: a device of the account signing in again is named as such, with what allowing does to
  * its previous sign-in. A device removed from the account, and a request that claims to be this
  * very device, can only be declined.
+ *
+ * ADR-042: the same number also speaks for both devices' keys, so the comparison is what confirms
+ * them. A device that is already connected may ask only for that; allowing then changes nothing
+ * about its sign-in.
+ *
+ * The device shows a number only for the one request the user asks it for, here, with "Show the
+ * number": every number shown is a guess the server gets at the comparison, so none is given
+ * unasked. The tick box below belongs to one request and one number and starts empty for each.
  */
 @Composable
 internal fun JoinApprovalDialog(request: JoinApproval, state: ServerState, onIntent: (ServerIntent) -> Unit) {
@@ -40,6 +48,7 @@ internal fun JoinApprovalDialog(request: JoinApproval, state: ServerState, onInt
                     JoinKind.AGAIN -> "${request.deviceName} is signing in again"
                     JoinKind.REMOVED -> "${request.deviceName} was removed from this account"
                     JoinKind.THIS_DEVICE -> "A request uses this device's identity"
+                    JoinKind.CONFIRM -> "Confirm ${request.deviceName}?"
                 }
             )
         },
@@ -48,8 +57,12 @@ internal fun JoinApprovalDialog(request: JoinApproval, state: ServerState, onInt
                 Modifier.semantics { liveRegion = LiveRegionMode.Polite },
                 verticalArrangement = Arrangement.spacedBy(12.dp),
             ) {
+                // What happened to the request before this one, so that this one is not taken for it.
+                state.joinWarning?.let { Text(it, Modifier.testTag("approval-warning"), color = MaterialTheme.colorScheme.error) }
                 if (request.kind == JoinKind.AGAIN)
                     Text("Allowing gives ${request.deviceName} a new sign-in. Its previous sign-in stops working.")
+                if (request.kind == JoinKind.CONFIRM)
+                    Text("${request.deviceName} is already connected to your account and asks to compare a number. Allowing tells both devices that the keys the server shows for the other one are really its own. Nothing about its sign-in changes.")
                 when {
                     request.kind == JoinKind.REMOVED ->
                         Text("It cannot sign in with the account ID. Decline this request. To bring the device back, connect it with a connection link.")
@@ -64,8 +77,10 @@ internal fun JoinApprovalDialog(request: JoinApproval, state: ServerState, onInt
                             fontWeight = FontWeight.SemiBold,
                         )
                         ConsentCheck(same, "${request.deviceName} shows the same code", !state.busy) { same = it }
-                        ScreenNote("If the codes differ, decline: something else may be posing as your server.")
+                        ScreenNote("Look at both screens before you tick the box. If the codes differ, decline: something else may be posing as your server, or standing between your devices.")
                     }
+                    request.state == JoinRequestState.WAITING_FOR_APPROVER ->
+                        Text("Press Show the number only if you started this on ${request.deviceName} yourself, just now. This device then shows a number to compare with the one on ${request.deviceName}. If you did not start it, decline.")
                     request.state == JoinRequestState.READY_TO_COMPARE ->
                         Text("Another of your devices shows the check code for this request. Allow it there, or decline here.")
                     else ->
@@ -78,7 +93,15 @@ internal fun JoinApprovalDialog(request: JoinApproval, state: ServerState, onInt
             }
         },
         confirmButton = {
-            if (!barred)
+            if (!barred && request.state == JoinRequestState.WAITING_FOR_APPROVER)
+                AppButton(
+                    onClick = { onIntent(ServerIntent.ShowJoinNumber(request.id)) },
+                    enabled = !state.busy,
+                    modifier = Modifier.testTag("show-join-number"),
+                ) {
+                    Text("Show the number")
+                }
+            else if (!barred)
                 AppButton(
                     onClick = { onIntent(ServerIntent.AllowJoin(request.id)) },
                     enabled = code != null && same && !state.busy,

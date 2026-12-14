@@ -68,7 +68,13 @@ class ServerPresenterTest {
             requests = emptyList()
         }
 
-        override suspend fun devices() = emptyList<PairedDevice>() to requests
+        var listedDevices = emptyList<PairedDevice>()
+        var devicesFailure: Exception? = null
+
+        override suspend fun devices(): Pair<List<PairedDevice>, List<PairRequest>> {
+            devicesFailure?.let { throw it }
+            return listedDevices to requests
+        }
 
         override suspend fun revokeDevice(id: String) = Unit
     }
@@ -203,7 +209,26 @@ class ServerPresenterTest {
             cancelled++
         }
 
-        override suspend fun joinRequests() = requests
+        var listFailure: Exception? = null
+        var listed = 0
+        var warning: String? = null
+        var declineFailure: Exception? = null
+
+        override suspend fun joinRequests(): List<JoinApproval> {
+            listed++
+            listFailure?.let { throw it }
+            return requests
+        }
+
+        override suspend fun joinWarning() = warning.also { warning = null }
+
+        val answered = mutableListOf<String>()
+        var answerFailure: Exception? = null
+
+        override suspend fun answerJoin(id: String) {
+            answerFailure?.let { throw it }
+            answered += id
+        }
 
         override suspend fun allowJoin(id: String) {
             allowed += id
@@ -211,6 +236,7 @@ class ServerPresenterTest {
         }
 
         override suspend fun declineJoin(id: String) {
+            declineFailure?.let { throw it }
             declined += id
             requests = emptyList()
         }
@@ -304,6 +330,271 @@ class ServerPresenterTest {
         presenter.handle(ServerIntent.DeclineJoin("j2"))
         assertEquals(listOf("j2"), joining.declined)
         assertTrue(presenter.state.value.joinApprovals.isEmpty())
+        loop.cancelAndJoin()
+    }
+
+    /** ADR-042. The secret here is made-up digits. */
+    private class Confirming : KeyConfirming {
+        var secret: String? = "ef".repeat(32)
+        val used = mutableListOf<String?>()
+        var comparisons = 0
+        var check: KeyCheck? = null
+        val answers = mutableListOf<Boolean>()
+
+        override suspend fun newLinkSecret() = secret
+
+        var dropped = 0
+        var late = false
+
+        override suspend fun dropLinkSecret() {
+            dropped++
+        }
+
+        override suspend fun useLinkSecret(secret: String?) {
+            used += secret
+        }
+
+        override suspend fun startKeyComparison(): JoinProgress {
+            comparisons++
+            return JoinProgress(JoinRequestState.WAITING_FOR_APPROVER, Long.MAX_VALUE)
+        }
+
+        override suspend fun keyCheck() = check
+
+        override suspend fun answerKeyCheck(same: Boolean) {
+            answers += same
+            check = null
+            if (late && same) throw SyncFailure("That comparison is too old to count. Nothing was confirmed; compare a number again.")
+        }
+    }
+
+    @Test
+    fun theLinkCarriesASecretPartThatGoesToTheKeyStoreOfThisSessionAndNotToPairing() = runBlocking {
+        val account = LinkedAccount(ServerConnection("https://192.168.0.100:8443", "cd".repeat(32)), "a", "Personal", "d", "Desktop")
+        val sync = Sync().apply { this.account = account }
+        val confirming = Confirming()
+        val presenter = ServerPresenter(sync, {}, { 0 }, joining = Joining(), confirming = confirming)
+        assertTrue(presenter.state.value.confirmAvailable)
+        assertFalse(ServerPresenter(sync, {}, { 0 }).state.value.confirmAvailable)
+
+        // The device that shows the link puts the secret part into it.
+        presenter.handle(ServerIntent.CreateCode)
+        val shown = PairingLink.parse(assertNotNull(presenter.state.value.pairingLink))
+        assertEquals("ef".repeat(32), shown.secret)
+        assertEquals("ab".repeat(32), shown.code)
+        // A device without keys still makes a link, of the old form.
+        confirming.secret = null
+        presenter.handle(ServerIntent.CreateCode)
+        assertNull(PairingLink.parse(assertNotNull(presenter.state.value.pairingLink)).secret)
+
+        // The device that pastes it keeps the secret part aside and pairs with the code alone.
+        val link = PairingLink(account.connection, "ab".repeat(32), "12".repeat(32)).encode()
+        presenter.handle(ServerIntent.PairWithLink(link, "Laptop", true, false, false))
+        assertEquals(listOf<String?>("12".repeat(32)), confirming.used)
+        assertEquals(account.connection to "ab".repeat(32), sync.pairs.single())
+        // An old link clears what an earlier attempt left.
+        presenter.handle(ServerIntent.PairWithLink(PairingLink(account.connection, "ab".repeat(32)).encode(), "Laptop", true, false, false))
+        assertEquals(listOf("12".repeat(32), null), confirming.used)
+        // Typed details have no secret part either.
+        presenter.handle(ServerIntent.Pair(account.connection, "ab".repeat(32), "Laptop", true, false))
+        assertEquals(listOf("12".repeat(32), null, null), confirming.used)
+    }
+
+    @Test
+    fun aConnectedDeviceComparesANumberAndIsAskedItselfWhetherItWasTheSame() = runBlocking {
+        val account = LinkedAccount(ServerConnection("https://192.168.0.100:8443", "cd".repeat(32)), "a", "Personal", "d", "Desktop")
+        val sync = Sync().apply { this.account = account }
+        val joining = Joining()
+        val confirming = Confirming()
+        val presenter = ServerPresenter(sync, {}, { 0 }, joining = joining, confirming = confirming)
+        val loop = launch(Dispatchers.Default) { presenter.run() }
+        until("connects") { presenter.state.value.status.connected }
+
+        presenter.handle(ServerIntent.CompareNumber)
+        assertEquals(1, confirming.comparisons)
+        assertEquals(JoinStage.WAITING, presenter.state.value.join?.stage)
+        // Nothing of joining an account is started for it.
+        assertTrue(joining.started.isEmpty())
+
+        joining.progress = JoinProgress(JoinRequestState.READY_TO_COMPARE, Long.MAX_VALUE, "048213")
+        until("shows the number") { presenter.state.value.join?.code == "048213" }
+        assertNull(presenter.state.value.keyCheck)
+
+        // Allowed on the other device: this one asks its own user before it believes that.
+        confirming.check = KeyCheck("048213")
+        joining.progress = JoinProgress(JoinRequestState.ALLOWED, Long.MAX_VALUE, "048213")
+        until("asks") { presenter.state.value.keyCheck == KeyCheck("048213") }
+        assertNull(presenter.state.value.join)
+        assertTrue(confirming.answers.isEmpty())
+        presenter.handle(ServerIntent.AnswerKeyCheck(true))
+        assertEquals(listOf(true), confirming.answers)
+        assertNull(presenter.state.value.keyCheck)
+
+        // Declined there: no question, and the answer "different" is passed on as it is.
+        presenter.handle(ServerIntent.CompareNumber)
+        joining.progress = JoinProgress(JoinRequestState.DECLINED, Long.MAX_VALUE)
+        until("ends declined") { presenter.state.value.join?.stage == JoinStage.DECLINED }
+        assertNull(presenter.state.value.keyCheck)
+        presenter.handle(ServerIntent.CancelJoin)
+        confirming.check = KeyCheck("111222")
+        presenter.handle(ServerIntent.SyncNow)
+        assertEquals(KeyCheck("111222"), presenter.state.value.keyCheck)
+        presenter.handle(ServerIntent.AnswerKeyCheck(false))
+        assertEquals(listOf(true, false), confirming.answers)
+        assertNull(presenter.state.value.keyCheck)
+
+        // Without the capability the intent says so and starts nothing.
+        val plain = ServerPresenter(sync, {}, { 0 }, joining = joining)
+        plain.handle(ServerIntent.CompareNumber)
+        assertContains(plain.state.value.error.orEmpty(), "unavailable")
+        loop.cancelAndJoin()
+    }
+
+    @Test
+    fun aNumberIsShownOnlyWhenTheUserAsksAndALinkGivenUpTakesItsSecretPartAlong() = runBlocking {
+        val account = LinkedAccount(ServerConnection("https://192.168.0.100:8443", "cd".repeat(32)), "a", "Personal", "d", "Desktop")
+        val sync = Sync().apply { this.account = account }
+        val joining = Joining()
+        val confirming = Confirming()
+        val presenter = ServerPresenter(sync, {}, { 0 }, joining = joining, confirming = confirming)
+        val loop = launch(Dispatchers.Default) { presenter.run() }
+        joining.requests = listOf(JoinApproval("j1", "Mac", JoinRequestState.WAITING_FOR_APPROVER, Long.MAX_VALUE))
+        until("shows the request") { presenter.state.value.joinApprovals.isNotEmpty() }
+        // Watching the requests answers none of them.
+        delay(2500)
+        assertTrue(joining.answered.isEmpty())
+        presenter.handle(ServerIntent.ShowJoinNumber("j1"))
+        assertEquals(listOf("j1"), joining.answered)
+        // A refusal, such as the hourly limit, is said to the user.
+        joining.answerFailure = SyncFailure("This device showed a number 6 times within an hour, which is its limit.")
+        presenter.handle(ServerIntent.ShowJoinNumber("j1"))
+        assertContains(presenter.state.value.error.orEmpty(), "limit")
+        assertEquals(listOf("j1"), joining.answered)
+
+        // Hiding a link that is on screen gives its secret part up; hiding nothing does not.
+        presenter.handle(ServerIntent.HideCode)
+        assertEquals(0, confirming.dropped)
+        presenter.handle(ServerIntent.CreateCode)
+        presenter.handle(ServerIntent.HideCode)
+        assertEquals(1, confirming.dropped)
+        // Approving keeps it: the approved device still has to prove its keys with it.
+        presenter.handle(ServerIntent.CreateCode)
+        presenter.handle(ServerIntent.Confirm("p1"))
+        assertNull(presenter.state.value.pairingLink)
+        presenter.handle(ServerIntent.HideCode)
+        assertEquals(1, confirming.dropped)
+        // Turning the device away gives it up.
+        presenter.handle(ServerIntent.Decline("p2"))
+        assertEquals(2, confirming.dropped)
+
+        // "Yes" to a comparison that ran out is not passed over in silence.
+        confirming.check = KeyCheck("048213")
+        confirming.late = true
+        presenter.handle(ServerIntent.AnswerKeyCheck(true))
+        assertContains(presenter.state.value.error.orEmpty(), "Nothing was confirmed")
+        loop.cancelAndJoin()
+    }
+
+    @Test
+    fun whatHoldsACodeALinkOrItsSecretPartDoesNotPrintIt() {
+        val code = "ab".repeat(32)
+        val secret = "ef".repeat(32)
+        val connection = ServerConnection("https://192.168.0.100:8443", "cd".repeat(32))
+        val link = PairingLink(connection, code, secret).encode()
+        val texts =
+            listOf(
+                ServerIntent.Pair(connection, code, "Laptop", true, false, secret).toString(),
+                ServerIntent.PairWithLink(link, "Laptop", true, false, false).toString(),
+                ServerState(pairingLink = link).toString(),
+                PairingLink(connection, code, secret).toString(),
+            )
+        for (text in texts) assertFalse(code in text || secret in text || link in text)
+    }
+
+    /**
+     * Second review: the number stayed on screen for an hour while the server failed the listing,
+     * because only a successful listing could take it away.
+     */
+    @Test
+    fun aNumberDoesNotStayOnScreenWhenTheServerStopsAnsweringOrKeepsListingIt() = runBlocking {
+        val account = LinkedAccount(ServerConnection("https://192.168.0.100:8443", "cd".repeat(32)), "a", "Personal", "d", "Desktop")
+        val sync = Sync().apply { this.account = account }
+        val joining = Joining()
+        var ticks = 0L
+        val presenter = ServerPresenter(sync, {}, { 0 }, joining = joining, confirming = Confirming(), monotonic = { ticks })
+        val loop = launch(Dispatchers.Default) { presenter.run() }
+        joining.requests = listOf(JoinApproval("j1", "Mac", JoinRequestState.READY_TO_COMPARE, Long.MAX_VALUE, "048213"))
+        until("shows the number") { presenter.state.value.joinApprovals.firstOrNull()?.code == "048213" }
+        // The server fails the listing from now on: nothing can be said about the request, so
+        // nothing of it stays for the user to compare.
+        joining.listFailure = IllegalStateException("503")
+        until("takes the number away") { presenter.state.value.joinApprovals.isEmpty() }
+        assertTrue(presenter.state.value.status.connected)
+
+        // The server lists it again, and keeps listing it for as long as it likes: the number
+        // goes after three minutes by this device's own clock, and does not come back.
+        joining.listFailure = null
+        until("shows it again") { presenter.state.value.joinApprovals.firstOrNull()?.code == "048213" }
+        ticks += 179_000
+        delay(1500)
+        assertEquals("048213", presenter.state.value.joinApprovals.firstOrNull()?.code)
+        ticks += 1_000
+        until("its time is up") { presenter.state.value.joinApprovals.isEmpty() }
+        val before = joining.listed
+        until("listed again") { joining.listed >= before + 2 }
+        assertTrue(presenter.state.value.joinApprovals.isEmpty())
+        // Another request is shown as usual.
+        joining.requests = listOf(JoinApproval("j2", "Mac", JoinRequestState.WAITING_FOR_APPROVER, Long.MAX_VALUE))
+        until("shows the next") { presenter.state.value.joinApprovals.singleOrNull()?.id == "j2" }
+        loop.cancelAndJoin()
+    }
+
+    @Test
+    fun anAbnormalEndIsToldUntilDismissedAndADeclinedRequestCannotBeKeptOpenFromOutside() = runBlocking {
+        val account = LinkedAccount(ServerConnection("https://192.168.0.100:8443", "cd".repeat(32)), "a", "Personal", "d", "Desktop")
+        val sync = Sync().apply { this.account = account }
+        val joining = Joining()
+        val presenter = ServerPresenter(sync, {}, { 0 }, joining = joining, confirming = Confirming())
+        val loop = launch(Dispatchers.Default) { presenter.run() }
+        joining.warning = "The request of Mac that this device showed a number for was taken away."
+        joining.requests = listOf(JoinApproval("j1", "Mac", JoinRequestState.WAITING_FOR_APPROVER, Long.MAX_VALUE))
+        until("tells it") { presenter.state.value.joinWarning != null }
+        // It stays over the next request, which would otherwise look like the last one going on.
+        until("shows the next request") { presenter.state.value.joinApprovals.isNotEmpty() }
+        delay(2500)
+        assertContains(presenter.state.value.joinWarning.orEmpty(), "taken away")
+        presenter.handle(ServerIntent.DismissJoinWarning)
+        assertNull(presenter.state.value.joinWarning)
+
+        // The server refuses the decline and keeps listing the request: it is gone here all the same.
+        joining.declineFailure = IllegalStateException("503")
+        presenter.handle(ServerIntent.DeclineJoin("j1"))
+        assertTrue(presenter.state.value.joinApprovals.isEmpty())
+        delay(2500)
+        assertTrue(presenter.state.value.joinApprovals.isEmpty())
+        assertTrue(joining.declined.isEmpty())
+        loop.cancelAndJoin()
+    }
+
+    @Test
+    fun aListThatCannotBeReadAgainNoLongerSaysConfirmed() = runBlocking {
+        val account = LinkedAccount(ServerConnection("https://192.168.0.100:8443", "cd".repeat(32)), "a", "Personal", "d", "Desktop")
+        val sync = Sync().apply { this.account = account }
+        sync.listedDevices =
+            listOf(
+                PairedDevice("d", "Desktop", false, KeyTrust.THIS_DEVICE),
+                PairedDevice("l", "Laptop", false, KeyTrust.CONFIRMED),
+                PairedDevice("p", "Phone", false, KeyTrust.VOUCHED),
+            )
+        val presenter = ServerPresenter(sync, {}, { 0 }, joining = Joining(), confirming = Confirming())
+        val loop = launch(Dispatchers.Default) { presenter.run() }
+        until("connects") { presenter.state.value.status.connected }
+        presenter.handle(ServerIntent.RefreshDevices)
+        assertEquals(listOf(KeyTrust.THIS_DEVICE, KeyTrust.CONFIRMED, KeyTrust.VOUCHED), presenter.state.value.status.devices.map { it.trust })
+        sync.devicesFailure = IllegalStateException("503")
+        presenter.handle(ServerIntent.RefreshDevices)
+        assertNotNull(presenter.state.value.error)
+        assertEquals(listOf(KeyTrust.THIS_DEVICE, KeyTrust.UNKNOWN, KeyTrust.UNKNOWN), presenter.state.value.status.devices.map { it.trust })
         loop.cancelAndJoin()
     }
 }

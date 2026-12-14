@@ -1,0 +1,206 @@
+package app.ultima.data
+
+import app.ultima.domain.DeviceKeySet
+import app.ultima.domain.LinkedAccount
+import app.ultima.domain.ServerConnection
+import app.ultima.protocol.*
+import app.ultima.protocol.TerminalFrame.*
+import java.util.UUID
+import kotlin.test.*
+import kotlinx.coroutines.async
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
+
+/** Drive the protocol with real keys, including messages a dishonest relay could send. */
+class SecureRelayTest {
+    private val crypto = JdkDeviceCrypto()
+    private val accountId = UUID.randomUUID().toString()
+
+    private inner class Device {
+        val id = UUID.randomUUID().toString()
+        private val signing = crypto.newPrivateKey()
+        private val keys = DeviceKeySet(id, crypto.signingPublicKey(signing), crypto.agreementPublicKey(crypto.newPrivateKey()))
+        var active = true
+
+        val account = LinkedAccount(ServerConnection("https://example.test"), accountId, "Test", id, id)
+        fun identity(vararg peers: Device) =
+            StreamIdentity(crypto, keys, peers.associate { it.id to it.keys }, { crypto.sign(signing, it) }, { active })
+
+        fun connect(vararg peers: Device) = SecureRelay(account, identity(*peers))
+    }
+
+    private val host = Device()
+    private val one = Device()
+    private val two = Device()
+    private val source = host.connect(one, two)
+    private val viewers = mapOf(one.id to one.connect(host), two.id to two.connect(host))
+    private val publish = Publish("shell", "Terminal", 80, 24, viewers.keys.toList(), input = true)
+    private val viewer = viewers.getValue(one.id)
+
+    private fun SecureRelay.receive(frame: TerminalFrame) = incoming(frame) { fail("Unexpected reply") }
+
+    private fun deliverKey(frame: TerminalFrame) {
+        val key = assertIs<Exchange>(frame)
+        assertEquals("key", key.kind)
+        viewers.getValue(key.viewerDeviceId).incoming(key) { assertIs<ScreenKeyRequest>(it) }
+    }
+
+    private fun attach(device: Device, screen: Boolean = false) {
+        val client = viewers.getValue(device.id)
+        val attach = if (screen) ScreenAttach(host.id, "screen") else Attach(host.id, "shell")
+        val offer = client.outgoing(attach).filterIsInstance<Exchange>().single()
+        val replies = mutableListOf<TerminalFrame>()
+        assertNull(source.incoming(offer, replies::add))
+        val answer = replies.single()
+        replies.clear()
+        assertNull(client.incoming(answer, replies::add))
+        val ready = replies.single()
+        val attached = source.incoming(ready, ::deliverKey)
+        if (screen) assertEquals(ScreenViewerAttached("screen", device.id), attached)
+        else assertEquals(ViewerAttached("shell", device.id), attached)
+        assertNull(source.receive(ready))
+    }
+
+    private fun output(seq: Long): Output =
+        assertIs<Output>(source.outgoing(Output("shell", seq, "eA==")).single()).copy(sourceDeviceId = host.id)
+
+    private fun input(): Input =
+        assertIs<Input>(viewer.outgoing(Input(host.id, "shell", "eA==")).single()).copy(viewerDeviceId = one.id)
+
+    @Test
+    fun twoViewersShareOneCiphertextAndLeavingRotatesOnlyForRemainingViewers() {
+        source.outgoing(publish)
+        attach(one)
+        val before = output(0)
+        attach(two)
+        val other = viewers.getValue(two.id)
+        assertNull(other.receive(before))
+        val shared = output(1)
+        assertNotEquals("eA==", shared.data)
+        assertNull(viewer.receive(shared.copy(seq = 2)))
+        assertEquals("eA==", assertIs<Output>(viewer.receive(shared)).data)
+        assertNull(viewer.receive(shared))
+        assertEquals("eA==", assertIs<Output>(other.receive(shared)).data)
+        assertNull(source.receive(input().copy(viewerDeviceId = two.id)))
+
+        // Keep the departed viewer's old keys. Even later counters must fail with them.
+        val keys = mutableListOf<TerminalFrame>()
+        source.incoming(ViewerDetached("shell", two.id), keys::add)
+        assertEquals(one.id, assertIs<Exchange>(keys.single()).viewerDeviceId)
+        deliverKey(keys.single())
+        repeat(2) {
+            val current = output(2L + it)
+            assertNull(other.receive(current))
+            assertEquals("eA==", assertIs<Output>(viewer.receive(current)).data)
+        }
+    }
+
+    @Test
+    fun inputRequiresContiguousAuthenticatedRecordsAndRejectsReplays() {
+        source.outgoing(publish)
+        attach(one)
+        val first = input()
+        val second = input()
+        assertNull(source.receive(second))
+        assertNull(source.receive(first.copy(data = second.data)))
+        assertEquals("eA==", assertIs<Input>(source.receive(first)).data)
+        assertNull(source.receive(first))
+        assertEquals("eA==", assertIs<Input>(source.receive(second)).data)
+    }
+
+    @Test
+    fun delayedInputCannotCrossEitherPermissionTransition() {
+        source.outgoing(publish)
+        attach(one)
+        val queued = viewer.queue(Input(host.id, "shell", "eA=="))
+        val before = input()
+        source.outgoing(publish.copy(input = false)).filterIsInstance<Exchange>().forEach(::deliverKey)
+        assertNull(source.receive(before))
+        val disabled = input()
+        assertNull(source.receive(disabled))
+        source.outgoing(publish).filterIsInstance<Exchange>().forEach(::deliverKey)
+        assertNull(source.receive(before))
+        assertNull(source.receive(disabled))
+        assertTrue(viewer.outgoing(queued).isEmpty())
+        assertEquals("eA==", assertIs<Input>(source.receive(input())).data)
+    }
+
+    @Test
+    fun untrustedPeersCannotRequestOrObtainSessionKeys() {
+        assertTrue(one.connect().outgoing(Attach(host.id, "shell")).isEmpty())
+        val restricted = host.connect(two)
+        restricted.outgoing(publish)
+        val offer = viewer.outgoing(Attach(host.id, "shell")).filterIsInstance<Exchange>().single()
+        assertNull(restricted.receive(offer))
+        assertNull(restricted.receive(ViewerAttached("shell", one.id)))
+        assertTrue(restricted.outgoing(Output("shell", 0, "eA==")).isEmpty())
+    }
+
+    @Test
+    fun invalidatedIdentityCannotContinueAnEstablishedSession() {
+        source.outgoing(publish)
+        attach(one)
+        val sent = input()
+        host.active = false
+        assertFailsWith<IllegalStateException> { source.receive(sent) }
+        assertFailsWith<IllegalStateException> { output(0) }
+    }
+
+    @Test
+    fun videoAuthenticatesSequenceAndKeyFrameFlagAndScreenInputIsOpaque() {
+        source.outgoing(ScreenPublish("screen", "Pixel", 720, 1280, listOf(one.id), control = true))
+        attach(one, screen = true)
+        val plain = ByteArray(SCREEN_VIDEO_MAX_BYTES) { it.toByte() }
+        val binary = assertNotNull(source.encryptVideo(ScreenVideoFrame("", "screen", 10, true, plain).encode()))
+        val sealed = assertNotNull(decodeScreenVideoFrame(binary, encrypted = true))
+        fun forwarded(seq: Long, key: Boolean) = ScreenVideoFrame(host.id, "screen", seq, key, sealed.data).encode()
+        assertNull(viewer.decryptVideo(forwarded(11, true)))
+        assertNull(viewer.decryptVideo(forwarded(10, false)))
+        val opened = assertNotNull(viewer.decryptVideo(forwarded(10, true)))
+        assertContentEquals(plain, assertNotNull(decodeScreenVideoFrame(opened)).data)
+        assertNull(viewer.decryptVideo(forwarded(10, true)))
+
+        val event = ScreenInput(host.id, "screen", "text", text = "private input")
+        val wire = assertIs<ScreenInput>(viewer.outgoing(event).single()).copy(viewerDeviceId = one.id)
+        assertEquals("sealed", wire.kind)
+        assertEquals("", wire.text)
+        assertEquals(event.copy(viewerDeviceId = one.id), source.receive(wire))
+        assertNull(source.receive(wire))
+    }
+
+    @Test
+    fun aStartIsBoundToOneTrustedPairOneChallengeAndOneRequest() = runBlocking<Unit> {
+        withTimeout(5_000) {
+            val requests = Channel<StartExchange>(Channel.UNLIMITED)
+            val replies = Channel<StartExchange>(Channel.UNLIMITED)
+            val client = SecureStarts(one.account, one.identity(host)) { requests.trySend(it) }
+            val server = SecureStarts(host.account, host.identity(one, two)) { replies.trySend(it) }
+            val starts = mutableListOf<String>()
+            val start: suspend (String, String, Long) -> String = { viewer, password, _ ->
+                assertEquals(one.id, viewer)
+                assertEquals("test phrase", password)
+                starts.add(viewer)
+                "ok/session"
+            }
+            val result = async { client.request(host.id, "test phrase") }
+            val offer = requests.receive()
+            server.receive(offer.copy(viewerDeviceId = two.id), start)
+            server.receive(offer.copy(requestId = UUID.randomUUID().toString()), start)
+            assertTrue(replies.tryReceive().isFailure)
+            server.receive(offer, start)
+            client.reply(replies.receive())
+            val request = requests.receive()
+            server.receive(request, start)
+            client.reply(replies.receive())
+            assertEquals("session", result.await())
+            server.receive(request, start)
+            // Even replaying the signed offer first results in a different challenge.
+            server.receive(offer, start)
+            replies.receive()
+            server.receive(request, start)
+            assertEquals(listOf(one.id), starts)
+            assertTrue(replies.tryReceive().isFailure)
+        }
+    }
+}

@@ -71,6 +71,13 @@ internal class DesktopSession(
                         launch { inbox.run() }
                         launch { files.run() }
                         launch { terminals.run() }
+                        launch {
+                            combine(activity.state, terminals.state) { shown, terminal ->
+                                WorkspaceDestination.TERMINALS in shown.hidden && terminal.preferences.startNew
+                            }.distinctUntilChanged().collect { disable ->
+                                if (disable) terminals.handle(TerminalsIntent.StartNew(false))
+                            }
+                        }
                         // Nothing of a screen the user has hidden may stay shown to other devices
                         // or keep looking for emulators: its switches are not even drawn then.
                         // Watched as state, so it also holds for a choice stored earlier and
@@ -124,6 +131,8 @@ internal class DesktopSession(
         // Nothing may stay shared from a screen the user has hidden.
         if (WorkspaceDestination.TERMINALS in activity.state.value.hidden)
         {
+            if (terminals.state.value.preferences.startNew)
+                terminals.handle(TerminalsIntent.StartNew(false))
             terminals.state.value.sharing.shares.keys.forEach {
                 terminals.handle(TerminalsIntent.Share(it, false))
             }

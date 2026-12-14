@@ -1,6 +1,7 @@
 package app.ultima.platform.desktop
 
 import app.ultima.domain.CredentialStore
+import app.ultima.domain.StoredCredential
 import java.nio.file.Files
 import java.nio.file.Path
 import java.util.concurrent.TimeUnit
@@ -42,6 +43,21 @@ class LinuxCredentials : CredentialStore {
         val result =
             command(listOf("lookup", "application", "ultima", "workspace", key)) ?: return null
         return result.second.takeIf { result.first == 0 && Regex("[0-9a-f]{64}").matches(it) }
+    }
+
+    /**
+     * The tool says "not found" and "could not ask the keyring" with the same exit code, so only a
+     * missing tool, a wait that ran out and a damaged entry are known to be unreadable here. The
+     * caller checks an absent entry against one it knows to exist.
+     */
+    override suspend fun lookup(key: String): StoredCredential {
+        val result =
+            command(listOf("lookup", "application", "ultima", "workspace", key)) ?: return StoredCredential.Unreadable
+        return when {
+            result.first != 0 || result.second.isEmpty() -> StoredCredential.Absent
+            Regex("[0-9a-f]{64}").matches(result.second) -> StoredCredential.Found(result.second)
+            else -> StoredCredential.Unreadable
+        }
     }
 
     override suspend fun write(key: String, credential: String): Boolean =

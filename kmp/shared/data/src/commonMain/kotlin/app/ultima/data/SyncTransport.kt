@@ -169,7 +169,33 @@ interface SyncTransport {
 
     suspend fun confirm(connection: ServerConnection, token: String, id: String)
 
+    suspend fun revokeSigned(connection: ServerConnection, token: String, removal: DeviceRemoval): Unit =
+        throw TransportFailure(501, "signed_removal_unavailable")
+
     suspend fun revoke(connection: ServerConnection, token: String, id: String)
+
+    /**
+     * Gives the server's directory this device's own public keys (ADR-042). A server from before
+     * the directory answers 404.
+     */
+    suspend fun publishDeviceKeys(
+        connection: ServerConnection,
+        token: String,
+        deviceId: String,
+        keys: DevicePublicKeys,
+    ): Unit = throw TransportFailure(501, "device_keys_unavailable")
+
+    /** The directory of the account's public keys, with proofs and signatures. Nothing in it is trusted as it comes. */
+    suspend fun deviceKeys(connection: ServerConnection, token: String): List<DeviceKeyEntry> =
+        throw TransportFailure(501, "device_keys_unavailable")
+
+    /** Stores this device's signature on the keys of [deviceId]. */
+    suspend fun signDeviceKeys(
+        connection: ServerConnection,
+        token: String,
+        deviceId: String,
+        request: SignDeviceKeys,
+    ): Unit = throw TransportFailure(501, "device_keys_unavailable")
 
     /**
      * Account join (ADR-032), new device. The one call that accepts a certificate it does not trust
@@ -177,6 +203,13 @@ interface SyncTransport {
      * ticket. Every later call of the request pins that fingerprint. HTTPS only.
      */
     suspend fun requestAccountJoin(endpoint: String, request: AccountJoinRequest): RecordedJoin =
+        throw TransportFailure(501, "join_unavailable")
+
+    /**
+     * Starts a number comparison (ADR-042) from a connected device that pins no certificate, over
+     * the connection it already uses for everything else. No credential is sent.
+     */
+    suspend fun requestAccountJoinTrusted(connection: ServerConnection, request: AccountJoinRequest): AccountJoinTicket =
         throw TransportFailure(501, "join_unavailable")
 
     suspend fun accountJoinStatus(connection: ServerConnection, poll: AccountJoinPoll): AccountJoinStatus =

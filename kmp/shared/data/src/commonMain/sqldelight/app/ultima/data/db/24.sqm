@@ -1,0 +1,15 @@
+-- ADR-041: retain the bounded local log and allow remote-start entries.
+CREATE TABLE terminal_audit_new (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    kind TEXT NOT NULL CHECK (kind IN ('allowed', 'stopped', 'typing', 'screen_watched', 'screen_controlled', 'started_remotely')),
+    started_at INTEGER NOT NULL,
+    ended_at INTEGER NOT NULL,
+    session_title TEXT NOT NULL,
+    device_id TEXT,
+    device_name TEXT,
+    bytes INTEGER NOT NULL DEFAULT 0
+);
+INSERT INTO terminal_audit_new(id, kind, started_at, ended_at, session_title, device_id, device_name, bytes)
+SELECT id, kind, started_at, ended_at, session_title, device_id, device_name, bytes FROM terminal_audit;
+DROP TABLE terminal_audit;
+ALTER TABLE terminal_audit_new RENAME TO terminal_audit;

@@ -1,6 +1,9 @@
 package app.ultima.server.http
 
+import app.ultima.protocol.DeviceRemoval
+import app.ultima.protocol.DevicePublicKeys
 import app.ultima.protocol.JoinRequest
+import app.ultima.protocol.SignDeviceKeys
 import app.ultima.server.IdentityService
 import app.ultima.server.PairingRateLimiter
 import app.ultima.server.sha256
@@ -28,12 +31,38 @@ internal fun Route.identityRoutes(
         val principal = context.principal(call)
         call.respond(blocking { identities.devices(principal) })
     }
+    post("/devices/revoke-signed") {
+        val principal = context.principal(call)
+        val removal = call.body<DeviceRemoval>()
+        blocking { identities.revokeSigned(principal, removal) }
+        revoked(removal.deviceId)
+        call.respond(HttpStatusCode.NoContent)
+    }
     post("/devices/{id}/revoke") {
         val principal = context.principal(call)
         val id = call.parameters["id"].orEmpty()
         blocking { identities.revoke(principal, id) }
         // Ends the revoked device's live terminal stream at once.
         revoked(id)
+        call.respond(HttpStatusCode.NoContent)
+    }
+    // ADR-042. A device ID is never "keys", so this does not meet the routes that take an ID.
+    get("/devices/keys") {
+        val principal = context.principal(call)
+        call.respond(blocking { identities.deviceKeys(principal) })
+    }
+    post("/devices/{id}/keys") {
+        val principal = context.principal(call)
+        val id = call.parameters["id"].orEmpty()
+        val keys = call.body<DevicePublicKeys>()
+        blocking { identities.publishKeys(principal, id, keys) }
+        call.respond(HttpStatusCode.NoContent)
+    }
+    post("/devices/{id}/signature") {
+        val principal = context.principal(call)
+        val id = call.parameters["id"].orEmpty()
+        val request = call.body<SignDeviceKeys>()
+        blocking { identities.signKeys(principal, id, request) }
         call.respond(HttpStatusCode.NoContent)
     }
     post("/pair/create") {

@@ -6,6 +6,8 @@ import java.io.ByteArrayOutputStream
 import kotlin.test.*
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 
@@ -105,6 +107,27 @@ class PtyTerminalHostTest {
                 waitFor(::title, "xxxx")
                 assertEquals(80, title().length)
             }
+        } finally {
+            host.closeAll()
+        }
+    }
+
+    @Test
+    fun concurrentLocalAndRemoteStartsCompeteForOneLastSlot() = runBlocking {
+        try {
+            repeat(TERMINAL_SESSION_LIMIT - 1) { host.start() }
+            val results = List(2) {
+                async(Dispatchers.IO) {
+                    try {
+                        host.start()
+                        true
+                    } catch (_: IllegalStateException) {
+                        false
+                    }
+                }
+            }.awaitAll()
+            assertEquals(1, results.count { it })
+            assertEquals(TERMINAL_SESSION_LIMIT, host.sessions.value.size)
         } finally {
             host.closeAll()
         }

@@ -15,6 +15,7 @@ import androidx.compose.ui.semantics.*
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import app.ultima.domain.KeyTrust
 import app.ultima.presentation.*
 
 @OptIn(ExperimentalLayoutApi::class)
@@ -109,6 +110,10 @@ fun ServerScreen(state: ServerState, onIntent: (ServerIntent) -> Unit) {
                         )
                     }
                 }
+            // ADR-042: a question this device must not answer for the user comes first.
+            state.joinWarning?.let { warning -> item { JoinWarningCard(warning, state, onIntent) } }
+            if (state.status.connected) state.keyCheck?.let { check -> item { KeyCheckCard(check, state, onIntent) } }
+            if (state.status.connected && state.join != null) item { KeyComparisonCard(state, onIntent) }
             if (state.status.recovering)
                 item {
                     ScreenCallout(
@@ -216,12 +221,17 @@ fun ServerScreen(state: ServerState, onIntent: (ServerIntent) -> Unit) {
                                     Column(Modifier.weight(1f)) {
                                         Text(device.name, style = MaterialTheme.typography.titleSmall)
                                         Text(
-                                            if (device.id == linked?.deviceId) "This device"
-                                            else "Paired device",
+                                            when {
+                                                device.id == linked?.deviceId -> "This device"
+                                                state.confirmAvailable && !device.revoked -> keyTrustLine(device.trust)
+                                                else -> "Paired device"
+                                            },
                                             style = MaterialTheme.typography.bodySmall,
                                             color = WorkspaceStyle.muted,
                                         )
                                     }
+                                    if (state.confirmAvailable && !device.revoked && device.id != linked?.deviceId)
+                                        KeyTrustBadge(device)
                                     if (device.revoked) ScreenBadge("Revoked")
                                     else ScreenBadge("Has access", BadgeTone.GREEN)
                                     TextButton(
@@ -231,6 +241,20 @@ fun ServerScreen(state: ServerState, onIntent: (ServerIntent) -> Unit) {
                                         Text("Revoke")
                                     }
                                 }
+                            }
+                            val unconfirmed =
+                                state.status.devices.any {
+                                    !it.revoked && it.id != linked?.deviceId &&
+                                        (it.trust == KeyTrust.UNCONFIRMED || it.trust == KeyTrust.CHANGED || it.trust == KeyTrust.REMOVED)
+                                }
+                            if (state.confirmAvailable && unconfirmed) {
+                                HorizontalDivider(color = WorkspaceStyle.line)
+                                Spacer(Modifier.height(12.dp))
+                                ConfirmDevicesNote(
+                                    state,
+                                    ownKeys = state.status.devices.any { it.id == linked?.deviceId && it.trust == KeyTrust.THIS_DEVICE },
+                                    onIntent,
+                                )
                             }
                         }
                     }

@@ -27,6 +27,8 @@ import androidx.compose.ui.input.key.key
 import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -41,6 +43,7 @@ import androidx.compose.ui.unit.dp
 import app.ultima.domain.RelayState
 import app.ultima.domain.SCREEN_PANE_SHARE_MAX
 import app.ultima.domain.SCREEN_PANE_SHARE_MIN
+import app.ultima.domain.RemoteStarter
 import app.ultima.domain.RemoteTerminal
 import app.ultima.domain.TERMINAL_SESSION_LIMIT
 import app.ultima.domain.TERMINAL_TITLE_LIMIT
@@ -73,6 +76,13 @@ fun TerminalsScreen(
     emulatorPicture: EmulatorPicture = { _, _, _ -> },
 ) {
     ScreenSurface {
+        var prompt by remember(state.sharing.starters) { mutableStateOf<RemoteStarter?>(null) }
+        prompt?.let { target ->
+            StartPasswordDialog(target, onDismiss = { prompt = null }) { password ->
+                prompt = null
+                onIntent(TerminalsIntent.StartRemote(target.deviceId, password))
+            }
+        }
         val viewing = state.viewing
         val current = state.sessions.find { it.id == state.selected }.takeIf { viewing == null }
         // A second click on a tab soon after the first starts renaming it.
@@ -113,13 +123,13 @@ fun TerminalsScreen(
                                 },
                                 label = {
                                     val title = session.title.shortened()
-                                    Text(
-                                        when {
-                                            !session.running -> "$title (ended)"
-                                            session.id in state.sharing.shares -> "$title · shared"
-                                            else -> title
-                                        }
-                                    )
+                                    val origin = state.sharing.startedFrom[session.id]
+                                    val label = when {
+                                        !session.running -> "$title (ended)"
+                                        session.id in state.sharing.shares -> "$title · shared"
+                                        else -> title
+                                    }
+                                    Text(if (origin == null) label else "$label · started from ${origin.shortened()}")
                                 },
                                 modifier =
                                     Modifier.semantics {
@@ -144,6 +154,18 @@ fun TerminalsScreen(
                         contentPadding = PaddingValues(horizontal = 12.dp, vertical = 5.dp),
                     ) {
                         Text("New terminal")
+                    }
+                    state.sharing.starters.forEach { target ->
+                        AppOutlinedButton(
+                            onClick = {
+                                if (target.password) prompt = target
+                                else onIntent(TerminalsIntent.StartRemote(target.deviceId))
+                            },
+                            enabled = !state.busy && state.sharing.relay == RelayState.ONLINE,
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 5.dp),
+                        ) {
+                            Text("New terminal on ${target.name.shortened()}")
+                        }
                     }
                 }
                 if (state.pane.offered)
@@ -230,7 +252,9 @@ fun TerminalsScreen(
                     style = MaterialTheme.typography.bodySmall,
                 )
             val terminal: @Composable (Modifier) -> Unit = { modifier ->
-                if (viewing != null)
+                // Keep the native terminal widget out of the password dialog's focus path.
+                if (prompt != null) Box(modifier)
+                else if (viewing != null)
                     TerminalFrame(modifier) {
                         androidx.compose.runtime.key(viewing.sourceDeviceId, viewing.id) {
                             remoteSurface(viewing, Modifier.fillMaxSize().padding(1.dp))
@@ -254,6 +278,9 @@ fun TerminalsScreen(
             var share by remember(state.pane.share) { mutableStateOf(state.pane.share) }
             val keepShare = { onIntent(TerminalsIntent.ResizePane(share)) }
             var showEmulator by remember { mutableStateOf(true) }
+            LaunchedEffect(viewing?.sourceDeviceId, viewing?.id) {
+                if (viewing != null) showEmulator = false
+            }
             if (!state.pane.open) terminal(Modifier.fillMaxWidth().weight(1f))
             else
                 BoxWithConstraints(Modifier.fillMaxWidth().weight(1f)) {
@@ -322,7 +349,57 @@ private fun SplitDivider(vertical: Boolean, onDone: () -> Unit, onDrag: (Float) 
     }
 }
 
-/** Shell titles such as "user@host: ~/a/long/path" are cut for the tab; the full one is shared. */
+/** Local composition state only. The value is discarded on dismissal or submission. */
+@Composable
+internal fun StartPasswordDialog(
+    target: RemoteStarter?,
+    onDismiss: () -> Unit,
+    onSubmit: (String) -> Unit,
+) {
+    var password by remember(target) { mutableStateOf("") }
+    val valid = password.isNotBlank() && password.length <= 256
+    val submit = {
+        if (valid) {
+            onSubmit(password)
+            password = ""
+        }
+    }
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text(if (target == null) "Set remote start password" else "New terminal on ${target.name.shortened()}") },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                if (target == null) {
+                    Text("Use a unique password. Each remote start will require it. This computer stores a verifier in its system key store.")
+                } else {
+                    Text("Check the device ID before entering the password set on that computer.")
+                    Text(target.deviceId, style = MaterialTheme.typography.labelMedium)
+                }
+                val focus = remember { FocusRequester() }
+                OutlinedTextField(
+                    value = password,
+                    onValueChange = { password = it },
+                    singleLine = true,
+                    label = { Text("Remote start password") },
+                    visualTransformation = PasswordVisualTransformation(),
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password, imeAction = ImeAction.Done),
+                    keyboardActions = KeyboardActions(onDone = { submit() }),
+                    isError = password.length > 256,
+                    modifier = Modifier.fillMaxWidth().focusRequester(focus).testTag("start-password"),
+                )
+                if (password.length > 256) Text("Use at most 256 characters.")
+                LaunchedEffect(focus) { focus.requestFocus() }
+            }
+        },
+        confirmButton = {
+            AppButton(onClick = submit, enabled = valid) {
+                Text(if (target == null) "Set password" else "Start terminal")
+            }
+        },
+        dismissButton = { TextButton(onClick = onDismiss) { Text("Cancel") } },
+    )
+}
+
 private fun String.shortened() = if (length > 30) take(29) + "…" else this
 
 /**
@@ -448,8 +525,7 @@ private fun TerminalStatusLine(
                     (if (share.typing) "Typing allowed for " else "View-only for ") + named(share.recipients) + " · " +
                         (if (share.typingNow.isNotEmpty()) "${named(share.typingNow)} typed just now · " else "") +
                         (if (share.viewers == 0) "nobody is watching" else "${share.viewers} watching") +
-                        (if (share.typing) ". Whoever runs your server can see shared output and, while typing is allowed, could type too."
-                        else ". Whoever runs your server can see shared output.") +
+                        ". Encrypted between confirmed devices." +
                         (sharing.notice?.let { " $it" } ?: "")
                 }
                 !state.canStart -> "$TERMINAL_SESSION_LIMIT of $TERMINAL_SESSION_LIMIT terminals are open."

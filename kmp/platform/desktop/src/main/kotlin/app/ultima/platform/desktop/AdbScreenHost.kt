@@ -73,21 +73,24 @@ class AdbScreenHost(
     private val lock = Any()
     private val known = HashMap<String, Emulator>()
 
-    override val screens: StateFlow<List<DeviceScreen>> =
+    override val listings: Flow<List<DeviceScreen>> =
         flow {
                 try {
-                    var listed = emptyList<DeviceScreen>()
                     while (true) {
                         // adb not answering once is not the emulators leaving; no adb at all is.
-                        listed = if (adb == null) emptyList() else look() ?: listed
-                        emit(listed)
+                        val listed = if (adb == null) emptyList() else look()
+                        // A failed lookup gives no evidence that a restored window is gone.
+                        if (listed != null) emit(listed)
                         delay(LOOK_MILLIS)
                     }
                 } finally {
                     forget { true }
                 }
             }
-            .stateIn(scope, SharingStarted.WhileSubscribed(replayExpirationMillis = 0), emptyList())
+            .shareIn(scope, SharingStarted.WhileSubscribed(replayExpirationMillis = 0), replay = 1)
+
+    override val screens: StateFlow<List<DeviceScreen>> =
+        listings.stateIn(scope, SharingStarted.WhileSubscribed(replayExpirationMillis = 0), emptyList())
 
     /** Null for anything this host did not list itself, whatever the id looks like. */
     override fun io(id: String): DeviceScreenIo? = synchronized(lock) { known[id] }

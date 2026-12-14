@@ -1,5 +1,6 @@
 package app.ultima.data
 
+import app.ultima.data.SecureRelay.Queued
 import app.ultima.domain.*
 import app.ultima.protocol.*
 import app.ultima.protocol.TerminalFrame.*
@@ -13,6 +14,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.selects.select
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -41,6 +43,7 @@ class DesktopTerminalSharing(
     private val now: () -> Long = System::currentTimeMillis,
     /** How long sessions listed before a reconnect are kept while their source may still return. */
     private val graceMillis: Long = 10_000,
+    private val startAccess: RemoteStartAccess? = null,
     private val retryMillis: (attempt: Int) -> Long = { attempt ->
         // 1, 2, 5, then 10 s, with a little jitter so several devices do not reconnect in step.
         listOf(1000L, 2000L, 5000L).getOrElse(attempt) { 10_000L }.let { it + Random.nextLong(it / 5) }
@@ -93,22 +96,24 @@ class DesktopTerminalSharing(
      * publish and withdrawal go ahead of everything else and are never dropped, so turning typing
      * off or stopping a share always reaches the server.
      */
-    private class Line(val frames: Channel<TerminalFrame>) : RelayLine {
+    private class Line(val frames: Channel<Queued>, val secure: SecureRelay) : RelayLine {
         val waiting = java.util.concurrent.atomic.AtomicInteger()
-        val control = Channel<TerminalFrame>(Channel.UNLIMITED)
+        val control = Channel<Queued>(Channel.UNLIMITED)
         /** Video of the other features; sent only when no text frame waits. */
         val binary = Channel<ByteArray>(BINARY_FRAMES)
 
         override fun offerBinary(bytes: ByteArray): Boolean = binary.trySend(bytes).isSuccess
 
         override fun control(frame: TerminalFrame) {
-            control.trySend(frame)
+            control.trySend(secure.queue(frame))
         }
 
         override fun offer(frame: TerminalFrame): Boolean =
-            frames.trySend(frame).isSuccess.also { if (it) waiting.incrementAndGet() }
+            frames.trySend(secure.queue(frame)).isSuccess.also { if (it) waiting.incrementAndGet() }
 
-        suspend fun send(frame: TerminalFrame) {
+        suspend fun send(frame: TerminalFrame) = send(secure.queue(frame))
+
+        suspend fun send(frame: Queued) {
             frames.send(frame)
             waiting.incrementAndGet()
         }
@@ -136,6 +141,15 @@ class DesktopTerminalSharing(
     /** Sessions listed before this connection that it has not listed yet. */
     private var stale = emptySet<RemoteKey>()
     @Volatile private var outbound: Line? = null
+    private var streamIdentity: StreamIdentity? = null
+    private val startGate = Mutex()
+    // A settings change cancels pending authorization before waiting for a slow key store.
+    @Volatile private var startPolicy: Any? = null
+    private var startUnavailable = false
+    private var starts: SecureStarts? = null
+    private val startedFrom = mutableMapOf<String, String>()
+    private var starters = emptyList<RemoteStarter>()
+    private val lastStart = mutableMapOf<String, Long>()
     /** Protocol of the current stream; 0 while there is none. */
     @Volatile private var protocol = 0
     private var relay = RelayState.OFFLINE
@@ -143,7 +157,7 @@ class DesktopTerminalSharing(
     private var notice: String? = null
     private var typingNotice: String? = null
     /** Keys typed here into remote terminals, waiting to be sent at a pace the server accepts. */
-    private val keysOut = Channel<Input>(Channel.UNLIMITED)
+    private val keysOut = Channel<Queued>(Channel.UNLIMITED)
     /** Bytes in [keysOut]. */
     private val queued = java.util.concurrent.atomic.AtomicLong()
     private val pasteRefused = Channel<Unit>(Channel.CONFLATED)
@@ -170,6 +184,10 @@ class DesktopTerminalSharing(
                 remote,
                 protocol >= TERMINAL_PROTOCOL_INPUT,
                 typingNotice,
+                starters = starters,
+                startedFrom = startedFrom.toMap(),
+                startLocked = startAccess?.locked == true,
+                startUnavailable = startUnavailable,
             )
     }
 
@@ -178,6 +196,104 @@ class DesktopTerminalSharing(
             block()
             announce()
         }
+
+    override suspend fun configureStarts(preferences: TerminalPreferences, password: String?, reenable: Boolean) {
+        val access = startAccess ?: return
+        startPolicy = null
+        startGate.withLock {
+            try {
+                access.configure(preferences, password, reenable)
+                if (access.enabled) startPolicy = Any()
+            } finally {
+                gate.withLock {
+                    startUnavailable = preferences.startNew && !access.enabled && !access.locked
+                    starts?.reset()
+                    outbound?.control(StartOffer(access.enabled, access.enabled && access.passwordRequired))
+                    announce()
+                }
+            }
+        }
+    }
+
+    override suspend fun startRemote(deviceId: String, password: String): RemoteTerminal {
+        val channel = gate.withLock {
+            starts?.takeIf { starters.any { it.deviceId == deviceId } }
+        } ?: throw SyncFailure("This computer is no longer available for terminal starts.")
+        val session = channel.request(deviceId, password)
+        // The relay can deliver the directory before or after the authenticated result.
+        return withTimeoutOrNull(5_000) {
+            fun TerminalSharingStatus.findSession() = remote.find {
+                it.sourceDeviceId == deviceId && it.id == session && it.input
+            }
+            status.first { it.relay != RelayState.ONLINE || it.findSession() != null }.findSession()
+        } ?: throw SyncFailure("The terminal started but is not available yet. Check the terminal list.")
+    }
+
+    private suspend fun receiveStart(channel: SecureStarts, frame: StartExchange, identity: StreamIdentity) {
+        val access = startAccess ?: return
+        startGate.withLock {
+            val policy = startPolicy ?: return
+            if (!access.enabled) return
+            channel.receive(frame) { viewer, password, created ->
+                val at = System.nanoTime()
+                val previous = lastStart[viewer]
+                if (previous != null && at - previous < 5_000_000_000L) return@receive "busy"
+                lastStart[viewer] = at
+                try {
+                    if (!access.verify(password)) "not_allowed"
+                    else startHere(viewer, identity) {
+                        startPolicy === policy && System.nanoTime() - created in 0L..SecureStarts.START_WINDOW_NANOS
+                    }
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (_: Exception) {
+                    "busy"
+                }
+            }
+            if (!access.enabled) {
+                startPolicy = null
+                channel.reset()
+                change {
+                    startUnavailable = !access.locked
+                    outbound?.control(StartOffer(false))
+                }
+            }
+        }
+    }
+
+    /** The requester supplies neither a command nor a directory. Only that device gets the share. */
+    private suspend fun startHere(viewer: String, identity: StreamIdentity, current: () -> Boolean): String {
+        currentCoroutineContext().ensureActive()
+        if (host.sessions.value.size >= TERMINAL_SESSION_LIMIT) return "limit"
+        if (!current() || !identity.active() || viewer !in identity.peers || startAccess?.enabled != true) return "not_allowed"
+        val name = gate.withLock { devices.find { it.id == viewer && !it.revoked }?.name } ?: viewer
+        // Finish bookkeeping even if the socket closes while the process is being created.
+        val job = currentCoroutineContext().job
+        return withContext(NonCancellable) {
+            if (!current() || !job.isActive || !identity.active()) return@withContext "not_allowed"
+            val id = host.start()
+            var published = false
+            try {
+                gate.withLock {
+                    val session = host.sessions.value.find { it.id == id && it.running } ?: return@withLock "busy"
+                    if (!current() || !job.isActive || !identity.active() || streamIdentity !== identity) return@withLock "not_allowed"
+                    val at = now()
+                    audit?.record(TerminalAuditEntry(TerminalAuditKind.STARTED_REMOTELY, at, at, session.label, viewer, name))
+                    if (!current() || !job.isActive || !identity.active()) return@withLock "not_allowed"
+                    val share = Share(listOf(viewer), false)
+                    share.typing = true
+                    startedFrom[id] = name
+                    shares[id] = share
+                    publish(session, share)
+                    published = true
+                    announce()
+                    "ok/$id"
+                }
+            } finally {
+                if (!published) host.close(id)
+            }
+        }
+    }
 
     override fun reconnectNow() {
         wake.trySend(Unit)
@@ -260,8 +376,9 @@ class DesktopTerminalSharing(
     override suspend fun allowTyping(id: String, allowed: Boolean): Unit =
         gate.withLock {
             val share = shares[id] ?: throw SyncFailure("This terminal is not shared.")
-            if (allowed && protocol < TERMINAL_PROTOCOL_INPUT)
-                throw SyncFailure("This server does not support typing from other devices. Update it.")
+            val identity = streamIdentity
+            if (allowed && (identity == null || !identity.active() || share.recipients.none { it in identity.peers }))
+                throw SyncFailure("Connect a confirmed device before allowing typing.")
             if (share.typing == allowed) return
             if (allowed) {
                 share.typing = true
@@ -352,6 +469,7 @@ class DesktopTerminalSharing(
                 if (protocol < TERMINAL_PROTOCOL_INPUT) return
                 val listed = state.value.remote.find { it.sourceDeviceId == key.sourceDeviceId && it.id == key.sessionId }
                 if (listed?.input != true) return
+                val epoch = line.secure.inputEpoch(key.sourceDeviceId, key.sessionId) ?: return
                 // A paste is sent whole or not at all: a part of a script must not run.
                 if (queued.addAndGet(bytes.size.toLong()) > PASTE_MAX_BYTES) {
                     queued.addAndGet(-bytes.size.toLong())
@@ -362,7 +480,7 @@ class DesktopTerminalSharing(
                 while (offset < bytes.size) {
                     val count = minOf(TERMINAL_INPUT_MAX_BYTES, bytes.size - offset)
                     val data = Base64.getEncoder().encodeToString(bytes.copyOfRange(offset, offset + count))
-                    keysOut.trySend(Input(key.sourceDeviceId, key.sessionId, data))
+                    keysOut.trySend(Queued(Input(key.sourceDeviceId, key.sessionId, data), epoch))
                     offset += count
                 }
             }
@@ -373,7 +491,7 @@ class DesktopTerminalSharing(
     private fun publish(session: TerminalSession, share: Share) {
         share.published = session
         outbound?.control(
-            Publish(session.id, session.title, session.cols, session.rows, share.recipients, share.typing)
+            Publish(session.id, session.label, session.cols, session.rows, share.recipients, share.typing)
         )
     }
 
@@ -408,22 +526,17 @@ class DesktopTerminalSharing(
 
     private suspend fun connect(account: LinkedAccount, token: String) {
         var attempt = 0
-        // An older server refuses a newer protocol; then the next older one is asked for, and what
-        // needs the newer one stays off: typing below protocol 2, screens below protocol 3.
-        var wanted = maxOf(TERMINAL_PROTOCOL_INPUT, parts.maxOfOrNull { it.protocol } ?: 0)
+        val wanted = TERMINAL_PROTOCOL_SECURE
         while (true) {
             wake.tryReceive()
             change { relay = RelayState.CONNECTING }
             try {
                 transport.terminalStream(account.connection, token, wanted) { stream ->
-                    serve(stream, wanted, account.deviceId)
+                    serve(stream, account)
                     attempt = 0
                 }
             } catch (cancelled: CancellationException) {
                 throw cancelled
-            } catch (_: OlderRelay) {
-                wanted -= 1
-                continue
             } catch (failure: TransportFailure) {
                 if (failure.status == 404) {
                     change {
@@ -446,24 +559,31 @@ class DesktopTerminalSharing(
         }
     }
 
-    private class OlderRelay : Exception("The server does not know this protocol")
-
-    private suspend fun serve(stream: TerminalStream, wanted: Int, self: String) {
+    private suspend fun serve(stream: TerminalStream, account: LinkedAccount) {
+        val wanted = TERMINAL_PROTOCOL_SECURE
+        val self = account.deviceId
         val hello = stream.incoming.receiveCatching().getOrNull()
-        if (hello is Failure && hello.code == "unsupported_protocol") {
-            if (wanted > TERMINAL_PROTOCOL) throw OlderRelay()
+        if (hello is Failure && hello.code == "unsupported_protocol" || hello is Hello && hello.protocol != wanted)
             throw TransportFailure(404, "terminals_unsupported")
-        }
         if (hello !is Hello) throw java.io.IOException("Terminal stream refused")
+        val identity = checkNotNull(sync.streamIdentity(account, refresh = true))
+        val secure = SecureRelay(account, identity)
+        suspend fun send(frame: Queued) {
+            for (wire in secure.outgoing(frame)) stream.send(wire)
+        }
         // Bounded: if the socket cannot keep up, output frames are dropped and the viewer, seeing
         // a gap, asks for a fresh snapshot. Local terminals are never slowed by the network.
-        val frames = Channel<TerminalFrame>(OUTBOUND_FRAMES)
-        val line = Line(frames)
+        val frames = Channel<Queued>(OUTBOUND_FRAMES)
+        val line = Line(frames, secure)
+        val startChannel = SecureStarts(account, identity, line::control)
         try {
             coroutineScope {
                 gate.withLock {
-                    protocol = minOf(wanted, hello.protocol)
+                    streamIdentity = identity
+                    protocol = wanted
                     outbound = line
+                    starts = startChannel
+                    if (startAccess?.enabled == true) line.control(StartOffer(true, startAccess.passwordRequired))
                     val running = host.sessions.value.associateBy { it.id }
                     shares.forEach { (id, share) -> running[id]?.let { publish(it, share) } }
                     if (notice?.startsWith("This server") == true) notice = null
@@ -471,39 +591,36 @@ class DesktopTerminalSharing(
                     fresh = emptySet()
                     stale = remote.map { RemoteKey(it.sourceDeviceId, it.id) }.toSet()
                     announce()
-                    // Viewers that were watching before a reconnect ask for a fresh snapshot.
-                    watches.forEach { (key, set) ->
-                        set.forEach { it.offer(Resync(key.sourceDeviceId, key.sessionId)) }
-                    }
+                    // listed() reattaches once each source is available on this connection.
                 }
                 launch {
                     while (true) {
                         val control = line.control.tryReceive().getOrNull()
                         if (control != null) {
-                            stream.send(control)
+                            send(control)
                             continue
                         }
                         val text = frames.tryReceive().getOrNull()
                         if (text != null) {
-                            stream.send(text)
+                            send(text)
                             line.waiting.decrementAndGet()
                             continue
                         }
                         // Nothing waits: whichever comes first, text before video.
                         select<Unit> {
-                            line.control.onReceive { stream.send(it) }
+                            line.control.onReceive { send(it) }
                             frames.onReceive {
-                                stream.send(it)
+                                send(it)
                                 line.waiting.decrementAndGet()
                             }
-                            line.binary.onReceive { stream.sendBinary(it) }
+                            line.binary.onReceive { bytes -> secure.encryptVideo(bytes)?.let { stream.sendBinary(it) } }
                         }
                     }
                 }
                 // Keys typed here into remote terminals, below the server's rate so none is refused.
                 launch {
                     for (frame in keysOut) {
-                        val size = terminalPayloadBytes(frame.data)
+                        val size = terminalPayloadBytes((frame.frame as Input).data)
                         line.send(frame)
                         queued.addAndGet(-size.toLong())
                         if (state.value.typingNotice != null) change { typingNotice = null }
@@ -517,7 +634,8 @@ class DesktopTerminalSharing(
                 // Size, title and ended shells are passed on when they happen.
                 launch { host.sessions.collect { follow(it) } }
                 launch {
-                    for (bytes in stream.binary)
+                    for (wire in stream.binary) {
+                        val bytes = secure.decryptVideo(wire) ?: continue
                         for (part in parts)
                             try {
                                 part.receivedBinary(bytes)
@@ -526,9 +644,10 @@ class DesktopTerminalSharing(
                             } catch (_: Exception) {
                                 // A fault in another feature must not end the stream.
                             }
+                    }
                 }
                 // The other features on this stream; each ends with it.
-                val agreed = minOf(wanted, hello.protocol)
+                val agreed = wanted
                 parts.forEach { part ->
                     launch {
                         // A fault in another feature must not end the stream terminals depend on.
@@ -549,7 +668,25 @@ class DesktopTerminalSharing(
                         remote = remote.filter { RemoteKey(it.sourceDeviceId, it.id) in fresh }
                     }
                 }
-                for (frame in stream.incoming) {
+                launch {
+                    while (true) {
+                        delay(DEVICES_MILLIS)
+                        val current = checkNotNull(sync.streamIdentity(account, refresh = true))
+                        check(identity.active() && identity.own.sameKeys(current.own) && identity.peers.keys == current.peers.keys &&
+                            identity.peers.all { (id, keys) -> keys.sameKeys(current.peers.getValue(id)) })
+                    }
+                }
+                for (wire in stream.incoming) {
+                    // A refused event creates a counter gap. Never resume mid-paste.
+                    if (wire is Failure && wire.code == "input_refused") throw java.io.IOException("Input interrupted")
+                    if (wire is StartExchange) {
+                        if (wire.kind == "answer" || wire.kind == "result") startChannel.reply(wire)
+                        else receiveStart(startChannel, wire, identity)
+                        continue
+                    }
+                    if (wire is Failure && wire.code in setOf("start_busy", "start_unavailable"))
+                        startChannel.interrupted()
+                    val frame = secure.incoming(wire, line::control) ?: continue
                     when (frame) {
                         is ViewerAttached -> attached(this, frame)
                         is ViewerDetached ->
@@ -604,7 +741,11 @@ class DesktopTerminalSharing(
         } finally {
             withContext(NonCancellable) {
                 gate.withLock {
+                    startChannel.interrupted()
+                    starters = emptyList()
+                    starts = null
                     outbound = null
+                    streamIdentity = null
                     protocol = 0
                     // The listed sessions stay: a watched terminal must not vanish on a lost
                     // connection. The next connection replaces them (see the grace job above).
@@ -714,6 +855,7 @@ class DesktopTerminalSharing(
 
     private suspend fun listed(frame: Directory) =
         gate.withLock {
+            starters = frame.starters.map { RemoteStarter(it.deviceId, it.name, it.password) }
             val before = fresh
             val now =
                 frame.sources.map {
@@ -736,6 +878,7 @@ class DesktopTerminalSharing(
     private suspend fun follow(sessions: List<TerminalSession>) =
         gate.withLock {
             val running = sessions.filter { it.running }.associateBy { it.id }
+            startedFrom.keys.retainAll(sessions.map { it.id }.toSet())
             shares.keys
                 .filter { it !in running }
                 .forEach { id ->
@@ -746,7 +889,7 @@ class DesktopTerminalSharing(
             shares.forEach { (id, share) ->
                 val now = running.getValue(id)
                 val before = share.published
-                if (before == null || before.title != now.title) publish(now, share)
+                if (before == null || before.label != now.label) publish(now, share)
                 else if (before.cols != now.cols || before.rows != now.rows) {
                     share.published = now
                     outbound?.offer(Resized(id, now.cols, now.rows))

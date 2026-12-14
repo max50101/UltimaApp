@@ -1,5 +1,6 @@
 package app.ultima.data
 
+import app.cash.sqldelight.driver.jdbc.sqlite.JdbcSqliteDriver
 import app.ultima.data.db.UltimaDatabase
 import app.ultima.domain.TERMINAL_AUDIT_ROWS
 import app.ultima.domain.TerminalAuditEntry
@@ -10,6 +11,24 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.runBlocking
 
 class TerminalAuditTest {
+    @Test
+    fun remoteStartMigrationKeepsExistingAuditEntries() = runBlocking {
+        val path = Files.createTempDirectory("ultima-terminal-audit-").resolve("ultima.db")
+        val old = TerminalAuditEntry(TerminalAuditKind.SCREEN_WATCHED, 1, 2, "Pixel", "d2", "Mac")
+        val started = TerminalAuditEntry(TerminalAuditKind.STARTED_REMOTELY, 3, 3, "Terminal 1", "d2", "Mac")
+        JdbcSqliteDriver("jdbc:sqlite:$path").use { driver ->
+            UltimaDatabase.Schema.migrate(driver, 0, 24)
+            driver.execute(null, "PRAGMA user_version=24", 0)
+            SqlTerminalAudit(driver, Dispatchers.Unconfined).record(old)
+        }
+        openDesktopDatabase(path).use { driver ->
+            val audit = SqlTerminalAudit(driver, Dispatchers.Unconfined)
+            audit.record(started)
+            assertEquals(listOf(started, old), audit.recent())
+            assertEquals(0L, UltimaDatabase(driver).outboxQueries.changedRows().executeAsOne())
+        }
+    }
+
     @Test
     fun theLogKeepsTheNewestLinesSurvivesReopeningAndNeverEntersTheOutbox() = runBlocking {
         val path = Files.createTempDirectory("ultima-terminal-audit-").resolve("ultima.db")

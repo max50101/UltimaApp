@@ -78,21 +78,23 @@ class TerminalStreamTest {
                     client.webSocket(TERMINAL_STREAM_PATH, { token?.let { bearerAuth(it) } }) {}
                 }
             }
-            client.webSocket(TERMINAL_STREAM_PATH, { bearerAuth(desktop.token) }) {
-                say(ClientHello(TERMINAL_PROTOCOL_SCREENS + 1))
-                assertEquals(Failure("unsupported_protocol"), next())
+            for (legacy in TERMINAL_PROTOCOL..TERMINAL_PROTOCOL_SCREENS) {
+                client.webSocket(TERMINAL_STREAM_PATH, { bearerAuth(desktop.token) }) {
+                    say(ClientHello(legacy))
+                    assertEquals(Failure("unsupported_protocol"), next())
+                }
             }
 
             val secret = "terminal-secret-" + UUID.randomUUID()
             val payload = Base64.getEncoder().encodeToString(secret.toByteArray())
             client.webSocket(TERMINAL_STREAM_PATH, { bearerAuth(desktop.token) }) {
                 val source = this
-                source.say(ClientHello(TERMINAL_PROTOCOL))
-                assertEquals(Hello(TERMINAL_PROTOCOL), source.next())
+                source.say(ClientHello(TERMINAL_PROTOCOL_SECURE))
+                assertEquals(Hello(TERMINAL_PROTOCOL_SECURE), source.next())
                 assertEquals(Directory(emptyList()), source.next())
                 client.webSocket(TERMINAL_STREAM_PATH, { bearerAuth(laptop.token) }) {
                     val viewer = this
-                    viewer.say(ClientHello(TERMINAL_PROTOCOL))
+                    viewer.say(ClientHello(TERMINAL_PROTOCOL_SECURE))
                     viewer.next()
                     viewer.next()
                     source.send(Frame.Text("not a frame"))
@@ -105,10 +107,16 @@ class TerminalStreamTest {
                     assertEquals(Directory(emptyList()), source.next())
                     viewer.say(Attach(desktop.id, "one"))
                     assertEquals(ViewerAttached("one", laptop.id), source.next())
-                    source.say(Snapshot("one", laptop.id, 0, 80, 24, payload))
-                    source.say(Output("one", secret.length.toLong(), payload))
-                    assertEquals(Snapshot("one", laptop.id, 0, 80, 24, payload, desktop.id), viewer.next())
-                    assertEquals(Output("one", secret.length.toLong(), payload, desktop.id), viewer.next())
+                    val offer = Exchange(desktop.id, laptop.id, "one", false, "offer", payload)
+                    viewer.say(offer)
+                    assertEquals(offer, source.next())
+                    val answer = offer.copy(kind = "answer")
+                    source.say(answer)
+                    assertEquals(answer, viewer.next())
+                    source.say(Snapshot("one", laptop.id, 0, 80, 24, payload, counter = 0))
+                    source.say(Output("one", secret.length.toLong(), payload, counter = 1))
+                    assertEquals(Snapshot("one", laptop.id, 0, 80, 24, payload, desktop.id, counter = 0), viewer.next())
+                    assertEquals(Output("one", secret.length.toLong(), payload, desktop.id, counter = 1), viewer.next())
 
                     // Revoking the viewer over HTTP ends its stream and tells the source.
                     val revoked =
@@ -127,7 +135,7 @@ class TerminalStreamTest {
     }
 
     @Test
-    fun typingPassesTheRealRouteOnlyOnProtocolTwoAndIsNeverLogged() = testApplication {
+    fun sealedTypingPassesTheRealRouteAndIsNeverLogged() = testApplication {
         val store = database()
         val identities = IdentityService(store)
         val (owner, desktop) = identities.first()
@@ -142,31 +150,15 @@ class TerminalStreamTest {
         try {
             client.webSocket(TERMINAL_STREAM_PATH, { bearerAuth(desktop.token) }) {
                 val source = this
-                source.say(ClientHello(TERMINAL_PROTOCOL_INPUT))
-                assertEquals(Hello(TERMINAL_PROTOCOL_INPUT), source.next())
+                source.say(ClientHello(TERMINAL_PROTOCOL_SECURE))
+                assertEquals(Hello(TERMINAL_PROTOCOL_SECURE), source.next())
                 source.next()
-                // A protocol 1 viewer is view-only: it is never told it may type, and cannot.
-                client.webSocket(TERMINAL_STREAM_PATH, { bearerAuth(laptop.token) }) {
-                    val old = this
-                    old.say(ClientHello(TERMINAL_PROTOCOL))
-                    assertEquals(Hello(TERMINAL_PROTOCOL), old.next())
-                    old.next()
-                    source.say(Publish("one", "Terminal 1", 80, 24, listOf(laptop.id), input = true))
-                    assertEquals(
-                        Directory(listOf(TerminalSource(desktop.id, "Desktop", "one", "Terminal 1", 80, 24))),
-                        old.next(),
-                    )
-                    source.next()
-                    old.say(Attach(desktop.id, "one"))
-                    assertEquals(ViewerAttached("one", laptop.id), source.next())
-                    old.say(Input(desktop.id, "one", keys))
-                    assertEquals(Failure("invalid_frame"), old.next())
-                }
-                assertEquals(ViewerDetached("one", laptop.id), source.next())
+                source.say(Publish("one", "Terminal 1", 80, 24, listOf(laptop.id), input = true))
+                source.next()
                 client.webSocket(TERMINAL_STREAM_PATH, { bearerAuth(laptop.token) }) {
                     val viewer = this
-                    viewer.say(ClientHello(TERMINAL_PROTOCOL_INPUT))
-                    assertEquals(Hello(TERMINAL_PROTOCOL_INPUT), viewer.next())
+                    viewer.say(ClientHello(TERMINAL_PROTOCOL_SECURE))
+                    assertEquals(Hello(TERMINAL_PROTOCOL_SECURE), viewer.next())
                     assertEquals(
                         Directory(listOf(TerminalSource(desktop.id, "Desktop", "one", "Terminal 1", 80, 24, input = true))),
                         viewer.next(),
@@ -174,7 +166,9 @@ class TerminalStreamTest {
                     viewer.say(Attach(desktop.id, "one"))
                     assertEquals(ViewerAttached("one", laptop.id), source.next())
                     viewer.say(Input(desktop.id, "one", keys))
-                    assertEquals(Input(desktop.id, "one", keys, laptop.id), source.next())
+                    assertEquals(Failure("invalid_frame"), viewer.next())
+                    viewer.say(Input(desktop.id, "one", keys, counter = 0))
+                    assertEquals(Input(desktop.id, "one", keys, laptop.id, counter = 0), source.next())
                 }
             }
             val logged = logs.list.joinToString("\n") { it.formattedMessage }
@@ -197,20 +191,20 @@ class TerminalStreamTest {
         val client = createClient { install(WebSockets) }
         val marker = "frame-" + UUID.randomUUID()
         try {
-            // A protocol newer than the server knows is refused, so a newer client steps down.
+            // Unknown protocols are refused too.
             client.webSocket(TERMINAL_STREAM_PATH, { bearerAuth(desktop.token) }) {
-                say(ClientHello(TERMINAL_PROTOCOL_SCREENS + 1))
+                say(ClientHello(TERMINAL_PROTOCOL_SECURE + 1))
                 assertEquals(Failure("unsupported_protocol"), next())
             }
             client.webSocket(TERMINAL_STREAM_PATH, { bearerAuth(desktop.token) }) {
                 val source = this
-                source.say(ClientHello(TERMINAL_PROTOCOL_SCREENS))
-                assertEquals(Hello(TERMINAL_PROTOCOL_SCREENS), source.next())
+                source.say(ClientHello(TERMINAL_PROTOCOL_SECURE))
+                assertEquals(Hello(TERMINAL_PROTOCOL_SECURE), source.next())
                 source.next()
                 client.webSocket(TERMINAL_STREAM_PATH, { bearerAuth(laptop.token) }) {
                     val viewer = this
-                    viewer.say(ClientHello(TERMINAL_PROTOCOL_SCREENS))
-                    assertEquals(Hello(TERMINAL_PROTOCOL_SCREENS), viewer.next())
+                    viewer.say(ClientHello(TERMINAL_PROTOCOL_SECURE))
+                    assertEquals(Hello(TERMINAL_PROTOCOL_SECURE), viewer.next())
                     assertEquals(Directory(emptyList()), viewer.next())
                     source.say(ScreenPublish("emulator-5554", "Pixel", 1080, 2400, listOf(laptop.id), control = true))
                     assertEquals(
@@ -222,20 +216,27 @@ class TerminalStreamTest {
                     while (told !is ScreenViewerAttached) told = source.next()
                     assertEquals(ScreenViewerAttached("emulator-5554", laptop.id), told)
 
+                    val wrapped = Exchange(desktop.id, laptop.id, "emulator-5554", true, "key",
+                        Base64.getEncoder().encodeToString(marker.toByteArray()))
+                    source.say(wrapped)
+                    assertEquals(wrapped, viewer.next())
                     val data = marker.toByteArray() + ByteArray(50_000) { it.toByte() }
                     source.send(Frame.Binary(true, ScreenVideoFrame("", "emulator-5554", 1, true, data).encode()))
                     source.send(Frame.Binary(true, ScreenVideoFrame("", "emulator-5554", 2, false, data).encode()))
                     val first = withTimeout(10_000) { viewer.incoming.receive() as Frame.Binary }
                     val second = withTimeout(10_000) { viewer.incoming.receive() as Frame.Binary }
-                    val read = listOf(first, second).map { assertNotNull(decodeScreenVideoFrame(it.data)) }
+                    val read = listOf(first, second).map { assertNotNull(decodeScreenVideoFrame(it.data, encrypted = true)) }
                     assertEquals(listOf(1L to true, 2L to false), read.map { it.sequence to it.keyFrame })
                     assertTrue(read.all { it.sourceDeviceId == desktop.id && it.data.contentEquals(data) })
 
-                    // Input comes back to the source as text, named by the relay.
                     viewer.say(ScreenInput(desktop.id, "emulator-5554", "text", text = marker))
+                    assertEquals(Failure("invalid_frame"), viewer.next())
+                    val sealedInput = ScreenInput(desktop.id, "emulator-5554", "sealed", counter = 0,
+                        data = Base64.getEncoder().encodeToString(marker.toByteArray()))
+                    viewer.say(sealedInput)
                     var input = source.next()
                     while (input !is ScreenInput) input = source.next()
-                    assertEquals(ScreenInput(desktop.id, "emulator-5554", "text", text = marker, viewerDeviceId = laptop.id), input)
+                    assertEquals(sealedInput.copy(viewerDeviceId = laptop.id), input)
                 }
             }
             assertTrue(logs.list.none { marker in it.formattedMessage }, "video and typed text must never be logged")

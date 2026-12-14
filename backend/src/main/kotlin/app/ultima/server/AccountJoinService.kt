@@ -40,6 +40,9 @@ class AccountJoinService(
         val deviceId = uuid(request.deviceId)
         val deviceName = validName(request.deviceName)
         val commitment = value(request.commitment)
+        val form = request.form?.also {
+            if (it != "pinned" && it != "unpinned") throw ApiFailure(400, "invalid_join_form", "Unknown form of a join request.")
+        }
         val joins = session.joins
         val at = now()
         joins.deleteExpired(at - CLEANUP_AFTER_MILLIS)
@@ -55,7 +58,7 @@ class AccountJoinService(
         val id = UUID.randomUUID()
         val secret = opaqueSecret()
         val expiresAt = at + LIFETIME_MILLIS
-        joins.create(id, number, deviceId, deviceName, sha256(secret), commitment, at, expiresAt)
+        joins.create(id, number, deviceId, deviceName, sha256(secret), commitment, at, expiresAt, request.confirmOnly, form)
         AccountJoinTicket(id.toString(), secret, expiresAt)
     }
 
@@ -78,6 +81,12 @@ class AccountJoinService(
         // Removed between Allow and now: the key is not issued, and the device stays removed.
         val known = known(session, account, record.deviceId)
         if (known?.revoked == true) return@readWrite refused(session, record)
+        if (record.confirmOnly) {
+            // ADR-042: the devices only compared the number. Nothing is issued and nothing about
+            // the device changes; what the comparison is worth, the devices decide themselves.
+            session.joins.collected(record.id)
+            return@readWrite AccountJoinStatus(JoinRequestState.ALLOWED.name, record.expiresAt, record.approverValue)
+        }
         // A device signing in again keeps its name on record, the one the approver was shown.
         val (identity, credential) = admitDevice(session.identities, account, record.deviceId, known?.name ?: record.deviceName)
         session.joins.collected(record.id)
@@ -120,6 +129,8 @@ class AccountJoinService(
                 rejoin = known?.revoked == false,
                 removed = known?.revoked == true,
                 knownName = known?.name,
+                confirmOnly = it.confirmOnly,
+                form = it.form,
             )
         }
     }
@@ -148,6 +159,10 @@ class AccountJoinService(
         if (known(session, principal.accountId, record.deviceId)?.revoked == true) {
             refused(session, record)
             return@readWrite
+        }
+        // Comparing the number is for devices the account already has.
+        if (record.confirmOnly && known(session, principal.accountId, record.deviceId) == null) {
+            throw ApiFailure(409, "device_missing", "This request names a device your account does not have. Decline it.")
         }
         session.joins.state(record.id, JoinRequestState.ALLOWED)
     }

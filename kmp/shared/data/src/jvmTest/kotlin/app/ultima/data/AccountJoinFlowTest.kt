@@ -116,6 +116,10 @@ class AccountJoinFlowTest {
                             assertNull(answered.code)
                             // Allow is refused while this device has not computed the code.
                             assertFailsWith<SyncFailure> { first.sync.allowJoin(answered.id) }
+                            // Looking answered nothing: the new device still waits, until the
+                            // user asks the connected device to show the number.
+                            assertEquals(JoinRequestState.WAITING_FOR_APPROVER, laptop.sync.advanceJoin().state)
+                            first.sync.answerJoin(answered.id)
 
                             val shown = laptop.sync.advanceJoin()
                             assertEquals(JoinRequestState.READY_TO_COMPARE, shown.state)
@@ -164,7 +168,7 @@ class AccountJoinFlowTest {
 
     /** Brings one request to the compared code and allows it on [approver]. */
     private suspend fun approve(approver: Client, joining: Client): JoinApproval {
-        approver.sync.joinRequests()
+        approver.sync.answerJoin(approver.sync.joinRequests().single().id)
         val code = assertNotNull(joining.sync.advanceJoin().code)
         val request = approver.sync.joinRequests().single()
         assertEquals(code, request.code)
@@ -403,6 +407,7 @@ class AccountJoinFlowTest {
                         repeat(4) {
                             shown = laptop.sync.advanceJoin()
                             compare = first.sync.joinRequests().singleOrNull()
+                            compare?.takeIf { it.state == JoinRequestState.WAITING_FOR_APPROVER }?.let { first.sync.answerJoin(it.id) }
                         }
                         val laptopCode = assertNotNull(shown?.code)
                         val approval = assertNotNull(compare)

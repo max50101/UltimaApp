@@ -21,7 +21,23 @@ data class ServerState(
     val join: JoinView? = null,
     /** Connected device: live requests to join this account by its ID. */
     val joinApprovals: List<JoinApproval> = emptyList(),
-)
+    /** Devices can confirm each other's keys in this runtime (ADR-042). */
+    val confirmAvailable: Boolean = false,
+    /**
+     * A number this device showed in an exchange the other device allowed. This device accepts
+     * the other one's keys only after its own user says the other device showed the same.
+     */
+    val keyCheck: KeyCheck? = null,
+    /**
+     * A number comparison ended in a way that does not happen by itself (ADR-042). Shown until
+     * the user dismisses it, also over the next request, which would otherwise look like the last.
+     */
+    val joinWarning: String? = null,
+) {
+    /** Without the connection link, which is as secret as the pairing code inside it. */
+    override fun toString() =
+        "ServerState(connected=${status.connected}, busy=$busy, link=${pairingLink != null}, waiting=$waitingApproval, join=${join?.stage})"
+}
 
 /** Where joining by account ID stands on the new device. */
 enum class JoinStage {
@@ -54,7 +70,12 @@ sealed interface ServerIntent {
         val deviceName: String,
         val linkGuest: Boolean,
         val sessionOnly: Boolean,
-    ) : ServerIntent
+        /** The part of a connection link the server never receives (ADR-042); null without a link or in an old one. */
+        val linkSecret: String? = null,
+    ) : ServerIntent {
+        /** Without the pairing code and the link's secret part. */
+        override fun toString() = "Pair(${connection.endpoint})"
+    }
 
     data class LoadPaused(val more: Boolean = false) : ServerIntent
 
@@ -81,7 +102,10 @@ sealed interface ServerIntent {
         val linkGuest: Boolean,
         val sessionOnly: Boolean,
         val allowHttp: Boolean,
-    ) : ServerIntent
+    ) : ServerIntent {
+        /** Without the link. */
+        override fun toString() = "PairWithLink"
+    }
 
     /** New device: look for servers on the local network and open the join form. */
     data object FindServers : ServerIntent
@@ -98,10 +122,28 @@ sealed interface ServerIntent {
     /** New device: stop joining by account ID and close the join form. */
     data object CancelJoin : ServerIntent
 
+    /**
+     * Connected device: the user asks to see the number for this request. Only then does the
+     * device answer it, and it shows nothing else until that request ended (ADR-042).
+     */
+    data class ShowJoinNumber(val id: String) : ServerIntent
+
+    /** The user has read [ServerState.joinWarning]. */
+    data object DismissJoinWarning : ServerIntent
+
     /** Connected device: allow a join request after the user compared the codes. */
     data class AllowJoin(val id: String) : ServerIntent
 
     data class DeclineJoin(val id: String) : ServerIntent
+
+    /**
+     * Connected device: ask another connected device of the account to compare a number, so the
+     * two confirm each other's keys (ADR-042). Followed and cancelled like joining.
+     */
+    data object CompareNumber : ServerIntent
+
+    /** Whether the other device showed the same number as [ServerState.keyCheck]. */
+    data class AnswerKeyCheck(val same: Boolean) : ServerIntent
 
     /** Stop waiting for approval on this device. */
     data object CancelPairing : ServerIntent

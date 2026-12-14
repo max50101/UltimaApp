@@ -212,6 +212,40 @@ class TerminalsScreenTest {
         }
 
     @org.junit.Test(timeout = 30000)
+    fun remoteStartsShowTheirOriginAndRequestAPasswordOnlyForThatStart() =
+        runDesktopComposeUiTest(width = 1440, height = 1000) {
+            val state = TerminalsState(
+                sessions(1), "t1",
+                sharing = TerminalSharingStatus(
+                    linked = true,
+                    relay = RelayState.ONLINE,
+                    starters = listOf(RemoteStarter("pc", "PC", true), RemoteStarter("mac", "Mac", false)),
+                    startedFrom = mapOf("t1" to "Mac"),
+                ),
+            )
+            val events = mutableListOf<TerminalsIntent>()
+            setContent { TerminalsScreen(state, { events += it }, { _, _ -> Text("native widget") }) }
+            onNodeWithText("Terminal 1 · started from Mac").assertExists()
+            onNodeWithText("New terminal on Mac").performClick()
+            assertEquals("mac", assertIs<TerminalsIntent.StartRemote>(events.single()).deviceId)
+            onNodeWithText("New terminal on PC").performClick()
+            onNodeWithText("native widget").assertDoesNotExist()
+            onNodeWithText("pc").assertExists()
+            onNodeWithText("Start terminal").assertIsNotEnabled()
+            onNodeWithTag("start-password").performTextInput("example")
+            onNodeWithText("Start terminal").performClick()
+            val request = assertIs<TerminalsIntent.StartRemote>(events.last())
+            assertEquals("pc", request.deviceId)
+            assertEquals("example", request.password)
+            assertFalse(request.toString().contains("example"))
+            onNodeWithText("New terminal on PC").performClick()
+            onNodeWithText("Start terminal").assertIsNotEnabled()
+            onNodeWithText("Cancel").performClick()
+            onNodeWithText("native widget").assertExists()
+            assertEquals(2, events.size)
+        }
+
+    @org.junit.Test(timeout = 30000)
     fun typingIsAllowedOnlyOnASharedTerminalAndBothSidesSaySo() =
         runDesktopComposeUiTest(width = 1440, height = 1000) {
             val laptop = PairedDevice("laptop", "Laptop", false)
@@ -234,7 +268,7 @@ class TerminalsScreenTest {
             allow.assertIsOn()
             onNodeWithText("Typing allowed").assertExists()
             onNodeWithText("Typing allowed for Laptop · 1 watching", substring = true).assertExists()
-            onNodeWithText("could type too", substring = true).assertExists()
+            onNodeWithText("Encrypted between confirmed devices", substring = true).assertExists()
             state = shared(TerminalShare(listOf("laptop"), 1, typing = true, typingNow = setOf("laptop")))
             onNodeWithText("Typing allowed for Laptop · Laptop typed just now · 1 watching", substring = true).assertExists()
             allow.performClick()

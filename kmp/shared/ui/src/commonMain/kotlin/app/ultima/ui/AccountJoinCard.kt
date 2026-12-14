@@ -179,7 +179,7 @@ internal fun AccountJoinCard(state: ServerState, onIntent: (ServerIntent) -> Uni
                     }
                 }
                 JoinStage.WAITING -> {
-                    Waiting("Waiting for a connected device of your account to answer. Ultima must be open on it.")
+                    Waiting("Now go to a connected device of your account, with Ultima open, and press Show the number there.")
                     CancelJoin(state, onIntent)
                 }
                 JoinStage.COMPARE -> {

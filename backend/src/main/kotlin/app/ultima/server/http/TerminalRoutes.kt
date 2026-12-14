@@ -62,7 +62,7 @@ internal fun Route.terminalRoutes(context: RequestContext, relay: TerminalRelay)
                     null
                 }
             if (protocol == null) return@webSocket refuse("invalid_frame")
-            if (protocol !in TERMINAL_PROTOCOL..TERMINAL_PROTOCOL_SCREENS)
+            if (protocol != TERMINAL_PROTOCOL_SECURE)
                 return@webSocket refuse("unsupported_protocol")
             val connection =
                 try {

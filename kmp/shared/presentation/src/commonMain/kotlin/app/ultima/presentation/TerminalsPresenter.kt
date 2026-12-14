@@ -1,6 +1,7 @@
 package app.ultima.presentation
 
 import app.ultima.domain.DeviceScreen
+import app.ultima.domain.EmulatorWindowBounds
 import app.ultima.domain.DeviceScreenHost
 import app.ultima.domain.DeviceScreenPreferences
 import app.ultima.domain.DeviceScreenSettings
@@ -85,6 +86,7 @@ data class EmulatorPaneState(
     val sharing: Boolean = false,
     /** The keys of the screens that are in a window of their own (ADR-040), in the order they were opened. */
     val windows: List<String> = emptyList(),
+    val windowBounds: Map<String, EmulatorWindowBounds> = emptyMap(),
 ) {
     /** Every emulator there is, in the pane or in a window, this computer's first. */
     val items: List<PaneScreen>
@@ -144,6 +146,13 @@ sealed interface TerminalsIntent {
     /** Whether a new terminal shared at once also lets those devices type. */
     data class TypeNew(val enabled: Boolean) : TerminalsIntent
 
+    data class StartNew(val enabled: Boolean) : TerminalsIntent
+
+    // Regular classes so credentials do not enter a generated toString or UI state.
+    class StartPassword(val password: String?) : TerminalsIntent
+
+    class StartRemote(val deviceId: String, val password: String = "") : TerminalsIntent
+
     /** Lets the devices a terminal is shared with type into it, or stops them at once. */
     data class AllowTyping(val id: String, val allowed: Boolean) : TerminalsIntent
 
@@ -182,6 +191,8 @@ sealed interface TerminalsIntent {
     /** Moves an emulator out of the pane into a window of its own (ADR-040). */
     data class DetachScreen(val key: String) : TerminalsIntent
 
+    data class WindowBounds(val key: String, val bounds: EmulatorWindowBounds) : TerminalsIntent
+
     /**
      * Puts an emulator back into the pane; its window closes. With [show], as when the user asks
      * for it, the pane is opened and shows that emulator; without, the pane stays as it is.
@@ -214,27 +225,29 @@ class TerminalsPresenter(
         )
     val state = mutable.asStateFlow()
     private val gate = Mutex()
+    private val preferencesGate = Mutex()
 
     /** Follows the host and the sharing status as they change; never marks the screen busy. */
     suspend fun run() = coroutineScope {
-        if (sharing != null) launch { sharing.run() }
         settings?.let { stored ->
-            val loaded = stored.load()
-            mutable.update { it.copy(preferences = loaded) }
-        }
-        if (screenSharing != null) launch { screenSharing.status.collect(::showShared) }
-        // On its own, so a folder that is slow to look at never holds the terminals back.
-        if (screens != null)
-            launch {
-                restorePane(screens)
-                followScreens(screens)
+            preferencesGate.withLock {
+                val loaded = stored.load().withStartPrerequisites()
+                applyPreferences(loaded, restore = true)
             }
+        }
+        if (sharing != null) launch { sharing.run() }
+        // Restore before collecting either list. Both may already be available when we subscribe.
+        launch {
+            if (screens != null) restorePane(screens)
+            if (screenSharing != null) launch { screenSharing.status.collect(::showShared) }
+            if (screens != null) followScreens(screens)
+        }
         // Lines are written when typing starts and ends; the shares change at the same moments.
         if (audit != null)
             launch {
                 // Also when a device begins or stops watching an emulator: that is logged too.
                 combine(
-                        (sharing?.status ?: flowOf(TerminalSharingStatus())).map { it.shares },
+                        (sharing?.status ?: flowOf(TerminalSharingStatus())).map { it.shares to it.startedFrom },
                         (screenSharing?.status ?: flowOf(ScreenSharingStatus())).map { it.watched },
                     ) { shares, watched -> shares to watched }
                     .distinctUntilChanged()
@@ -311,7 +324,7 @@ class TerminalsPresenter(
     }
 
     /** The remembered layout, sharing choices and tools folder. Starts no tool: the folder is only looked at. */
-    private suspend fun restorePane(host: DeviceScreenHost) {
+    private suspend fun CoroutineScope.restorePane(host: DeviceScreenHost) {
         val stored =
             paneGate.withLock {
                 val stored =
@@ -326,6 +339,8 @@ class TerminalsPresenter(
                     it.copy(
                         pane =
                             it.pane.copy(
+                                windows = stored.windows.filter { screenSharing != null || !it.startsWith("remote:") },
+                                windowBounds = stored.windowBounds,
                                 layout = if (stored.paneStacked) PaneLayout.STACKED else PaneLayout.SIDE,
                                 share = stored.paneShare,
                                 toolsPath = stored.toolsPath.orEmpty(),
@@ -337,9 +352,31 @@ class TerminalsPresenter(
                 allow(stored.offer, stored.control)
                 stored
             }
+        if (screenSettings != null) launch(start = CoroutineStart.UNDISPATCHED) { rememberWindows(stored) }
         // Outside the gate: a folder that is slow to look at must not hold a switch back.
         val tools = locate(host, stored.toolsPath)
         mutable.update { state -> state.copy(pane = if (state.pane.toolsPath == stored.toolsPath.orEmpty()) state.pane.copy(tools = tools) else state.pane) }
+    }
+
+    /** Coalesce a drag, then flush the last change while the workspace database is still open. */
+    private suspend fun rememberWindows(initial: DeviceScreenPreferences) {
+        var saved = initial.windows to initial.windowBounds
+        suspend fun flush() {
+            paneGate.withLock {
+                val pane = mutable.value.pane
+                val latest = pane.windows to pane.windowBounds
+                if (latest != saved && remember { it.copy(windows = latest.first, windowBounds = latest.second) })
+                    saved = latest
+            }
+        }
+        try {
+            mutable.map { it.pane.windows to it.pane.windowBounds }.distinctUntilChanged().collect {
+                if (it.first == saved.first) delay(250)
+                withContext(NonCancellable) { flush() }
+            }
+        } finally {
+            withContext(NonCancellable) { flush() }
+        }
     }
 
     private suspend fun locate(host: DeviceScreenHost, path: String?): ScreenToolStatus =
@@ -370,24 +407,24 @@ class TerminalsPresenter(
      * must not be written back from an old copy. When the record cannot be read, nothing is
      * written, so a failure never replaces it with defaults.
      */
-    private suspend fun remember(change: (DeviceScreenPreferences) -> DeviceScreenPreferences) {
-        val store = screenSettings ?: return
-        try {
+    private suspend fun remember(change: (DeviceScreenPreferences) -> DeviceScreenPreferences): Boolean {
+        val store = screenSettings ?: return false
+        return try {
             store.save(change(store.load()))
+            true
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (_: Exception) {
-            // The choice applies until the application closes; it could not be remembered.
+            false // The choice applies until the application closes.
         }
     }
 
     /**
-     * Looks for emulators only while the pane is open or an emulator is in a window, so a closed
-     * pane without windows starts no tool.
+     * Only the open pane and local windows need the local emulator list.
      */
     private suspend fun followScreens(host: DeviceScreenHost) = coroutineScope {
         mutable
-            .map { it.pane.open || it.pane.windows.isNotEmpty() }
+            .map { it.pane.open || it.pane.windows.any { key -> !key.startsWith("remote:") } }
             .distinctUntilChanged()
             .collectLatest { needed ->
                 if (!needed) {
@@ -417,7 +454,7 @@ class TerminalsPresenter(
                         it.copy(pane = if (pane.shown != null) pane else pane.copy(selected = pane.inPane.firstOrNull()?.key ?: pane.selected))
                     }
                 }
-                host.screens.collect { listed ->
+                host.listings.collect { listed ->
                     if (listed.isNotEmpty()) settled.cancel()
                     mutable.update { state ->
                         val looking = state.pane.looking && listed.isEmpty()
@@ -507,6 +544,14 @@ class TerminalsPresenter(
                 }
                 return
             }
+            is TerminalsIntent.WindowBounds -> {
+                mutable.update { state ->
+                    val pane = state.pane
+                    if (intent.key !in pane.windows) state
+                    else state.copy(pane = pane.copy(windowBounds = pane.windowBounds + (intent.key to intent.bounds)))
+                }
+                return
+            }
             is TerminalsIntent.DetachScreen -> {
                 mutable.update { state ->
                     val pane = state.pane
@@ -572,30 +617,28 @@ class TerminalsPresenter(
             sharing?.reconnectNow()
             return
         }
-        if (intent is TerminalsIntent.ShareNew || intent is TerminalsIntent.TypeNew || intent is TerminalsIntent.Zoom) {
-            val changed =
-                mutable.updateAndGet { state ->
-                    val now = state.preferences
-                    state.copy(
-                        preferences =
-                            when (intent) {
-                                is TerminalsIntent.ShareNew -> now.copy(shareNew = intent.enabled)
-                                is TerminalsIntent.TypeNew -> now.copy(typeNew = intent.enabled)
-                                is TerminalsIntent.Zoom ->
-                                    now.copy(
-                                        fontSize =
-                                            if (intent.step == 0) TERMINAL_FONT_DEFAULT
-                                            else (now.fontSize + intent.step).coerceIn(TERMINAL_FONT_MIN, TERMINAL_FONT_MAX)
-                                    )
-                            }
+        if (intent is TerminalsIntent.ShareNew || intent is TerminalsIntent.TypeNew ||
+            intent is TerminalsIntent.StartNew || intent is TerminalsIntent.StartPassword || intent is TerminalsIntent.Zoom
+        ) {
+            preferencesGate.withLock {
+                val now = mutable.value.preferences
+                val changed = when (intent) {
+                    is TerminalsIntent.ShareNew -> now.copy(shareNew = intent.enabled)
+                    is TerminalsIntent.TypeNew -> now.copy(typeNew = intent.enabled)
+                    is TerminalsIntent.StartNew -> now.copy(startNew = intent.enabled)
+                    is TerminalsIntent.StartPassword -> now.copy(startPassword = intent.password != null)
+                    is TerminalsIntent.Zoom -> now.copy(
+                        fontSize =
+                            if (intent.step == 0) TERMINAL_FONT_DEFAULT
+                            else (now.fontSize + intent.step).coerceIn(TERMINAL_FONT_MIN, TERMINAL_FONT_MAX)
                     )
-                }
-            try {
-                settings?.save(changed.preferences)
-            } catch (cancelled: CancellationException) {
-                throw cancelled
-            } catch (_: Exception) {
-                // The choice applies until the application closes; it could not be remembered.
+                }.withStartPrerequisites()
+                applyPreferences(
+                    changed,
+                    password = (intent as? TerminalsIntent.StartPassword)?.password,
+                    reenable = intent is TerminalsIntent.StartNew && changed.startNew,
+                    zoom = intent is TerminalsIntent.Zoom,
+                )
             }
             return
         }
@@ -629,6 +672,15 @@ class TerminalsPresenter(
             mutable.update { it.copy(busy = true, error = null) }
             try {
                 when (intent) {
+                    is TerminalsIntent.StartRemote -> {
+                        val relay = sharing ?: throw SyncFailure("Connect to a server to start a remote terminal.")
+                        val target = relay.status.value.starters.find { it.deviceId == intent.deviceId }
+                            ?: throw SyncFailure("This computer is no longer offering remote terminals.")
+                        if (target.password && intent.password.isBlank())
+                            throw SyncFailure("Enter the password set on that computer.")
+                        val opened = relay.startRemote(target.deviceId, intent.password)
+                        mutable.update { it.copy(viewing = opened) }
+                    }
                     TerminalsIntent.New -> {
                         if (!mutable.value.canStart) error("limit")
                         val id = host.start()
@@ -674,6 +726,48 @@ class TerminalsPresenter(
         }
     }
 
+    private fun TerminalPreferences.withStartPrerequisites() =
+        if (shareNew && typeNew) this else copy(startNew = false)
+
+    private suspend fun applyPreferences(
+        changed: TerminalPreferences,
+        password: String? = null,
+        reenable: Boolean = false,
+        restore: Boolean = false,
+        zoom: Boolean = false,
+    ) {
+        try {
+            if (!zoom) sharing?.configureStarts(changed, password, reenable)
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (failure: Exception) {
+            mutable.update {
+                it.copy(
+                    preferences = (if (restore) changed else it.preferences).copy(startNew = false),
+                    error = (failure as? SyncFailure)?.message ?: "Remote start settings could not be applied.",
+                )
+            }
+            return
+        }
+        mutable.update { state ->
+            val locked = sharing?.status?.value?.startLocked == true
+            state.copy(
+                preferences = if (locked) changed.copy(startNew = false) else changed,
+                error = if (zoom) state.error else null,
+            )
+        }
+        if (restore) return
+        try {
+            settings?.save(mutable.value.preferences)
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            if (!zoom) mutable.update {
+                it.copy(error = "Terminal settings could not be saved. Check them again after restarting.")
+            }
+        }
+    }
+
     private suspend fun loadAudit() {
         val lines =
             try {
@@ -689,6 +783,8 @@ class TerminalsPresenter(
     private fun line(entry: TerminalAuditEntry): String {
         val title = "“${entry.sessionTitle}”"
         return when (entry.kind) {
+            TerminalAuditKind.STARTED_REMOTELY ->
+                "${display(entry.startedAt)} · ${entry.deviceName ?: "A paired device"} started $title"
             TerminalAuditKind.ALLOWED -> "${display(entry.startedAt)} · Typing allowed in $title"
             TerminalAuditKind.STOPPED -> "${display(entry.startedAt)} · Typing stopped in $title"
             TerminalAuditKind.TYPING ->
@@ -707,6 +803,7 @@ class TerminalsPresenter(
             state.copy(
                 sessions = sessions,
                 sharing = shared,
+                preferences = if (shared.startLocked || shared.startUnavailable) state.preferences.copy(startNew = false) else state.preferences,
                 // Follows size changes; falls back to the local terminal when sharing stops. The
                 // sharing side keeps the list through a lost connection, so this stays put then.
                 viewing =

@@ -1,0 +1,34 @@
+confirmed:
+SELECT device_id, signing_key, agreement_key, confirmed_by, confirmed_at FROM device_trust WHERE account_id = ?;
+
+confirm:
+INSERT OR REPLACE INTO device_trust(account_id, device_id, signing_key, agreement_key, confirmed_by, confirmed_at)
+VALUES (?, ?, ?, ?, ?, ?);
+
+unconfirm:
+DELETE FROM device_trust WHERE account_id = ? AND device_id = ?;
+
+denied:
+SELECT device_id, signing_key, denied_at FROM device_denied WHERE account_id = ?;
+
+deny:
+INSERT OR IGNORE INTO device_denied(account_id, device_id, signing_key, denied_at) VALUES (?, ?, ?, ?);
+
+accepted:
+SELECT device_id, signing_key, agreement_key, vouchers FROM device_accepted WHERE account_id = ?;
+
+accept:
+INSERT OR REPLACE INTO device_accepted(account_id, device_id, signing_key, agreement_key, vouchers, accepted_at)
+VALUES (?, ?, ?, ?, ?, ?);
+
+forgetAccepted:
+DELETE FROM device_accepted WHERE account_id = ? AND device_id = ?;
+
+exchangeEvent:
+INSERT INTO number_exchange_event(kind, request_id, at) VALUES (?, ?, ?);
+
+exchangeAnswered:
+SELECT count(*) FROM number_exchange_event WHERE kind = 'answer' AND request_id = ?;
+
+exchangeRecent:
+SELECT count(*) FROM number_exchange_event WHERE kind = ? AND at > ?;

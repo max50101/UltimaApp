@@ -12,15 +12,46 @@ import kotlinx.coroutines.withContext
 /** Stored in the workspace's local database only; nothing here reaches the server. */
 class SqlTerminalSettings(driver: SqlDriver, private val dispatcher: CoroutineDispatcher) :
     TerminalSettings {
-    private val q = UltimaDatabase(driver).deviceSettingsQueries
+    private val database = UltimaDatabase(driver)
+    private val q = database.deviceSettingsQueries
+
+    private fun startsAllowed(stored: Map<String, String>): Boolean =
+        failures(stored) < LIMIT && "TERMINALS" !in database.featuresQueries.hidden().executeAsList()
+
+    private fun failures(stored: Map<String, String>): Int =
+        stored[START_FAILURES]?.let { it.toIntOrNull()?.takeIf { n -> n in 0..LIMIT } ?: LIMIT } ?: 0
+
+    internal suspend fun disarm() = withContext(dispatcher) {
+        q.put(START_NEW, "false")
+        Unit
+    }
+
+    internal suspend fun failedStarts(): Int =
+        withContext(dispatcher) { failures(q.all().executeAsList().associate { it.name to it.value_ }) }
+
+    internal suspend fun recordFailures(count: Int) =
+        withContext(dispatcher) {
+            q.transaction {
+                q.put(START_FAILURES, count.toString())
+                if (count >= LIMIT) q.put(START_NEW, "false")
+            }
+        }
 
     override suspend fun load(): TerminalPreferences =
         withContext(dispatcher) {
             val stored = q.all().executeAsList().associate { it.name to it.value_ }
             val defaults = TerminalPreferences()
+            val requested = stored[START_NEW] == "true"
+            val password = stored[START_PASSWORD]?.toBooleanStrictOrNull()
+            val start = requested && stored[SHARE_NEW] == "true" && stored[TYPE_NEW] == "true" &&
+                password != null && startsAllowed(stored)
+            // A hidden feature or invalid policy cannot silently re-arm on a later restart.
+            if (requested && !start) q.put(START_NEW, "false")
             TerminalPreferences(
                 shareNew = stored[SHARE_NEW] == "true",
                 typeNew = stored[TYPE_NEW] == "true",
+                startNew = start,
+                startPassword = password == true,
                 fontSize =
                     stored[FONT_SIZE]?.toIntOrNull()?.coerceIn(TERMINAL_FONT_MIN, TERMINAL_FONT_MAX)
                         ?: defaults.fontSize,
@@ -33,12 +64,20 @@ class SqlTerminalSettings(driver: SqlDriver, private val dispatcher: CoroutineDi
                 q.put(SHARE_NEW, preferences.shareNew.toString())
                 q.put(TYPE_NEW, preferences.typeNew.toString())
                 q.put(FONT_SIZE, preferences.fontSize.toString())
+                val start = preferences.startNew && preferences.shareNew && preferences.typeNew &&
+                    startsAllowed(q.all().executeAsList().associate { it.name to it.value_ })
+                q.put(START_NEW, start.toString())
+                q.put(START_PASSWORD, preferences.startPassword.toString())
             }
         }
 
-    private companion object {
-        const val SHARE_NEW = "terminal.share_new"
-        const val TYPE_NEW = "terminal.type_new"
-        const val FONT_SIZE = "terminal.font_size"
+    internal companion object {
+        const val LIMIT = 5
+        private const val START_FAILURES = "terminal.start_failures"
+        private const val START_NEW = "terminal.start_new"
+        private const val START_PASSWORD = "terminal.start_password"
+        private const val SHARE_NEW = "terminal.share_new"
+        private const val TYPE_NEW = "terminal.type_new"
+        private const val FONT_SIZE = "terminal.font_size"
     }
 }

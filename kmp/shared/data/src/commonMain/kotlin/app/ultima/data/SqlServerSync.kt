@@ -31,7 +31,11 @@ class SqlServerSync(
     timerClock: TimerClock? = null,
     /** Secure random bytes for joining by account ID; without it that join is unavailable. */
     joinRandom: ((Int) -> ByteArray)? = null,
-) : ServerSync, InboxRepository, AccountJoining {
+    /** The platform's cryptography for the device's own keys (ADR-042); without it the device has none. */
+    deviceCrypto: DeviceCrypto? = null,
+    /** Milliseconds that only move forward, for lifetimes held in memory (ADR-042). */
+    monotonic: () -> Long = monotonicMillis(),
+) : ServerSync, InboxRepository, AccountJoining, KeyConfirming {
     private val database = UltimaDatabase(driver)
     private val inbox = SqlInbox(database, dispatcher, transport, now)
     private val q = database.syncQueries
@@ -53,7 +57,29 @@ class SqlServerSync(
     private val taskTransport = TaskSyncTransport(database, dispatcher, transport, taskSync)
     private val timeSync = timerClock?.let { SqlTimeSync(driver, dispatcher, transport, it) }
     private val gate = Mutex()
-    private val joins = joinRandom?.let { AccountJoinExchange(transport, it) }
+    private val deviceKeys = deviceCrypto?.let { DeviceKeys(credentials, it, SqlKeyMarker(database, dispatcher)) }
+    private val deviceTrust =
+        if (deviceCrypto != null && deviceKeys != null)
+            DeviceTrust(database, dispatcher, transport, deviceCrypto, deviceKeys, monotonic, now)
+        else null
+    private val keyBinding =
+        object : KeyBinding {
+            override fun commit(account: LinkedAccount?, deviceId: String): Pair<ByteArray, ByteArray>? {
+                val keys = deviceKeys ?: return null
+                val trust = deviceTrust ?: return null
+                val public = (if (account == null) keys.prepare() else keys.held(key(account))) ?: return null
+                return DeviceKeySet.parse(deviceId, public.signingKey, public.agreementKey)?.let(trust::commit)
+            }
+
+            override fun allowed(deviceId: String, newDeviceValue: ByteArray, opening: ByteArray) {
+                deviceTrust?.allowed(deviceId, newDeviceValue, opening)
+            }
+        }
+    private val joins =
+        joinRandom?.let { AccountJoinExchange(transport, it, keyBinding, SqlNumberExchangeLog(database, dispatcher, now), monotonic) }
+    /** Whether the server took this device's public keys on the latest connection. */
+    internal var deviceKeysPublished = false
+        private set
     private val json = Json {
         encodeDefaults = true
         ignoreUnknownKeys = true
@@ -90,6 +116,56 @@ class SqlServerSync(
         "${account.connection.endpoint}|${account.accountId}|${account.deviceId}"
 
     /**
+     * Gives the server's directory this device's public keys (ADR-042): new ones when the server
+     * just [admitted] the device, else the ones it has, made now for a device linked before keys
+     * existed. Nothing depends on the keys yet, so a server without the directory, a lost request
+     * or a failing key store never ends a connection that is otherwise good; the next connection
+     * uploads again. Runs inside the gate.
+     */
+    private suspend fun publishDeviceKeys(account: LinkedAccount, credential: String, admitted: Boolean, persist: Boolean) {
+        val keys = deviceKeys ?: return
+        deviceKeysPublished = false
+        try {
+            val public = if (admitted) keys.renew(key(account), persist) else keys.current(key(account))
+            if (keys.takeRemadeAfterLoss())
+                message =
+                    "Connected. The system key store did not keep this device's own keys last time, so new ones were made. Your other devices show this device as changed until you confirm it again."
+            // With the keys goes what lets the device that confirms them see that they took part.
+            val proof =
+                DeviceKeySet.parse(account.deviceId, public.signingKey, public.agreementKey)?.let {
+                    deviceTrust?.proof(account.accountId, it)
+                }
+            transport.publishDeviceKeys(account.connection, credential, account.deviceId, public.copy(proof = proof))
+            deviceKeysPublished = true
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: DeviceKeysUnreadable) {
+            // Nothing was made and nothing uploaded. The user is told, because until this is
+            // settled no other device can confirm this one.
+            message =
+                "Connected. This device's own keys could not be read from the system key store, so your other devices cannot confirm it. Unlock the key store and start Ultima again; if it stays like this, sign in again on this device."
+        } catch (_: Exception) {
+            // Stays false, which is all that is known here.
+        }
+        refreshTrust(account, credential)
+    }
+
+    /**
+     * Reads the directory and works out which devices' keys this device accepts (ADR-042). After
+     * a failure nothing is known: what was worked out before is not kept.
+     */
+    private suspend fun refreshTrust(account: LinkedAccount, credential: String) {
+        val trust = deviceTrust ?: return
+        try {
+            trust.refresh(account, credential, key(account))
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            // An older server, a lost request: the next refresh tries again.
+        }
+    }
+
+    /**
      * The linked, unlocked account and its credential while connected, else null. The credential
      * stays inside this module; the long-lived terminal stream must not hold the connection gate.
      */
@@ -121,6 +197,14 @@ class SqlServerSync(
                     }
                 }
             }
+    }
+
+    /** A single reading of the device directory, bound to this unlocked workspace. */
+    internal suspend fun streamIdentity(account: LinkedAccount, refresh: Boolean = false): StreamIdentity? = gate.withLock {
+        val secret = token ?: return@withLock null
+        if (account != transferAccount()) return@withLock null
+        if (refresh) refreshTrust(account, secret)
+        deviceTrust?.streamIdentity(account, key(account)) { currentToken.value == secret }
     }
 
     internal suspend fun pairedDevices(): List<PairedDevice> = inbox.devices(transferAccount())
@@ -205,6 +289,7 @@ class SqlServerSync(
         verify(account, stored)
         token = stored
         message = "Connected. Account tasks, time and reminders synchronize when connected."
+        publishDeviceKeys(account, stored, admitted = false, persist = true)
     }
 
     private suspend fun verify(account: LinkedAccount, credential: String) {
@@ -355,6 +440,7 @@ class SqlServerSync(
         token = secret
         grant = null
         remember(identity.accountNumber)
+        publishDeviceKeys(account, secret, admitted = true, persist = !sessionOnly)
         message =
             if (sessionOnly)
                 "Connected for this app session only. Re-pair after reopening. Account tasks, time and reminders synchronize when connected."
@@ -371,6 +457,9 @@ class SqlServerSync(
         token = null
         grant = null
         val cleared = account == null || credentials.remove(key(account))
+        // The device's own keys go with its credential; pairing again makes new ones (ADR-042).
+        if (account != null) deviceKeys?.forget(key(account))
+        deviceTrust?.reset()
         message =
             if (cleared)
                 "Disconnected. This account’s workspace remains on this PC. Re-pair to resume sync."
@@ -465,6 +554,8 @@ class SqlServerSync(
                 }
                 q.synced(now())
             }
+            // While two devices are confirming each other, the other one's part is looked for.
+            if (deviceTrust?.waiting() == true) refreshTrust(account, credential)
         } catch (failure: TransportFailure) {
             if (failure.status == 401) {
                 token = null
@@ -514,7 +605,11 @@ class SqlServerSync(
         val account = db { binding() }
         token = null
         grant = null
-        if (account != null) credentials.remove(key(account))
+        if (account != null) {
+            credentials.remove(key(account))
+            deviceKeys?.forget(key(account))
+        }
+        deviceTrust?.reset()
         message =
             "Logged out. This account workspace is locked until re-pairing. Local records are retained."
     }
@@ -561,14 +656,60 @@ class SqlServerSync(
 
     override suspend fun revokeDevice(id: String) = gate.withLock {
         val (a, t) = connected()
-        transport.revoke(a.connection, t, id)
+        val removal = deviceTrust?.removal(a, id, key(a))
+        if (removal != null) transport.revokeSigned(a.connection, t, removal)
+        else transport.revoke(a.connection, t, id)
+        // Removed here is removed for good on this device, whatever the server shows later:
+        // its keys are never accepted again and its signatures no longer count (ADR-042).
+        if (id != a.deviceId) deviceTrust?.remove(a, id)
         if (id == a.deviceId) token = null
     }
 
     override suspend fun devices(): Pair<List<PairedDevice>, List<PairRequest>> = gate.withLock {
         val (a, t) = connected()
-        transport.devices(a.connection, t).map { PairedDevice(it.id, it.name, it.revoked) } to
-            transport.pending(a.connection, t).map { PairRequest(it.id, it.deviceName) }
+        // The reading of the keys comes first and is cleared before anything can fail, so that
+        // a list is never shown with what an earlier reading said.
+        refreshTrust(a, t)
+        val listed = transport.devices(a.connection, t)
+        val requests = transport.pending(a.connection, t).map { PairRequest(it.id, it.deviceName) }
+        listed.map { PairedDevice(it.id, it.name, it.revoked, deviceTrust?.trustOf(it.id) ?: KeyTrust.UNCONFIRMED) } to requests
+    }
+
+    override suspend fun newLinkSecret(): String? = gate.withLock {
+        val (a, _) = connected()
+        // Only a device with keys of its own can answer for them.
+        if (deviceKeys?.held(key(a)) == null) null else deviceTrust?.newLinkSecret()
+    }
+
+    override suspend fun dropLinkSecret() = gate.withLock {
+        deviceTrust?.dropLinkSecret()
+        Unit
+    }
+
+    override suspend fun useLinkSecret(secret: String?) = gate.withLock {
+        deviceTrust?.pasted(secret)
+        Unit
+    }
+
+    override suspend fun startKeyComparison(): JoinProgress = gate.withLock {
+        val (a, _) = connected()
+        if (deviceTrust == null || deviceKeys?.held(key(a)) == null)
+            throw SyncFailure("This device has no keys of its own yet. Reconnect it and try again.")
+        val number = accountNumber ?: throw SyncFailure("The server did not say this account's ID. Update the server first.")
+        joins().start(
+            a.connection.endpoint, number, a.deviceId, a.deviceName, false,
+            a.connection.certificatePin.takeIf { it.isNotBlank() }, confirming = a,
+        )
+    }
+
+    override suspend fun keyCheck(): KeyCheck? = gate.withLock { deviceTrust?.check() }
+
+    override suspend fun answerKeyCheck(same: Boolean) = gate.withLock {
+        if (deviceTrust?.answer(same) == false)
+            throw SyncFailure("That comparison is too old to count. Nothing was confirmed; compare a number again.")
+        val account = db { binding() }
+        val secret = token
+        if (same && account != null && secret != null) refreshTrust(account, secret)
     }
 
     private fun joins() =
@@ -612,7 +753,17 @@ class SqlServerSync(
     }
 
     override suspend fun advanceJoin(): JoinProgress = gate.withLock {
-        val (progress, admission) = joins().advance()
+        val advance = joins().advance()
+        val progress = advance.progress
+        val admission = advance.admission
+        // Before the keys are uploaded, so the opening of this device's value goes with them.
+        advance.compared?.let { deviceTrust?.exchanged(it.code, it.approverValue, it.opening) }
+        if (admission == null && advance.compared != null) {
+            // Compared only: the keys stay, and their opening goes to the directory.
+            val account = db { binding() }
+            val secret = token
+            if (account != null && secret != null) publishDeviceKeys(account, secret, admitted = false, persist = true)
+        }
         if (admission != null) {
             val previous = db { binding() }
             if (previous != null && !samePin(previous.connection, admission.connection))
@@ -631,6 +782,13 @@ class SqlServerSync(
         val (a, t) = connected()
         joins().requests(a, t)
     }
+
+    override suspend fun answerJoin(id: String) = gate.withLock {
+        val (a, t) = connected()
+        joins().answer(a, t, id)
+    }
+
+    override suspend fun joinWarning(): String? = gate.withLock { joins?.takeWarning() }
 
     override suspend fun allowJoin(id: String) = gate.withLock {
         val (a, t) = connected()

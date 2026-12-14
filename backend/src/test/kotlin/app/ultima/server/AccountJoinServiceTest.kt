@@ -404,4 +404,112 @@ class AccountJoinServiceTest {
         val statuses = (1..25).map { post("/join/request", """{"accountNumber":"1"}""").status }
         assertTrue(HttpStatusCode.TooManyRequests in statuses)
     }
+
+    /** A device of the account asks only to compare the number (ADR-042). */
+    private inner class Comparing(val joins: AccountJoinService, number: String, val deviceId: String) {
+        val own = value()
+        val ticket = joins.request(AccountJoinRequest(number, deviceId, "Laptop", JoinCheck.commitment(own).hex(), confirmOnly = true))
+
+        fun status() = joins.status(AccountJoinPoll(ticket.requestId, ticket.secret))
+
+        fun reveal() = joins.reveal(AccountJoinReveal(ticket.requestId, ticket.secret, own.hex()))
+
+        /** Runs the exchange up to the compared number and returns the approver's view. */
+        fun ready(approver: Principal): AccountJoinPending {
+            val seen = joins.pending(approver).single { it.requestId == ticket.requestId }
+            joins.challenge(approver, seen.requestId, AccountJoinChallenge(value().hex()))
+            assertEquals("READY_TO_COMPARE", reveal().state)
+            return joins.pending(approver).single { it.requestId == ticket.requestId }
+        }
+    }
+
+    @Test
+    fun comparingTheNumberIssuesNothingAndChangesNothing() {
+        val store = database()
+        val identities = IdentityService(store)
+        val joins = AccountJoinService(store)
+        val (owner, ownerKey) = identities.owner()
+        val number = identities.identity(owner).accountNumber
+        val joining = NewDevice(joins, number)
+        joins.allow(owner, ready(joins, owner, joining).requestId)
+        val laptopKey = requireNotNull(joining.status().credential)
+        val laptop = store.authenticate(laptopKey)
+        identities.publishKeys(laptop, laptop.deviceId.toString(), DevicePublicKeys("a".repeat(64), "b".repeat(64)))
+
+        val comparing = Comparing(joins, number, joining.deviceId)
+        val seen = comparing.ready(owner)
+        assertTrue(seen.confirmOnly)
+        assertTrue(seen.rejoin)
+        assertEquals("Laptop", seen.knownName)
+        joins.allow(owner, seen.requestId)
+        val allowed = comparing.status()
+        assertEquals("ALLOWED", allowed.state)
+        assertNull(allowed.credential)
+        assertNull(allowed.identity)
+        assertEquals(seen.approverValue, allowed.approverValue)
+        // Asking again changes nothing either.
+        assertNull(comparing.status().credential)
+        assertTrue(joins.pending(owner).isEmpty())
+        // The device keeps its sign-in, its record and its keys.
+        assertEquals(laptop.deviceId, store.authenticate(laptopKey).deviceId)
+        assertEquals(owner.deviceId, store.authenticate(ownerKey).deviceId)
+        assertEquals(2, identities.devices(owner).size)
+        assertEquals(1, identities.deviceKeys(owner).size)
+        // An ordinary request is not marked.
+        assertFalse(ready(joins, owner, NewDevice(joins, number)).confirmOnly)
+    }
+
+    @Test
+    fun comparingTheNumberIsOnlyForDevicesTheAccountHas() {
+        val store = database()
+        val identities = IdentityService(store)
+        val joins = AccountJoinService(store)
+        val (owner, ownerKey) = identities.owner()
+        val number = identities.identity(owner).accountNumber
+
+        // A device the account does not have cannot be allowed, and gets nothing.
+        val stranger = Comparing(joins, number, id())
+        val unknown = stranger.ready(owner)
+        val refusal = assertFailsWith<ApiFailure> { joins.allow(owner, unknown.requestId) }
+        assertEquals(409 to "device_missing", refusal.status to refusal.code)
+        assertEquals("READY_TO_COMPARE", stranger.status().state)
+        assertEquals(1, identities.devices(owner).size)
+        joins.decline(owner, unknown.requestId)
+
+        // The approving device's own identity cannot be allowed there.
+        val own = Comparing(joins, number, owner.deviceId.toString()).ready(owner)
+        assertEquals("own_device", assertFailsWith<ApiFailure> { joins.allow(owner, own.requestId) }.code)
+        joins.decline(owner, own.requestId)
+        assertEquals(owner.deviceId, store.authenticate(ownerKey).deviceId)
+
+        // A removed device stays removed and is told so, as with a request to sign in again.
+        val joining = NewDevice(joins, number)
+        joins.allow(owner, ready(joins, owner, joining).requestId)
+        requireNotNull(joining.status().credential)
+        identities.revoke(owner, joining.deviceId)
+        val removed = Comparing(joins, number, joining.deviceId)
+        val asRemoved = removed.ready(owner)
+        assertTrue(asRemoved.removed)
+        joins.allow(owner, asRemoved.requestId)
+        val ended = removed.status()
+        assertEquals("DECLINED" to "device_removed", ended.state to ended.reason)
+        assertTrue(identities.devices(owner).single { it.id == joining.deviceId }.revoked)
+    }
+
+    @Test
+    fun theFormOfARequestIsPassedOnAsItCameAndNothingElseIsTaken() {
+        val store = database()
+        val identities = IdentityService(store)
+        val joins = AccountJoinService(store)
+        val (owner, _) = identities.owner()
+        val number = identities.identity(owner).accountNumber
+        fun request(form: String?) = AccountJoinRequest(number, id(), "Laptop", JoinCheck.commitment(value()).hex(), form = form)
+        val pinned = joins.request(request("pinned")).requestId
+        val unpinned = joins.request(request("unpinned")).requestId
+        val old = joins.request(request(null)).requestId
+        val seen = joins.pending(owner).associate { it.requestId to it.form }
+        assertEquals(mapOf(pinned to "pinned", unpinned to "unpinned", old to null), seen)
+        val refusal = assertFailsWith<ApiFailure> { joins.request(request("anything")) }
+        assertEquals(400 to "invalid_join_form", refusal.status to refusal.code)
+    }
 }

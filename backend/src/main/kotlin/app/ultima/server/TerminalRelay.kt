@@ -2,6 +2,7 @@ package app.ultima.server
 
 import app.ultima.protocol.*
 import app.ultima.protocol.TerminalFrame.*
+import java.util.Base64
 import java.util.UUID
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.channels.Channel
@@ -23,6 +24,15 @@ internal fun interface TerminalAccess {
  */
 internal class TerminalConnection(val principal: Principal, val protocol: Int = TERMINAL_PROTOCOL) {
     val deviceId = principal.deviceId.toString()
+    val secure = protocol == TERMINAL_PROTOCOL_SECURE
+    var starter: TerminalStarter? = null
+
+    /** Validate only the envelope. The endpoints authenticate and validate the content. */
+    fun payloadBytes(data: String, counter: Long): Int {
+        val size = terminalPayloadBytes(data)
+        if (!secure) return size
+        return if (counter < 0) -1 else size - TERMINAL_TAG_BYTES
+    }
     val outbound = Channel<TerminalFrame>(OUTBOUND_FRAMES)
 
     /**
@@ -104,6 +114,12 @@ internal class TerminalRelay(
         }
     }
 
+    /** Only routing metadata. A viewer can have at most one start in flight. */
+    private class Start(val source: String, val id: String, var expected: String = "answer")
+
+    private val starts = mutableMapOf<String, Start>()
+    // Retain a brief cooldown even if a viewer reconnects during the exchange.
+    private val startTimes = mutableMapOf<String, Long>()
     private val gate = Mutex()
     private val connections = HashMap<String, TerminalConnection>()
     private val sessions = LinkedHashMap<Key, Shared>()
@@ -114,7 +130,7 @@ internal class TerminalRelay(
 
     /** A second stream from the same device replaces the first. */
     suspend fun connect(principal: Principal, protocol: Int = TERMINAL_PROTOCOL): TerminalConnection {
-        require(protocol in TERMINAL_PROTOCOL..TERMINAL_PROTOCOL_SCREENS)
+        require(protocol in TERMINAL_PROTOCOL..TERMINAL_PROTOCOL_SECURE)
         devices(principal)
         val connection = TerminalConnection(principal, protocol)
         gate.withLock {
@@ -151,7 +167,12 @@ internal class TerminalRelay(
 
     /** Safety net for a revocation the hook did not see; ends streams of invalid credentials. */
     suspend fun revalidate() {
-        val open = gate.withLock { connections.values.toList() }
+        val open = gate.withLock {
+            val at = now()
+            startTimes.entries.removeAll { at - it.value !in 0 until START_TIMEOUT_MILLIS }
+            starts.keys.retainAll(startTimes.keys)
+            connections.values.toList()
+        }
         for (connection in open) {
             try {
                 devices(connection.principal)
@@ -164,11 +185,19 @@ internal class TerminalRelay(
     suspend fun closeAll() =
         gate.withLock { connections.values.toList().forEach { remove(it, "source_offline") } }
 
+    private suspend inline fun active(connection: TerminalConnection, block: () -> Unit) =
+        gate.withLock {
+            if (connections[connection.deviceId] === connection) block()
+        }
+
     suspend fun handle(connection: TerminalConnection, frame: TerminalFrame) {
         when (frame) {
+            is StartOffer -> startOffer(connection, frame)
+            is StartExchange -> active(connection) { startExchange(connection, frame) }
+            is Exchange -> active(connection) { exchange(connection, frame) }
             is Publish -> publish(connection, frame)
             is Unpublish ->
-                gate.withLock {
+                active(connection) {
                     val key = Key(connection.deviceId, frame.sessionId)
                     sessions.remove(key)?.let {
                         closed(key, it, "unpublished")
@@ -176,8 +205,8 @@ internal class TerminalRelay(
                     }
                 }
             is Output ->
-                gate.withLock {
-                    val bytes = terminalPayloadBytes(frame.data)
+                active(connection) {
+                    val bytes = connection.payloadBytes(frame.data, frame.counter)
                     if (bytes !in 0..TERMINAL_OUTPUT_MAX_BYTES || frame.seq < 0)
                         return send(connection, Failure("limit_exceeded"))
                     val shared = sessions[Key(connection.deviceId, frame.sessionId)] ?: return
@@ -187,8 +216,9 @@ internal class TerminalRelay(
                     }
                 }
             is Resized ->
-                gate.withLock {
-                    if (!validSize(frame.cols, frame.rows))
+                active(connection) {
+                    if (!validSize(frame.cols, frame.rows) ||
+                        (connection.secure && connection.payloadBytes(frame.data, frame.counter) != 0))
                         return send(connection, Failure("invalid_frame"))
                     val shared = sessions[Key(connection.deviceId, frame.sessionId)] ?: return
                     shared.cols = frame.cols
@@ -199,8 +229,8 @@ internal class TerminalRelay(
                     }
                 }
             is Snapshot ->
-                gate.withLock {
-                    val bytes = terminalPayloadBytes(frame.data)
+                active(connection) {
+                    val bytes = connection.payloadBytes(frame.data, frame.counter)
                     if (bytes !in 0..TERMINAL_SNAPSHOT_MAX_BYTES || frame.seq < 0)
                         return send(connection, Failure("limit_exceeded"))
                     val shared = sessions[Key(connection.deviceId, frame.sessionId)] ?: return
@@ -209,10 +239,10 @@ internal class TerminalRelay(
                         send(it, frame.copy(sourceDeviceId = connection.deviceId))
                     }
                 }
-            is Input -> gate.withLock { input(connection, frame) }
+            is Input -> active(connection) { input(connection, frame) }
             is Attach -> attach(connection, frame)
             is Detach ->
-                gate.withLock {
+                active(connection) {
                     val key = Key(frame.sourceDeviceId, frame.sessionId)
                     sessions[key]?.typed?.remove(connection.deviceId)
                     if (sessions[key]?.viewers?.remove(connection.deviceId) == true)
@@ -222,7 +252,7 @@ internal class TerminalRelay(
                 }
             is ScreenPublish -> publishScreen(connection, frame)
             is ScreenUnpublish ->
-                gate.withLock {
+                active(connection) {
                     val key = Key(connection.deviceId, frame.screenId)
                     screens.remove(key)?.let {
                         closedScreen(key, it, "unpublished")
@@ -231,9 +261,9 @@ internal class TerminalRelay(
                 }
             is ScreenAttach -> attachScreen(connection, frame)
             is ScreenDetach ->
-                gate.withLock {
+                active(connection) {
                     val key = Key(frame.sourceDeviceId, frame.screenId)
-                    val screen = screens[key] ?: return@withLock
+                    val screen = screens[key] ?: return@active
                     screen.leaves(connection.deviceId)
                     if (screen.viewers.remove(connection.deviceId) != null)
                         connections[key.sourceDeviceId]?.let {
@@ -241,17 +271,96 @@ internal class TerminalRelay(
                         }
                 }
             is ScreenKeyRequest ->
-                gate.withLock {
+                active(connection) {
                     // Only a viewer that is watching may ask, and it then waits for that key frame.
                     val key = Key(frame.sourceDeviceId, frame.screenId)
-                    val screen = screens[key] ?: return@withLock
-                    if (connection.deviceId !in screen.viewers) return@withLock
+                    val screen = screens[key] ?: return@active
+                    if (connection.deviceId !in screen.viewers) return@active
                     screen.viewers[connection.deviceId] = true
                     askForKeyFrame(key, screen)
                 }
-            is ScreenInput -> gate.withLock { screenInput(connection, frame) }
-            else -> gate.withLock { send(connection, Failure("invalid_frame")) }
+            is ScreenInput -> active(connection) { screenInput(connection, frame) }
+            else -> active(connection) { send(connection, Failure("invalid_frame")) }
         }
+    }
+
+    private suspend fun startOffer(connection: TerminalConnection, frame: StartOffer) {
+        if (!connection.secure) return active(connection) { send(connection, Failure("invalid_frame")) }
+        val listing = if (frame.enabled) {
+            val name = devices(connection.principal)[connection.deviceId] ?: return
+            TerminalStarter(connection.deviceId, name, frame.password)
+        } else null
+        active(connection) {
+            if (listing == connection.starter) return@active
+            connection.starter = listing
+            starts.values.removeAll { it.source == connection.deviceId }
+            pushDirectories(connection.principal.accountId)
+        }
+    }
+
+    /** The source authorizes starts. The relay binds each step to the live pair and request. */
+    private fun startExchange(connection: TerminalConnection, frame: StartExchange) {
+        val fromViewer = when (frame.kind) {
+            "offer", "request" -> true
+            "answer", "result" -> false
+            else -> return send(connection, Failure("invalid_frame"))
+        }
+        if (!connection.secure || frame.requestId.length != 36 ||
+            runCatching { UUID.fromString(frame.requestId).toString() }.getOrNull() != frame.requestId ||
+            terminalPayloadBytes(frame.data) !in 1..START_MAX_BYTES ||
+            runCatching { Base64.getDecoder().decode(frame.data) }.isFailure
+        ) return send(connection, Failure("invalid_frame"))
+        val source = connections[frame.sourceDeviceId]
+        val viewer = connections[frame.viewerDeviceId]
+        if (source == null || viewer == null || source === viewer || !viewer.secure || source.starter == null ||
+            source.principal.accountId != viewer.principal.accountId ||
+            connection !== (if (fromViewer) viewer else source)
+        ) return send(connection, Failure("start_unavailable"))
+
+        val id = viewer.deviceId
+        val at = now()
+        val previous = startTimes[id]
+        if (frame.kind == "offer") {
+            if (previous != null && at - previous in 0 until START_INTERVAL_MILLIS)
+                return send(connection, Failure("start_busy"))
+            startTimes[id] = at
+            starts[id] = Start(source.deviceId, frame.requestId)
+        } else {
+            val start = starts[id]
+            if (start == null || start.source != source.deviceId || start.id != frame.requestId ||
+                start.expected != frame.kind || previous == null || at - previous !in 0 until START_TIMEOUT_MILLIS
+            ) return send(connection, Failure("start_unavailable"))
+            when (frame.kind) {
+                "answer" -> start.expected = "request"
+                "request" -> start.expected = "result"
+                "result" -> starts.remove(id)
+            }
+        }
+        send(if (fromViewer) source else viewer, frame)
+    }
+
+    /** The sender must be the named endpoint and the viewer must still be attached. */
+    private fun exchange(connection: TerminalConnection, frame: Exchange) {
+        if (!connection.secure || terminalPayloadBytes(frame.data) !in 1..1024)
+            return send(connection, Failure("invalid_frame"))
+        val fromViewer = when (frame.kind) {
+            "offer", "ready" -> true
+            "answer", "key" -> false
+            else -> return send(connection, Failure("invalid_frame"))
+        }
+        val source = connections[frame.sourceDeviceId]
+        val viewer = connections[frame.viewerDeviceId]
+        val key = Key(frame.sourceDeviceId, frame.id)
+        val attached =
+            if (frame.screen) screens[key]?.viewers?.containsKey(frame.viewerDeviceId)
+            else sessions[key]?.viewers?.contains(frame.viewerDeviceId)
+        if (
+            source == null || viewer == null || !source.secure || !viewer.secure ||
+                source.principal.accountId != viewer.principal.accountId ||
+                connection !== (if (fromViewer) viewer else source) || attached != true
+        )
+            return send(connection, Failure("forbidden"))
+        send(if (fromViewer) source else viewer, frame)
     }
 
     /**
@@ -260,8 +369,8 @@ internal class TerminalRelay(
      * frame, which the source is asked for. Nothing is stored or logged.
      */
     suspend fun handleVideo(connection: TerminalConnection, bytes: ByteArray) {
-        val frame = decodeScreenVideoFrame(bytes)
-        gate.withLock {
+        val frame = decodeScreenVideoFrame(bytes, encrypted = connection.secure)
+        active(connection) {
             if (connection.protocol < TERMINAL_PROTOCOL_SCREENS || frame == null || frame.sourceDeviceId.isNotEmpty())
                 return send(connection, Failure("invalid_frame"))
             val key = Key(connection.deviceId, frame.screenId)
@@ -332,7 +441,11 @@ internal class TerminalRelay(
      * is watching now, and only while the source allows control. Called with the gate held.
      */
     private fun screenInput(connection: TerminalConnection, frame: ScreenInput) {
-        if (connection.protocol < TERMINAL_PROTOCOL_SCREENS || !frame.wellFormed())
+        if (connection.secure) {
+            val envelope = ScreenInput(frame.sourceDeviceId, frame.screenId, "sealed", counter = frame.counter, data = frame.data)
+            if (frame != envelope || connection.payloadBytes(frame.data, frame.counter) !in 1..SCREEN_INPUT_ENCODED_MAX_BYTES)
+                return send(connection, Failure("invalid_frame"))
+        } else if (connection.protocol < TERMINAL_PROTOCOL_SCREENS || !frame.wellFormed())
             return send(connection, Failure("invalid_frame"))
         val screen = screens[Key(frame.sourceDeviceId, frame.screenId)]
         if (
@@ -354,6 +467,7 @@ internal class TerminalRelay(
         // Only the fields its kind has are passed on, so nothing rides along in an unused one.
         val passed =
             when (frame.kind) {
+                "sealed" -> frame
                 "touch" -> ScreenInput(frame.sourceDeviceId, frame.screenId, "touch", phase = frame.phase, x = frame.x, y = frame.y)
                 "key" -> ScreenInput(frame.sourceDeviceId, frame.screenId, "key", key = frame.key)
                 "scroll" -> ScreenInput(frame.sourceDeviceId, frame.screenId, "scroll", x = frame.x, y = frame.y, dx = frame.dx, dy = frame.dy)
@@ -470,7 +584,7 @@ internal class TerminalRelay(
      */
     private fun input(connection: TerminalConnection, frame: Input) {
         if (connection.protocol < TERMINAL_PROTOCOL_INPUT) return send(connection, Failure("invalid_frame"))
-        val bytes = terminalPayloadBytes(frame.data)
+        val bytes = connection.payloadBytes(frame.data, frame.counter)
         if (bytes !in 1..TERMINAL_INPUT_MAX_BYTES) return send(connection, Failure("invalid_frame"))
         val shared = sessions[Key(frame.sourceDeviceId, frame.sessionId)]
         if (
@@ -613,6 +727,10 @@ internal class TerminalRelay(
                             screen.control,
                         )
                     },
+            starters = if (!connection.secure) emptyList() else connections.values
+                .filter { it !== connection && it.principal.accountId == connection.principal.accountId }
+                .mapNotNull { it.starter }
+                .sortedBy { it.deviceId },
         )
 
     private fun pushDirectories(accountId: UUID) =
@@ -633,13 +751,16 @@ internal class TerminalRelay(
         connection.video.close()
         if (connections[connection.deviceId] !== connection) return
         connections.remove(connection.deviceId)
+        starts.remove(connection.deviceId)
+        starts.values.removeAll { it.source == connection.deviceId }
         val published = sessions.filterKeys { it.sourceDeviceId == connection.deviceId }
         published.keys.forEach(sessions::remove)
         published.forEach { (key, shared) -> closed(key, shared, reason) }
         val offered = screens.filterKeys { it.sourceDeviceId == connection.deviceId }
         offered.keys.forEach(screens::remove)
         offered.forEach { (key, screen) -> closedScreen(key, screen, reason) }
-        if (published.isNotEmpty() || offered.isNotEmpty()) pushDirectories(connection.principal.accountId)
+        if (published.isNotEmpty() || offered.isNotEmpty() || connection.starter != null)
+            pushDirectories(connection.principal.accountId)
         stopViewing(connection)
         // Screens it watched: the source stops recording when nobody is left. A copy, because
         // telling a source may end its stream, which changes the map.
@@ -665,6 +786,9 @@ internal class TerminalRelay(
     }
 
     private companion object {
+        const val START_INTERVAL_MILLIS = 5_000L
+        const val START_TIMEOUT_MILLIS = 30_000L
+        const val START_MAX_BYTES = 2_048
         const val KEY_REQUEST_MILLIS = 1_000L
         /** A viewer whose queue overflows this often within the window is told to leave. */
         const val SLOW_OVERFLOWS = 5
@@ -675,6 +799,8 @@ internal class TerminalRelay(
     private fun send(connection: TerminalConnection, frame: TerminalFrame) {
         if (connection.outbound.trySend(frame).isSuccess || connection.outbound.isClosedForSend)
             return
+        // Never discard queued handshakes or detach notices. Reconnect with fresh keys.
+        if (connection.secure) return remove(connection, "source_offline")
         val watched = stopViewing(connection)
         // Starting over from a new terminal snapshot is only safe when nothing else was waiting
         // in the queue: a device that offers or watches a screen would lose frames it cannot

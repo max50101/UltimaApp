@@ -13,6 +13,7 @@ import java.util.UUID
 import java.util.concurrent.atomic.AtomicInteger
 import kotlin.test.*
 import kotlinx.coroutines.*
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.*
 import org.flywaydb.core.Flyway
 
@@ -107,7 +108,12 @@ class TerminalSharingTest {
         @Volatile var unsupported = false
         @Volatile var down = false
         /** The newest terminal protocol the pretended server knows. */
-        @Volatile var newest = TERMINAL_PROTOCOL_INPUT
+        @Volatile var newest = TERMINAL_PROTOCOL_SECURE
+        @Volatile var lastInput: Input? = null
+        @Volatile var startRequest: StartExchange? = null
+        @Volatile var lastEvent: TerminalFrame.ScreenInput? = null
+        @Volatile var lastVideo: ByteArray? = null
+        @Volatile var lastSnapshot: Snapshot? = null
         /** Delay per sent frame, to play a connection that cannot keep up. */
         @Volatile var slowMillis = 0L
         @Volatile private var current: Job? = null
@@ -149,7 +155,12 @@ class TerminalSharingTest {
                         coroutineScope {
                             val copy = launch {
                                 try {
-                                    for (frame in stream.incoming) merged.send(frame)
+                                    for (frame in stream.incoming) {
+                                        if (frame is StartExchange && frame.kind == "request") startRequest = frame
+                                        if (frame is Input) lastInput = frame
+                                        if (frame is TerminalFrame.ScreenInput) lastEvent = frame
+                                        merged.send(frame)
+                                    }
                                 } finally {
                                     merged.close()
                                 }
@@ -160,12 +171,16 @@ class TerminalSharingTest {
 
                                     override suspend fun send(frame: TerminalFrame) {
                                         if (slowMillis > 0) delay(slowMillis)
+                                        if (frame is Snapshot) lastSnapshot = frame
                                         stream.send(frame)
                                     }
 
                                     override val binary = stream.binary
 
-                                    override suspend fun sendBinary(bytes: ByteArray) = stream.sendBinary(bytes)
+                                    override suspend fun sendBinary(bytes: ByteArray) {
+                                        lastVideo = bytes
+                                        stream.sendBinary(bytes)
+                                    }
                                 }
                             )
                             copy.cancel()
@@ -183,7 +198,56 @@ class TerminalSharingTest {
     private class Client(transport: SyncTransport) : AutoCloseable {
         val driver = openDesktopDatabase(Files.createTempDirectory("ultima-terminal-").resolve("ultima.db"))
         val sync =
-            SqlServerSync(driver, Dispatchers.IO.limitedParallelism(1), transport, Vault(), System::currentTimeMillis)
+            SqlServerSync(
+                driver, Dispatchers.IO.limitedParallelism(1), transport, Vault(), System::currentTimeMillis,
+                deviceCrypto = JdkDeviceCrypto(),
+            )
+
+        suspend fun link(connection: ServerConnection, joining: Client, name: String) {
+            joining.sync.useLinkSecret(assertNotNull(sync.newLinkSecret()))
+            val ticket = sync.createPairing()
+            assertFalse(joining.sync.pair(connection, ticket, name, true, false))
+            sync.confirmPairing(sync.devices().second.single().id)
+            assertTrue(joining.sync.pair(connection, ticket, name, true, false))
+            sync.devices()
+            joining.sync.synchronize()
+            sync.synchronize()
+            sync.refreshInbox()
+        }
+
+        /** Exercise the real key exchange while keeping direct access to snapshots and offsets. */
+        suspend fun watch(transport: SyncTransport, session: suspend (TerminalStream) -> Unit) {
+            val (account, token) = requireNotNull(sync.terminalAccess.first())
+            val secure = SecureRelay(account, assertNotNull(sync.streamIdentity(account, refresh = true)))
+            transport.terminalStream(account.connection, token, TERMINAL_PROTOCOL_SECURE) { wire ->
+                assertEquals(Hello(TERMINAL_PROTOCOL_SECURE), withTimeout(15_000) { wire.incoming.receive() })
+                coroutineScope {
+                    val frames = Channel<TerminalFrame>(Channel.BUFFERED)
+                    val read = launch {
+                        try {
+                            for (frame in wire.incoming) {
+                                val replies = mutableListOf<TerminalFrame>()
+                                val clear = secure.incoming(frame, replies::add)
+                                replies.forEach { wire.send(it) }
+                                if (clear != null) frames.send(clear)
+                            }
+                        } finally {
+                            frames.close()
+                        }
+                    }
+                    try {
+                        session(object : TerminalStream {
+                            override val incoming = frames
+                            override suspend fun send(frame: TerminalFrame) {
+                                secure.outgoing(frame).forEach { wire.send(it) }
+                            }
+                        })
+                    } finally {
+                        read.cancelAndJoin()
+                    }
+                }
+            }
+        }
 
         override fun close() = driver.close()
     }
@@ -246,12 +310,8 @@ class TerminalSharingTest {
                     Client(transport).use { second ->
                         val identities = IdentityService(store)
                         assertTrue(first.sync.pair(connection, identities.bootstrap("Personal").code, "Desktop", true, false))
-                        val ticket = first.sync.createPairing()
-                        assertFalse(second.sync.pair(connection, ticket, "Laptop", true, false))
-                        first.sync.confirmPairing(first.sync.devices().second.single().id)
-                        assertTrue(second.sync.pair(connection, ticket, "Laptop", true, false))
-                        first.sync.refreshInbox()
-                        val (viewer, viewerToken) = requireNotNull(second.sync.terminalAccess.first())
+                        first.link(connection, second, "Laptop")
+                        val (viewer, _) = requireNotNull(second.sync.terminalAccess.first())
                         val source = requireNotNull(first.sync.status().account)
 
                         val host = Host()
@@ -266,8 +326,7 @@ class TerminalSharingTest {
 
                         host.print("before sharing ".toByteArray())
                         sharing.share("t1", listOf(laptop.id))
-                        transport.terminalStream(connection, viewerToken) { stream ->
-                            assertEquals(Hello(TERMINAL_PROTOCOL), stream.next())
+                        second.watch(transport) { stream ->
                             until("listed") { stream.await<Directory>().sources.isNotEmpty() }
                             delay(300)
                             assertEquals(0, host.collectors.get(), "output must not be read before a viewer attaches")
@@ -282,7 +341,8 @@ class TerminalSharingTest {
                             assertEquals(1, sharing.status.value.shares.getValue("t1").viewers)
 
                             host.session = host.session.copy(cols = 120, rows = 40)
-                            assertEquals(Resized("t1", 120, 40, source.deviceId), stream.await<Resized>())
+                            val size = stream.await<Resized>()
+                            assertEquals(Resized("t1", 120, 40, source.deviceId), size.copy(counter = -1, data = ""))
 
                             // A fresh attach gets a new bounded screen copy that ends exactly where
                             // the output stream stands.
@@ -292,6 +352,10 @@ class TerminalSharingTest {
                             stream.send(Attach(source.deviceId, "t1"))
                             val again = stream.await<Snapshot>()
                             assertEquals(TERMINAL_SNAPSHOT_MAX_BYTES, terminalPayloadBytes(again.data))
+                            val wire = assertNotNull(line.lastSnapshot)
+                            assertTrue(wire.counter >= 0)
+                            assertEquals(TERMINAL_SNAPSHOT_MAX_BYTES + DeviceCrypto.TAG_BYTES, terminalPayloadBytes(wire.data))
+                            assertFalse(wire.data.startsWith(again.data.take(64)))
                             assertEquals(total, again.seq + TERMINAL_SNAPSHOT_MAX_BYTES)
                             assertEquals(120 to 40, again.cols to again.rows)
 
@@ -407,6 +471,80 @@ class TerminalSharingTest {
     }
 
     @Test
+    fun aConfirmedComputerCanRequestOneEncryptedAuditedTerminal() = runBlocking<Unit> {
+        org.junit.Assume.assumeTrue("Dedicated PostgreSQL required", System.getenv("ULTIMA_TEST_DATABASE_URL") != null)
+        val url = requireNotNull(System.getenv("ULTIMA_TEST_DATABASE_URL"))
+        val user = requireNotNull(System.getenv("ULTIMA_TEST_DATABASE_USER"))
+        val password = requireNotNull(System.getenv("ULTIMA_TEST_DATABASE_PASSWORD"))
+        val schema = "terminal_" + UUID.randomUUID().toString().replace("-", "")
+        Flyway.configure().dataSource(url, user, password).schemas(schema).defaultSchema(schema).load().migrate()
+        val store = PgStore(url + (if ('?' in url) "&" else "?") + "currentSchema=$schema", user, password)
+        val server = embeddedServer(Netty, port = 0, host = "127.0.0.1") { foundation(store) }.start()
+        try {
+            val connection =
+                ServerConnection("http://127.0.0.1:${server.engine.resolvedConnectors().first().port}", allowLoopbackHttp = true)
+            DesktopSyncTransport().use { transport ->
+                val line = Line(transport)
+                Client(line).use { first ->
+                    Client(transport).use { second ->
+                        val identities = IdentityService(store)
+                        assertTrue(first.sync.pair(connection, identities.bootstrap("Personal").code, "Desktop", true, false))
+                        first.link(connection, second, "Laptop")
+                        second.sync.refreshInbox()
+                        val source = requireNotNull(first.sync.status().account)
+                        val laptop = requireNotNull(second.sync.status().account)
+
+                        val base = Host()
+                        val launches = AtomicInteger()
+                        val host = object : TerminalHost by base {
+                            override suspend fun start(): String {
+                                val id = "remote-" + launches.incrementAndGet()
+                                base.session = TerminalSession(id, "private shell title", 80, 24, true, "Terminal 2")
+                                return id
+                            }
+                        }
+                        val access = RemoteStartAccess(first.driver, Dispatchers.IO, Vault(), "test")
+                        val audit = Log()
+                        val sender = DesktopTerminalSharing(host, first.sync, line, audit, startAccess = access)
+                        val viewer = DesktopTerminalSharing(Host(), second.sync, transport)
+                        val jobs = listOf(launch { sender.run() }, launch { viewer.run() })
+                        try {
+                            until("online") { listOf(sender, viewer).all { it.status.value.relay == RelayState.ONLINE } }
+                            assertTrue(viewer.status.value.starters.isEmpty())
+                            assertFailsWith<SyncFailure> { viewer.startRemote(source.deviceId, "") }
+                            val policy = TerminalPreferences(shareNew = true, typeNew = true, startNew = true, startPassword = true)
+                            val secret = "local test phrase"
+                            sender.configureStarts(policy, secret, reenable = true)
+                            until("offered") { viewer.status.value.starters.singleOrNull()?.password == true }
+                            val remote = viewer.startRemote(source.deviceId, secret)
+                            assertTrue(remote.input)
+                            assertEquals("remote-1", remote.id)
+                            assertEquals("Terminal 2", remote.title)
+                            assertEquals(listOf(laptop.deviceId), sender.status.value.shares.getValue(remote.id).recipients)
+                            assertEquals("Laptop", sender.status.value.startedFrom[remote.id])
+                            assertEquals(laptop.deviceId, audit.lines.single { it.kind == TerminalAuditKind.STARTED_REMOTELY }.deviceId)
+                            assertFalse(audit.lines.toString().contains(secret))
+                            val request = assertNotNull(line.startRequest)
+                            val wire = Base64.getDecoder().decode(request.data)
+                            assertEquals(1042, wire.size)
+                            assertFalse(wire.decodeToString().contains(secret))
+                            line.inject(request)
+                            assertFailsWith<SyncFailure> { viewer.startRemote(source.deviceId, secret) }
+                            sender.configureStarts(policy.copy(startNew = false))
+                            until("withdrawn") { viewer.status.value.starters.isEmpty() }
+                            assertEquals(1, launches.get())
+                        } finally {
+                            jobs.forEach { it.cancelAndJoin() }
+                        }
+                    }
+                }
+            }
+        } finally {
+            server.stop(0, 1000)
+        }
+    }
+
+    @Test
     fun anEmulatorIsOfferedWatchedAndControlledOnlyAsTheSourceAllows() = runBlocking<Unit> {
         org.junit.Assume.assumeTrue("Dedicated PostgreSQL required", System.getenv("ULTIMA_TEST_DATABASE_URL") != null)
         val url = requireNotNull(System.getenv("ULTIMA_TEST_DATABASE_URL"))
@@ -420,16 +558,12 @@ class TerminalSharingTest {
             val connection =
                 ServerConnection("http://127.0.0.1:${server.engine.resolvedConnectors().first().port}", allowLoopbackHttp = true)
             DesktopSyncTransport().use { transport ->
-                val line = Line(transport).apply { newest = TERMINAL_PROTOCOL_SCREENS }
+                val line = Line(transport)
                 Client(line).use { first ->
                     Client(transport).use { second ->
                         val identities = IdentityService(store)
                         assertTrue(first.sync.pair(connection, identities.bootstrap("Personal").code, "Desktop", true, false))
-                        val ticket = first.sync.createPairing()
-                        assertFalse(second.sync.pair(connection, ticket, "Laptop", true, false))
-                        first.sync.confirmPairing(first.sync.devices().second.single().id)
-                        assertTrue(second.sync.pair(connection, ticket, "Laptop", true, false))
-                        first.sync.refreshInbox()
+                        first.link(connection, second, "Laptop")
                         second.sync.refreshInbox()
                         val source = requireNotNull(first.sync.status().account)
                         val laptop = requireNotNull(second.sync.status().account)
@@ -477,6 +611,9 @@ class TerminalSharingTest {
                         // A late copy of the first key frame may still be on its way; the order after it is what counts.
                         until("frames") { got.map { it.sequence }.takeLast(3) == listOf(10L, 11L, 12L) }
                         assertTrue(got.first().keyFrame && got.all { it.bytes.size == 500 })
+                        val wire = assertNotNull(decodeScreenVideoFrame(assertNotNull(line.lastVideo), encrypted = true))
+                        assertEquals(500 + SCREEN_VIDEO_OVERHEAD, wire.data.size)
+                        assertTrue(wire.data.drop(8).take(500).any { it != wire.sequence.toByte() })
 
                         // A frame lost on the way: what follows is dropped and a key frame is asked for.
                         val asked = emulators.keyRequests.get()
@@ -518,6 +655,10 @@ class TerminalSharingTest {
                             ),
                             emulators.inputs.toList(),
                         )
+                        val event = assertNotNull(line.lastEvent)
+                        assertEquals("sealed", event.kind)
+                        assertTrue(event.text.isEmpty() && event.data.isNotEmpty())
+                        line.inject(event)
                         // The wheel arrives as a wheel; then the finger lifts, so the count below stays at three.
                         io.input(app.ultima.domain.ScreenInput.Scroll(0.5f, 0.5f, 0f, 1f))
                         until("wheel arrives") { emulators.inputs.lastOrNull() == app.ultima.domain.ScreenInput.Scroll(0.5f, 0.5f, 0f, 1f) }
@@ -571,7 +712,7 @@ class TerminalSharingTest {
                         until("not recorded") { emulators.recording.get() == 0 }
                         until("not looked for") { emulators.lookers == 0 }
 
-                        // A server that knows no screens: nothing is offered and nothing breaks.
+                        // Reconnecting offers the screen again only if the server still supports encryption.
                         offering.allow(offer = true, control = true)
                         until("listed again") { watching.status.value.remote.isNotEmpty() }
                         // The stream breaks and comes back: the screen is offered again, and whoever
@@ -590,7 +731,7 @@ class TerminalSharingTest {
                         line.cut()
                         until("screens off") { !offering.status.value.available }
                         until("gone from the viewer") { watching.status.value.remote.isEmpty() }
-                        until("terminals still online") { sender.status.value.relay == RelayState.ONLINE }
+                        until("no downgrade") { sender.status.value.relay == RelayState.UNSUPPORTED }
                         running.forEach { it.cancelAndJoin() }
                     }
                 }
@@ -663,16 +804,12 @@ class TerminalSharingTest {
             val connection =
                 ServerConnection("http://127.0.0.1:${server.engine.resolvedConnectors().first().port}", allowLoopbackHttp = true)
             DesktopSyncTransport().use { transport ->
-                val line = Line(transport).apply { newest = TERMINAL_PROTOCOL_SCREENS }
+                val line = Line(transport)
                 Client(line).use { first ->
                     Client(transport).use { second ->
                         val identities = IdentityService(store)
                         assertTrue(first.sync.pair(connection, identities.bootstrap("Personal").code, "Desktop", true, false))
-                        val ticket = first.sync.createPairing()
-                        assertFalse(second.sync.pair(connection, ticket, "Laptop", true, false))
-                        first.sync.confirmPairing(first.sync.devices().second.single().id)
-                        assertTrue(second.sync.pair(connection, ticket, "Laptop", true, false))
-                        first.sync.refreshInbox()
+                        first.link(connection, second, "Laptop")
                         val (viewer, _) = requireNotNull(second.sync.terminalAccess.first())
                         val source = requireNotNull(first.sync.status().account)
 
@@ -683,8 +820,8 @@ class TerminalSharingTest {
                         val running = listOf(launch { sender.run() }, launch { receiver.run() })
                         until("both online") { sender.status.value.relay == RelayState.ONLINE && receiver.status.value.relay == RelayState.ONLINE }
                         // The newest protocol was asked for and agreed.
-                        assertEquals(listOf(TERMINAL_PROTOCOL_SCREENS), line.asked.toList())
-                        until("served") { showing.served.toList() == listOf(TERMINAL_PROTOCOL_SCREENS) }
+                        assertEquals(listOf(TERMINAL_PROTOCOL_SECURE), line.asked.toList())
+                        until("served") { showing.served.toList() == listOf(TERMINAL_PROTOCOL_SECURE) }
 
                         // Video goes out as binary frames; the watcher gets it once it has a key frame.
                         val data = ByteArray(20_000) { it.toByte() }
@@ -703,12 +840,12 @@ class TerminalSharingTest {
                         // Terminal sharing on both sides is untouched by the video.
                         assertEquals(RelayState.ONLINE, sender.status.value.relay)
 
-                        // A server that knows only typing: the stream steps down and screens stay off.
+                        // An older server must never receive cleartext on a fallback connection.
                         line.newest = TERMINAL_PROTOCOL_INPUT
                         line.cut()
-                        until("served on the older protocol") { showing.served.lastOrNull() == TERMINAL_PROTOCOL_INPUT }
-                        assertEquals(listOf(TERMINAL_PROTOCOL_SCREENS, TERMINAL_PROTOCOL_INPUT), line.asked.toList().takeLast(2))
-                        until("online again") { sender.status.value.relay == RelayState.ONLINE }
+                        until("no downgrade") { sender.status.value.relay == RelayState.UNSUPPORTED }
+                        assertEquals(listOf(TERMINAL_PROTOCOL_SECURE), showing.served.toList())
+                        assertEquals(listOf(TERMINAL_PROTOCOL_SECURE, TERMINAL_PROTOCOL_SECURE), line.asked.toList())
                         assertNull(showing.line)
                         running.forEach { it.cancelAndJoin() }
                     }
@@ -738,12 +875,8 @@ class TerminalSharingTest {
                     Client(transport).use { second ->
                         val identities = IdentityService(store)
                         assertTrue(first.sync.pair(connection, identities.bootstrap("Personal").code, "Desktop", true, false))
-                        val ticket = first.sync.createPairing()
-                        assertFalse(second.sync.pair(connection, ticket, "Laptop", true, false))
-                        first.sync.confirmPairing(first.sync.devices().second.single().id)
-                        assertTrue(second.sync.pair(connection, ticket, "Laptop", true, false))
-                        first.sync.refreshInbox()
-                        val (viewer, viewerToken) = requireNotNull(second.sync.terminalAccess.first())
+                        first.link(connection, second, "Laptop")
+                        val (viewer, _) = requireNotNull(second.sync.terminalAccess.first())
 
                         val host = Host()
                         val part = Part(listOf(viewer.deviceId))
@@ -752,10 +885,9 @@ class TerminalSharingTest {
                         until("online") { sharing.status.value.relay == RelayState.ONLINE }
                         // Served once, with the protocol agreed for this stream.
                         until("served") { part.served.size == 1 }
-                        assertEquals(TERMINAL_PROTOCOL_INPUT, part.served.single())
+                        assertEquals(TERMINAL_PROTOCOL_SECURE, part.served.single())
 
-                        transport.terminalStream(connection, viewerToken) { stream ->
-                            assertEquals(Hello(TERMINAL_PROTOCOL), stream.next())
+                        second.watch(transport) { stream ->
                             // What the part sent went out on the terminal stream and reached the server.
                             until("offered") { stream.await<Directory>().sources.any { it.sessionId == "part-1" } }
 
@@ -806,11 +938,7 @@ class TerminalSharingTest {
                     Client(transport).use { second ->
                         val identities = IdentityService(store)
                         assertTrue(first.sync.pair(connection, identities.bootstrap("Personal").code, "Desktop", true, false))
-                        val ticket = first.sync.createPairing()
-                        assertFalse(second.sync.pair(connection, ticket, "Laptop", true, false))
-                        first.sync.confirmPairing(first.sync.devices().second.single().id)
-                        assertTrue(second.sync.pair(connection, ticket, "Laptop", true, false))
-                        first.sync.refreshInbox()
+                        first.link(connection, second, "Laptop")
 
                         val host = Host()
                         val nothing =
@@ -932,16 +1060,12 @@ class TerminalSharingTest {
                         source.shareWithAll("t1")
                         until("listed again") { viewer.status.value.remote.size == 1 }
                         Client(transport).use { third ->
-                            val later = first.sync.createPairing()
-                            assertFalse(third.sync.pair(connection, later, "Tablet", true, false))
-                            first.sync.confirmPairing(first.sync.devices().second.single().id)
-                            assertTrue(third.sync.pair(connection, later, "Tablet", true, false))
-                            first.sync.refreshInbox()
+                            first.link(connection, third, "Tablet")
                             until("later device included") {
                                 source.status.value.shares["t1"]?.recipients?.size == 2
                             }
                         }
-                        host.session = host.session.copy(title = "build")
+                        host.session = host.session.copy(title = "build", label = "build")
                         until("title follows") { viewer.status.value.remote.singleOrNull()?.title == "build" }
 
                         // Withdrawn while connected: gone at once.
@@ -977,11 +1101,7 @@ class TerminalSharingTest {
                     Client(transport).use { second ->
                         val identities = IdentityService(store)
                         assertTrue(first.sync.pair(connection, identities.bootstrap("Personal").code, "Desktop", true, false))
-                        val ticket = first.sync.createPairing()
-                        assertFalse(second.sync.pair(connection, ticket, "Laptop", true, false))
-                        first.sync.confirmPairing(first.sync.devices().second.single().id)
-                        assertTrue(second.sync.pair(connection, ticket, "Laptop", true, false))
-                        first.sync.refreshInbox()
+                        first.link(connection, second, "Laptop")
                         val self = requireNotNull(first.sync.status().account).deviceId
                         val laptop = requireNotNull(second.sync.status().account).deviceId
 
@@ -1007,7 +1127,7 @@ class TerminalSharingTest {
                         until("both online") {
                             listOf(source, viewer).all { it.status.value.relay == RelayState.ONLINE && it.status.value.typingAvailable }
                         }
-                        assertEquals(listOf(TERMINAL_PROTOCOL_INPUT), line.asked)
+                        assertEquals(listOf(TERMINAL_PROTOCOL_SECURE), line.asked)
                         assertFailsWith<SyncFailure> { source.allowTyping("t1", true) }
 
                         // Shared view-only: typing goes nowhere.
@@ -1041,7 +1161,12 @@ class TerminalSharingTest {
                         line.inject(Input("other-source", "t1", "eA==", laptop))
                         line.inject(Input(self, "t1", "not base64", laptop))
                         line.inject(Input(self, "t1", "", laptop))
-                        line.inject(Input(self, "t1", "eQ==", laptop))
+                        // Even a well-formed cleartext frame and a replay of real ciphertext are refused.
+                        line.inject(Input(self, "t1", "eA==", laptop))
+                        val replay = assertNotNull(line.lastInput)
+                        assertTrue(replay.counter >= 0)
+                        line.inject(replay)
+                        io.input("y".toByteArray())
                         until("only the valid frame") { host.received == before + "y" }
 
                         // Switched off: the viewer's tab returns to view-only and injected input
@@ -1110,19 +1235,16 @@ class TerminalSharingTest {
                         val T = TerminalAuditKind.TYPING
                         assertEquals(listOf(A, T, S, A, T, S, A, S, A, S), audit.recent().map { it.kind }.reversed())
 
-                        // An older server refuses protocol 2: the source connects again with 1,
-                        // sharing still works and typing cannot be allowed.
+                        // The older server refuses protocol 4. No session may be shared in cleartext.
                         host.session = host.session.copy(running = true)
                         line.newest = TERMINAL_PROTOCOL
                         line.asked.clear()
                         line.cut()
-                        until("online on protocol 1") { source.status.value.relay == RelayState.ONLINE && line.asked.size >= 2 }
-                        assertEquals(listOf(TERMINAL_PROTOCOL_INPUT, TERMINAL_PROTOCOL), line.asked.take(2))
+                        until("no downgrade") { source.status.value.relay == RelayState.UNSUPPORTED }
+                        assertEquals(listOf(TERMINAL_PROTOCOL_SECURE), line.asked.toList())
                         assertFalse(source.status.value.typingAvailable)
-                        source.shareWithAll("t1")
-                        until("listed from protocol 1") { viewer.status.value.remote.size == 1 }
+                        assertTrue(viewer.status.value.remote.isEmpty())
                         assertFailsWith<SyncFailure> { source.allowTyping("t1", true) }
-                        assertFalse(viewer.status.value.remote.single().input)
                         running.forEach { it.cancelAndJoin() }
                     }
                 }
@@ -1153,11 +1275,7 @@ class TerminalSharingTest {
                             val identities = IdentityService(store)
                             assertTrue(first.sync.pair(connection, identities.bootstrap("Personal").code, "Desktop", true, false))
                             for ((client, name) in listOf(second to "Laptop", third to "Tablet")) {
-                                val ticket = first.sync.createPairing()
-                                assertFalse(client.sync.pair(connection, ticket, name, true, false))
-                                first.sync.confirmPairing(first.sync.devices().second.single().id)
-                                assertTrue(client.sync.pair(connection, ticket, name, true, false))
-                                first.sync.refreshInbox()
+                                first.link(connection, client, name)
                             }
                             val self = requireNotNull(first.sync.status().account).deviceId
                             val laptop = requireNotNull(second.sync.status().account).deviceId
@@ -1193,6 +1311,7 @@ class TerminalSharingTest {
                             source.share("t1", listOf(laptop, tablet))
                             source.allowTyping("t1", true)
                             until("listed") { viewer.status.value.remote.singleOrNull()?.input == true }
+                            assertEquals("Terminal 1", viewer.status.value.remote.single().title)
                             val io = viewer.view(viewer.status.value.remote.single())
                             val watching = launch(Dispatchers.IO) { io.output.collect {} }
                             until("watching") { source.status.value.shares.getValue("t1").viewers == 1 }
@@ -1212,7 +1331,7 @@ class TerminalSharingTest {
 
                             // A recipient that is not watching cannot type, even through a faulty relay.
                             line.inject(Input(self, "t1", "eA==", tablet))
-                            line.inject(Input(self, "t1", "eQ==", laptop))
+                            io.input("y".toByteArray())
                             until("only the watching device") { host.received == "$paste!y" }
 
                             // The shell stops reading its input: switching typing off does not wait
@@ -1241,12 +1360,12 @@ class TerminalSharingTest {
                             until("tablet left the share") { source.status.value.shares["t1"]?.recipients == listOf(laptop) }
                             source.allowTyping("t1", false)
                             until("relay followed") { viewer.status.value.remote.singleOrNull()?.input == false }
-                            // The last recipient is revoked before this device knows: the server
-                            // refuses the next change and withdraws the share instead of keeping it.
+                            // Revocation retires the identity immediately, even before a directory
+                            // refresh or a relay reply. Re-enabling typing must fail locally.
                             watching.cancelAndJoin()
                             first.sync.revokeDevice(laptop)
-                            source.allowTyping("t1", true)
-                            until("refused") { source.status.value.notice?.contains("no longer available") == true }
+                            assertFailsWith<SyncFailure> { source.allowTyping("t1", true) }
+                            assertFalse(source.status.value.shares["t1"]?.typing == true)
 
                             // The log names the session as the user knows it, never by the shell's title.
                             val logged = audit.recent()

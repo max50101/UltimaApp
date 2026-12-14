@@ -31,6 +31,138 @@ class TerminalRelayTest {
     private fun data(bytes: Int) = Base64.getEncoder().encodeToString(ByteArray(bytes) { 'x'.code.toByte() })
 
     @Test
+    fun onlyOtherSecureDevicesOfTheAccountSeeAnOptedInHost() = runBlocking {
+        val account = UUID.randomUUID()
+        val host = relay.connect(device(account, "Desktop"), TERMINAL_PROTOCOL_SECURE)
+        val viewer = relay.connect(device(account, "Laptop"), TERMINAL_PROTOCOL_SECURE)
+        val stranger = relay.connect(device(UUID.randomUUID(), "Other"), TERMINAL_PROTOCOL_SECURE)
+        val old = relay.connect(device(account, "Old"), TERMINAL_PROTOCOL_SCREENS)
+        val offer = StartExchange(host.deviceId, viewer.deviceId, UUID.randomUUID().toString(), "offer", data(96))
+        listOf(host, viewer, stranger, old).forEach { it.frames() }
+        relay.handle(viewer, offer)
+        assertEquals(Failure("start_unavailable"), viewer.frames().single())
+        relay.handle(old, StartOffer(true))
+        assertEquals(Failure("invalid_frame"), old.frames().single())
+        relay.handle(host, StartOffer(true, password = true))
+        val directory = Directory(emptyList(), starters = listOf(TerminalStarter(host.deviceId, "Desktop", true)))
+        assertEquals(directory, viewer.frames().single())
+        assertEquals(directory, decodeTerminalFrame(directory.encode()))
+        assertEquals(Directory(emptyList()), host.frames().single())
+        assertEquals(Directory(emptyList()), old.frames().single())
+        assertTrue(stranger.frames().isEmpty())
+        relay.handle(stranger, offer.copy(viewerDeviceId = stranger.deviceId))
+        relay.handle(stranger, offer)
+        assertEquals(List<TerminalFrame>(2) { Failure("start_unavailable") }, stranger.frames())
+        relay.handle(host, offer.copy(viewerDeviceId = host.deviceId))
+        assertEquals(Failure("start_unavailable"), host.frames().single())
+        relay.handle(host, StartOffer(false))
+        assertEquals(Directory(emptyList()), viewer.frames().single())
+        relay.handle(viewer, offer)
+        assertEquals(Failure("start_unavailable"), viewer.frames().single())
+        relay.handle(host, StartOffer(true))
+        viewer.frames()
+        relay.disconnect(host)
+        assertEquals(Directory(emptyList()), viewer.frames().single())
+        val replacement = relay.connect(host.principal, TERMINAL_PROTOCOL_SECURE)
+        relay.handle(viewer, offer)
+        assertEquals(Failure("start_unavailable"), viewer.frames().single())
+        assertFalse(replacement.frames().any { it is StartExchange })
+    }
+
+    @Test
+    fun aStartIsRateLimitedAcrossReconnectsAndOnlyTheOrderedExchangeIsRouted() = runBlocking {
+        var clock = 0L
+        val server = TerminalRelay({ clock }) { principal ->
+            devices.filterKeys { it.accountId == principal.accountId }.mapKeys { it.key.id }
+        }
+        val account = UUID.randomUUID()
+        val host = server.connect(device(account, "PC"), TERMINAL_PROTOCOL_SECURE)
+        server.handle(host, StartOffer(true))
+        val viewer = server.connect(device(account, "Mac"), TERMINAL_PROTOCOL_SECURE)
+        host.frames()
+        viewer.frames()
+        val offer = StartExchange(host.deviceId, viewer.deviceId, UUID.randomUUID().toString(), "offer", data(96))
+        assertEquals(offer, decodeTerminalFrame(offer.encode()))
+        for (invalid in listOf(offer.copy(data = data(2049)), offer.copy(kind = "command"),
+            offer.copy(requestId = "bad"), offer.copy(data = "!!!!"))) {
+            server.handle(viewer, invalid)
+            assertEquals(Failure("invalid_frame"), viewer.frames().single())
+        }
+        assertTrue(host.frames().isEmpty())
+        server.handle(viewer, offer.copy(kind = "request"))
+        assertEquals(Failure("start_unavailable"), viewer.frames().single())
+        server.handle(viewer, offer)
+        assertEquals(offer, host.frames().single())
+        val answer = offer.copy(kind = "answer")
+        server.handle(viewer, answer)
+        assertEquals(Failure("start_unavailable"), viewer.frames().single())
+        server.handle(host, answer.copy(requestId = UUID.randomUUID().toString()))
+        assertEquals(Failure("start_unavailable"), host.frames().single())
+        val current = server.connect(viewer.principal, TERMINAL_PROTOCOL_SECURE)
+        current.frames()
+        server.handle(host, answer)
+        assertEquals(Failure("start_unavailable"), host.frames().single())
+        clock = 4_999L
+        server.handle(current, offer)
+        assertEquals(Failure("start_busy"), current.frames().single())
+        clock = 5_000L
+        for (kind in listOf("offer", "answer", "request", "result")) {
+            val fromViewer = kind == "offer" || kind == "request"
+            val message = offer.copy(kind = kind, data = data(2048))
+            server.handle(if (fromViewer) current else host, message)
+            assertEquals(message, (if (fromViewer) host else current).frames().single())
+        }
+        server.handle(current, offer.copy(kind = "request"))
+        assertEquals(Failure("start_unavailable"), current.frames().single())
+        clock = 10_000L
+        server.handle(current, offer)
+        assertEquals(offer, host.frames().single())
+        clock += 30_000L
+        server.handle(host, answer)
+        assertEquals(Failure("start_unavailable"), host.frames().single())
+    }
+
+    @Test
+    fun keyExchangeIsBoundToTheAttachedViewerDirectionAndCurrentConnection() = runBlocking {
+        val account = UUID.randomUUID()
+        val s = relay.connect(device(account, "Desktop"), TERMINAL_PROTOCOL_SECURE)
+        val v = relay.connect(device(account, "Laptop"), TERMINAL_PROTOCOL_SECURE)
+        val other = relay.connect(device(account, "Other"), TERMINAL_PROTOCOL_SECURE)
+        relay.handle(s, Publish("one", "Terminal", 80, 24, listOf(v.deviceId, other.deviceId)))
+        listOf(s, v, other).forEach { it.frames() }
+        val offer = Exchange(s.deviceId, v.deviceId, "one", false, "offer", data(96))
+        relay.handle(v, offer)
+        assertEquals(Failure("forbidden"), v.frames().single())
+        relay.handle(v, Attach(s.deviceId, "one"))
+        assertIs<ViewerAttached>(s.frames().single())
+        relay.handle(other, offer)
+        assertEquals(Failure("forbidden"), other.frames().single())
+        relay.handle(v, offer.copy(kind = "answer"))
+        relay.handle(v, offer.copy(screen = true))
+        relay.handle(v, offer.copy(id = "two"))
+        assertEquals(List<TerminalFrame>(3) { Failure("forbidden") }, v.frames())
+        for (kind in listOf("offer", "answer", "ready", "key")) {
+            val fromViewer = kind == "offer" || kind == "ready"
+            val message = offer.copy(kind = kind)
+            relay.handle(if (fromViewer) v else s, message)
+            assertEquals(message, (if (fromViewer) s else v).frames().single())
+        }
+        relay.handle(s, Output("one", 0, data(32)))
+        relay.handle(s, Snapshot("one", v.deviceId, 0, 80, 24, data(15), counter = 0))
+        relay.handle(s, Resized("one", 80, 24))
+        assertEquals(3, s.frames().filterIsInstance<Failure>().size)
+        assertTrue(v.frames().isEmpty())
+        val replacement = relay.connect(v.principal, TERMINAL_PROTOCOL_SECURE)
+        relay.handle(replacement, Attach(s.deviceId, "one"))
+        s.frames()
+        relay.handle(v, offer)
+        relay.handle(v, Detach(s.deviceId, "one"))
+        assertTrue(s.frames().isEmpty())
+        relay.handle(replacement, offer)
+        assertEquals(offer, s.frames().single())
+    }
+
+    @Test
     fun onlyNamedRecipientsOfTheSameAccountSeeAndAttach() = runBlocking {
         val account = UUID.randomUUID()
         val source = device(account, "Desktop")

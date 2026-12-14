@@ -2,6 +2,7 @@ package app.ultima.data
 
 import app.ultima.data.db.UltimaDatabase
 import app.ultima.domain.DeviceScreenPreferences
+import app.ultima.domain.EmulatorWindowBounds
 import app.ultima.domain.SCREEN_PANE_SHARE_MAX
 import app.ultima.domain.SCREEN_PANE_SHARE_MIN
 import java.nio.file.Files
@@ -53,6 +54,34 @@ class DeviceScreenSettingsTest {
             assertNull(settings.load().toolsPath)
             stored.put("emulator.tools_path", "   ")
             assertNull(settings.load().toolsPath)
+        }
+    }
+
+    @Test
+    fun windowOrderAndGeometryAreLocalAndHidingTerminalsClearsOnlyOpenWindows() = runBlocking {
+        val path = Files.createTempDirectory("ultima-windows-").resolve("ultima.db")
+        val keys = listOf("remote:mac:emulator-5554", "emulator-5554")
+        val saved = DeviceScreenPreferences(
+            windows = keys,
+            windowBounds = mapOf(
+                keys[0] to EmulatorWindowBounds(-1620, 40, 510, 900, true),
+                keys[1] to EmulatorWindowBounds(60, 110, 340, 620, false),
+            ),
+        )
+        openDesktopDatabase(path).use { SqlDeviceScreenSettings(it, Dispatchers.Unconfined).save(saved) }
+        openDesktopDatabase(path).use { driver ->
+            val store = SqlDeviceScreenSettings(driver, Dispatchers.Unconfined)
+            assertEquals(saved, store.load())
+            val visibility = SqlFeatureVisibility(driver, Dispatchers.Unconfined)
+            visibility.setHidden("TERMINALS", true)
+            assertEquals(saved.copy(windows = emptyList()), store.load())
+            visibility.showAll()
+            assertTrue(store.load().windows.isEmpty())
+            val db = UltimaDatabase(driver)
+            db.deviceSettingsQueries.put("emulator.window.open", "broken")
+            db.deviceSettingsQueries.put("emulator.window.bounds", """{"bad":[1,2,-1,4,0],"small":[1]}""")
+            assertEquals(DeviceScreenPreferences(), store.load())
+            assertEquals(0L, db.outboxQueries.changedRows().executeAsOne())
         }
     }
 }

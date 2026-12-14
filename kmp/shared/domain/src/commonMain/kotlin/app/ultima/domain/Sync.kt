@@ -4,7 +4,8 @@ package app.ultima.domain
 data class ServerConnection(val endpoint: String, val certificatePin: String = "", val allowLoopbackHttp: Boolean = false)
 data class LinkedAccount(val connection: ServerConnection, val accountId: String, val accountName: String, val deviceId: String, val deviceName: String)
 data class TaskSyncConflict(val id: String, val localTitle: String, val serverTitle: String, val serverDeleted: Boolean, val reason: String, val localDraft: TaskDraft, val serverDraft: TaskDraft, val serverAbsent: Boolean = false)
-data class PairedDevice(val id: String, val name: String, val revoked: Boolean)
+/** [trust] is what this device thinks of the other device's keys (ADR-042); the server has no say in it. */
+data class PairedDevice(val id: String, val name: String, val revoked: Boolean, val trust: KeyTrust = KeyTrust.UNCONFIRMED)
 data class PairRequest(val id: String, val deviceName: String)
 data class ServerStatus(val account: LinkedAccount? = null, val connected: Boolean = false, val pending: Int = 0,
     val conflicts: List<TaskSyncConflict> = emptyList(), val lastSync: Long? = null,
@@ -13,8 +14,28 @@ data class ServerStatus(val account: LinkedAccount? = null, val connected: Boole
     /** The account's number for joining by account ID (ADR-032); null when not connected or from an older server. */
     val accountNumber: AccountId? = null)
 class SyncFailure(message: String) : Exception(message)
+/** What a key store says about one entry. */
+sealed interface StoredCredential {
+    class Found(val value: String) : StoredCredential
+
+    /** The store answered, and has no such entry. */
+    data object Absent : StoredCredential
+
+    /** The store could not be asked, or the entry is damaged: nothing is known about it. */
+    data object Unreadable : StoredCredential
+}
+
 interface CredentialStore {
     suspend fun read(key: String): String?
+
+    /**
+     * Like [read], telling an entry that is not there from a store that could not be read
+     * (ADR-042: a device must not take a locked key store for "no keys" and make new ones). A
+     * store that cannot tell answers [StoredCredential.Absent] for both, as [read] does.
+     */
+    suspend fun lookup(key: String): StoredCredential =
+        read(key)?.let { StoredCredential.Found(it) } ?: StoredCredential.Absent
+
     suspend fun write(key: String, credential: String): Boolean
     suspend fun remove(key: String): Boolean
 }

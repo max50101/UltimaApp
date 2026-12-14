@@ -1,0 +1,41 @@
+-- ADR-042, second review. All of this stays on the device and is never synchronized; it holds
+-- public keys, request IDs and times, no secret.
+
+-- Devices and signing keys this device will never accept again: a device it removed itself, or
+-- one the server reported as removed. A row with an empty signing key speaks for the device as
+-- such: from denied_at on it is accepted only when confirmed on this device afterwards, never on
+-- another device's signature. A row with a key speaks for that key for good, as the key of a
+-- device or as the key behind a signature.
+CREATE TABLE device_denied (
+    account_id TEXT NOT NULL,
+    device_id TEXT NOT NULL,
+    signing_key TEXT NOT NULL,
+    denied_at INTEGER NOT NULL,
+    PRIMARY KEY (account_id, device_id, signing_key)
+);
+
+-- The keys this device last accepted for a device on other devices' signatures, and whose
+-- signatures those were. Other keys than these are changed keys until confirmed here, so old
+-- keys with their old signatures cannot be brought back; and what rested only on devices that
+-- were removed since is no longer accepted.
+CREATE TABLE device_accepted (
+    account_id TEXT NOT NULL,
+    device_id TEXT NOT NULL,
+    signing_key TEXT NOT NULL,
+    agreement_key TEXT NOT NULL,
+    vouchers TEXT NOT NULL,
+    accepted_at INTEGER NOT NULL,
+    PRIMARY KEY (account_id, device_id)
+);
+
+-- Number comparisons this device took part in: each answer it gave as the approving device (with
+-- the request it answered, which it never answers again), each attempt it started, and each one
+-- that ended in a way that does not happen by itself. The hourly limits and the lock after
+-- repeated abnormal ends are counted here, so starting the application again does not reset them.
+CREATE TABLE number_exchange_event (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    kind TEXT NOT NULL CHECK (kind IN ('answer', 'start', 'abnormal')),
+    request_id TEXT NOT NULL,
+    at INTEGER NOT NULL
+);
+CREATE INDEX number_exchange_event_request ON number_exchange_event(kind, request_id);

@@ -107,4 +107,20 @@ class AccountJoinTest {
             assertFailsWith<SyncFailure>(bad) { AccountId.parse(bad) }
         assertFailsWith<IllegalArgumentException> { AccountId("12345678") }
     }
+
+    @Test
+    fun withoutAPinnedCertificateTheCodeLeavesItOutAndNeverMeetsTheOtherForm() {
+        // SHA-256("ultima-join-2 no certificate" + "r" + 32 zero bytes + 32 zero bytes), as above.
+        assertEquals("311100", JoinCheck.code(null, "r", ByteArray(32), ByteArray(32)))
+        // One device pinning and the other not gives two codes, like two certificates do.
+        assertNotEquals(JoinCheck.code(null, requestId, newDevice, approver), JoinCheck.code(fingerprint, requestId, newDevice, approver))
+        assertNotEquals(JoinCheck.code(null, requestId, newDevice, approver), JoinCheck.code("00".repeat(32), requestId, newDevice, approver))
+        // The values and the request still decide it.
+        val base = JoinCheck.code(null, requestId, newDevice, approver)
+        assertNotEquals(base, JoinCheck.code(null, requestId, approver, newDevice))
+        assertNotEquals(base, JoinCheck.code(null, "other", newDevice, approver))
+        assertNotEquals(base, JoinCheck.code(null, requestId, newDevice, approver.copyOf().also { it[0] = 99 }))
+        // An empty text is not "no certificate": that is said with null and nothing else.
+        assertFailsWith<IllegalArgumentException> { JoinCheck.code("", requestId, newDevice, approver) }
+    }
 }

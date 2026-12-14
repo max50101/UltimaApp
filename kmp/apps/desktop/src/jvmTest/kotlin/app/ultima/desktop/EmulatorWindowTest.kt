@@ -1,7 +1,16 @@
 package app.ultima.desktop
 
+import androidx.compose.ui.unit.DpSize
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.window.WindowPlacement
+import androidx.compose.ui.window.WindowPosition
+import androidx.compose.ui.window.WindowState
+import app.ultima.domain.EmulatorWindowBounds
+import java.awt.Rectangle
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFalse
+import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
 class EmulatorWindowTest {
@@ -21,5 +30,37 @@ class EmulatorWindowTest {
         // A size that says nothing still gives a window that can be used.
         val (least, lowest) = emulatorWindowSize(0, 0, 0, 0)
         assertTrue(least >= 300 && lowest >= 360, "$least $lowest")
+    }
+
+    @Test
+    fun restoredWindowsFollowTheirDisplayOrMoveBackToTheMainOneWhenUnplugged() {
+        val main = Rectangle(0, 30, 1440, 840)
+        val left = Rectangle(-1920, 0, 1920, 1080)
+        val saved = EmulatorWindowBounds(-1300, 140, 400, 900, true)
+        assertEquals(saved, fitEmulatorWindow(saved, listOf(main, left), main))
+        assertEquals(saved.copy(x = 0, y = 30, height = 840), fitEmulatorWindow(saved, listOf(main), main))
+        val straddling = saved.copy(x = -60, y = -100, height = 720)
+        assertEquals(straddling.copy(x = 0, y = 30), fitEmulatorWindow(straddling, listOf(left, main), main))
+    }
+
+    @Test
+    fun temporaryPlacementAndDialogsPreserveNormalBoundsAndTheUsersChoice() {
+        val window = WindowState(size = DpSize(410.dp, 810.dp))
+        val place = EmulatorWindowPlace(window, onTop = true)
+        assertNull(place.bounds(null))
+        window.position = WindowPosition(30.dp, 60.dp)
+        val normal = EmulatorWindowBounds(30, 60, 410, 810, true)
+        assertEquals(normal, place.bounds(null))
+        assertFalse(place.aboveMain(mainOverlay = true))
+        assertTrue(place.aboveMain(mainOverlay = false))
+        window.isMinimized = true
+        window.position = WindowPosition((-32000).dp, (-32000).dp)
+        assertEquals(normal, place.bounds(normal))
+        window.isMinimized = false
+        window.placement = WindowPlacement.Maximized
+        window.size = DpSize(1920.dp, 1080.dp)
+        place.top = false
+        assertEquals(normal.copy(onTop = false), place.bounds(normal))
+        assertFalse(place.aboveMain(mainOverlay = false))
     }
 }

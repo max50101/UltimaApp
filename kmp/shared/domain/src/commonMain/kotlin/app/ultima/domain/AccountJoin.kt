@@ -68,6 +68,7 @@ object JoinCheck {
     const val CODE_DIGITS = 6
 
     private const val CONTEXT = "ultima-join-1"
+    private const val CONTEXT_WITHOUT_CERTIFICATE = "ultima-join-2 no certificate"
     private val requestId = Regex("[A-Za-z0-9-]{1,64}")
     private val fingerprint = Regex("[0-9a-f]{64}")
 
@@ -96,21 +97,29 @@ object JoinCheck {
      *
      * [certificateFingerprint] is the SHA-256 of the server certificate as 64 hexadecimal digits;
      * colons and upper case, as shown by other tools, are accepted.
+     *
+     * A device that reaches its server without a pinned certificate (a publicly trusted one, or
+     * loopback) passes null (ADR-042). The input is then the ASCII text
+     * `ultima-join-2 no certificate`, the request ID, `r_N`, `r_A`. Each device decides this from
+     * what it pins itself, never from the server; the two labels differ, so two devices that
+     * decide differently show different codes, as they do for different certificates.
      */
     fun code(
-        certificateFingerprint: String,
+        certificateFingerprint: String?,
         requestId: String,
         newDeviceValue: ByteArray,
         approverValue: ByteArray,
     ): String {
-        val pin = certificateFingerprint.replace(":", "").lowercase()
-        require(fingerprint.matches(pin)) { "A certificate fingerprint has 64 hexadecimal digits." }
+        val pin = certificateFingerprint?.replace(":", "")?.lowercase()
+        require(pin == null || fingerprint.matches(pin)) { "A certificate fingerprint has 64 hexadecimal digits." }
         require(JoinCheck.requestId.matches(requestId)) { "Unexpected request ID." }
         requireValue(newDeviceValue)
         requireValue(approverValue)
+        val head =
+            if (pin == null) CONTEXT_WITHOUT_CERTIFICATE.encodeToByteArray()
+            else CONTEXT.encodeToByteArray() + pin.chunked(2).map { it.toInt(16).toByte() }.toByteArray()
         val input =
-            CONTEXT.encodeToByteArray() +
-                pin.chunked(2).map { it.toInt(16).toByte() }.toByteArray() +
+            head +
                 requestId.encodeToByteArray() +
                 newDeviceValue +
                 approverValue
@@ -140,6 +149,11 @@ enum class JoinKind {
     REMOVED,
     /** The request claims to be the device that shows it. It cannot be allowed. */
     THIS_DEVICE,
+    /**
+     * A device of the account asks only to compare the number, so that the two devices confirm
+     * each other's keys (ADR-042). Allowing changes nothing about its sign-in.
+     */
+    CONFIRM,
 }
 
 /**
@@ -184,8 +198,25 @@ interface AccountJoining {
     /** New device: forgets the attempt. The request expires on the server by itself. */
     suspend fun cancelJoin()
 
-    /** Connected device: live requests for its account, answering new ones with its value. */
+    /**
+     * Connected device: live requests for its account. Nothing is answered by looking: while this
+     * device shows a number for one request, only that request is returned.
+     */
     suspend fun joinRequests(): List<JoinApproval>
+
+    /**
+     * Connected device: the user asked to see the number for request [id]. Only then does this
+     * device send its value, for that request alone and a few times an hour at most (ADR-042):
+     * every answer is a number the server learns, so none is given unasked.
+     */
+    suspend fun answerJoin(id: String)
+
+    /**
+     * What the user must be told once about a number comparison that ended in a way that does
+     * not happen by itself (ADR-042): the server took away or changed a request this device had
+     * answered. Null when there is nothing to tell.
+     */
+    suspend fun joinWarning(): String? = null
 
     suspend fun allowJoin(id: String)
 

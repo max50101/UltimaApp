@@ -1,6 +1,6 @@
 # Emulator windows (ADR-040)
 
-Status: plan written 2026-12-05. Steps 1 and 2 are implemented (2026-12-07) and were merged into `main` on 2026-12-08 at the owner's word; nobody has seen a window on screen yet. Desktop application only.
+Desktop only. Steps 1 and 2 merged on 2026-12-08. Step 3 is implemented locally. Step 4 was measured on 2026-12-14 and the recording limit remains 720 pixels on the shorter side.
 
 ## What the owner asked for
 
@@ -57,7 +57,7 @@ Steps 1 and 2 are what "unstick" means; they can go in one branch. Step 3 is sma
 
 ## Risks and open points
 
-- **Two decoders and two recordings at once** were never measured: processor load on the source and on the viewer, and whether two videos of 4 Mbit/s each stay under the relay's limit per device (2 MiB a second is 16 Mbit/s, so it should).
+- **Two simultaneous live decoders** still need an end-to-end check: processor load on the source and on the viewer, and whether two videos of 4 Mbit/s each stay under the relay's limit per device (2 MiB a second is 16 Mbit/s, so it should).
 - **Wayland** does not let an application place its windows; the remembered place may be ignored there, the size is kept. "Keep on top" may also be ignored by some window managers.
 - **A window that is larger than the recording** is soft until step 4.
 - **Focus.** A window has its own keyboard focus, which removes the open question of focus between the native terminal and the pane for windowed emulators; the pane's question stays.
@@ -100,3 +100,23 @@ Left as it is: a window kept on top can cover the "Close Ultima?" dialog of the 
 
 Tests after the fixes: `TerminalsPresenterTest` 18 of 18, `./release-checks.sh clients` passes.
 
+## Window restoration and recording measurements (2026-12-14)
+
+Each workspace keeps open screen keys in order, normal window positions and sizes, and the user's “Keep on top” choice in local `device_setting` rows under `emulator.window.*`. No migration or sync change is required. A missing monitor moves the window onto a usable display. While the main close confirmation or a workspace picker is up, open windows temporarily give up their topmost status.
+
+Restoration waits for the first successful ADB list or the current remote listing. A remote window alone no longer starts local discovery. Hiding Terminals clears the open list and keeps the geometry. Local keys follow the ADB serial, so a different emulator reusing that port can inherit the placement.
+
+### Recording trial
+
+One Linux host with 12 logical CPUs, software rendering, a 1080 × 2400 QA emulator and about eight seconds of scrolling through Settings per run. H.264 was configured for 4 Mbit/s. The rolling one-second estimate includes 24 bytes per frame. Decoder timings include the BGRA copy during a separate replay through Ultima's FFmpeg decoder after warm-up.
+
+| Recording | Mean Mbit/s | Largest frame (B) | Peak B/s | FPS | Emulator CPU cores | Mean / p95 decode (ms) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 720 × 1600 | 1.84 | 52,700 | 505,453 | 20.17 | 6.70 | 3.47 / 4.66 |
+| 1080 × 2400 | 2.49 | 86,439 | 957,038 | 15.52 | 6.86 | 7.90 / 11.59 |
+
+Both samples fit the 400 KiB frame and 2 MiB/s relay limits. With two emulators running, the host ran short of memory and one emulator hung during the 1080 trial. This trial cannot isolate resolution as the cause.
+
+The repeat used two different API 37 profiles, KVM, SwiftShader, Vulkan disabled, two virtual CPUs and 4 GiB each. Both finished. At 720 the two recordings ran at 5.59 and 4.74 fps, dropping to 4.41 and 4.07 at 1080. At 1080 the sum of the individual peak rates was 716,563 B/s. Parallel offline decoding delivered every frame, averaging 3.38 and 3.42 ms at 720 versus 8.32 and 8.36 ms at 1080.
+
+Keep the 720 cap for now. Even with bandwidth to spare, the higher resolution reduced motion smoothness and more than doubled decode time. Before adding viewer-requested resolution to the protocol, repeat on a GPU-backed host with two live Ultima windows and measure interactive latency. Native dialog stacking and monitor placement still need manual verification on the target window managers.

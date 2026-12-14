@@ -359,12 +359,19 @@ private fun FeaturesPane(
     }
     if (WorkspaceDestination.TERMINALS !in activity.hidden) {
         GroupLabel("Terminals on this device")
+        var setPassword by remember { mutableStateOf(false) }
+        if (setPassword) {
+            StartPasswordDialog(null, onDismiss = { setPassword = false }) { password ->
+                setPassword = false
+                onTerminals(TerminalsIntent.StartPassword(password))
+            }
+        }
         SettingsGroup(
             listOf(
                 {
                     SettingsRow(
                         "Share new terminals with my devices",
-                        "Off: a new terminal is private until you share it. On: each new terminal is shown, view-only, on the other devices paired to your account, and whoever runs your server can see its output.",
+                        "Off: a new terminal is private until you share it. On: each new terminal is shown, view-only, on confirmed devices. Output is encrypted between devices. The server sees terminal labels.",
                         lead = { SettingsTile(WorkspaceDestination.TERMINALS, Color(0xFF71829D)) },
                     ) {
                         Switch(
@@ -380,7 +387,7 @@ private fun FeaturesPane(
                 {
                     SettingsRow(
                         "Also allow typing from my devices",
-                        "Only with sharing of new terminals. On: those devices can type into each new terminal, as if at this keyboard, until you switch it off there. Whoever runs your server could type too.",
+                        "Only with sharing of new terminals. On: those devices can type into each new terminal, as if at this keyboard, until you switch it off there. Typing is encrypted between devices.",
                         lead = { SettingsTile(WorkspaceDestination.TERMINALS, Color(0xFF71829D)) },
                     ) {
                         Switch(
@@ -394,8 +401,44 @@ private fun FeaturesPane(
                         )
                     }
                 },
+                {
+                    SettingsRow(
+                        "Let my devices start terminals on this computer",
+                        "Confirmed devices can open a shell and type commands while this app is connected. Requires both switches above.",
+                        lead = { SettingsTile(WorkspaceDestination.TERMINALS, Color(0xFF71829D)) },
+                    ) {
+                        Switch(
+                            terminals.preferences.startNew && !terminals.sharing.startLocked,
+                            { onTerminals(TerminalsIntent.StartNew(it)) },
+                            enabled = terminals.preferences.shareNew && terminals.preferences.typeNew,
+                            modifier = Modifier.testTag("terminals-start-new").semantics {
+                                contentDescription = "Let my devices start terminals on this computer"
+                            },
+                        )
+                    }
+                },
+                {
+                    SettingsRow(
+                        "Require a password for remote starts",
+                        "Set it here before enabling remote starts. Five wrong attempts turn remote starts off.",
+                        lead = { SettingsTile(WorkspaceDestination.TERMINALS, Color(0xFF71829D)) },
+                    ) {
+                        Switch(
+                            terminals.preferences.startPassword,
+                            { if (it) setPassword = true else onTerminals(TerminalsIntent.StartPassword(null)) },
+                            modifier = Modifier.testTag("terminals-start-password").semantics {
+                                contentDescription = "Require a password for remote starts"
+                            },
+                        )
+                    }
+                },
             )
         )
+        if (terminals.sharing.startUnavailable)
+            GroupNote("Remote starts are off. Check the system key store and local storage, then switch them on again.")
+        if (terminals.sharing.startLocked)
+            GroupNote("Remote starts were turned off after five wrong passwords. Switch them on here to try again.")
+        terminals.error?.let { Text(it, color = MaterialTheme.colorScheme.error) }
         GroupNote("Terminals that are already open keep their current sharing.")
         if (terminals.pane.offered) {
             GroupLabel("Android emulator beside the terminal")
@@ -440,7 +483,7 @@ private fun FeaturesPane(
                         {
                             SettingsRow(
                                 "Show this computer's Android emulators to my devices",
-                                "Off: an emulator is seen on this computer only. On: running emulators are listed on the other devices paired to your account, and one is recorded while a device watches it. Everything visible in the emulator, signed-in accounts and messages included, then passes through your server.",
+                                "Off: an emulator is seen on this computer only. On: running emulators are listed on the other devices paired to your account, and one is recorded while a device watches it. Confirmed devices see everything on screen, including messages and signed-in accounts. Video is encrypted between devices.",
                                 lead = { SettingsTile(WorkspaceDestination.TERMINALS, Color(0xFF71829D)) },
                             ) {
                                 Switch(
@@ -456,7 +499,7 @@ private fun FeaturesPane(
                         {
                             SettingsRow(
                                 "Let my devices control them",
-                                "Only while emulators are shown. On: a device that is watching can tap, swipe and type in the emulator, as if at this computer. Whoever runs your server could do the same.",
+                                "Only while emulators are shown. On: a device that is watching can tap, swipe and type in the emulator, as if at this computer. Control events are encrypted between devices.",
                                 lead = { SettingsTile(WorkspaceDestination.TERMINALS, Color(0xFF71829D)) },
                             ) {
                                 Switch(
@@ -570,7 +613,7 @@ private fun PrivacyPane() {
             {
                 SettingsRow(
                     "Terminal sharing",
-                    "Off for every new terminal. Other devices can only read, and whoever runs your server can see shared output.",
+                    "Off for every new terminal. Confirmed devices can only read the encrypted stream.",
                 ) {
                     SettingsTag("View only")
                 }

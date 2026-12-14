@@ -1,0 +1,13 @@
+-- ADR-042: the keys of other devices that this device confirmed itself, through the secret part
+-- of a connection link or by comparing a number. It stays on this device and is never
+-- synchronized: the server must not be able to add to it. Only public keys are kept here.
+-- A device whose keys on the server differ from this row is not trusted until confirmed again.
+CREATE TABLE device_trust (
+    account_id TEXT NOT NULL,
+    device_id TEXT NOT NULL,
+    signing_key TEXT NOT NULL,
+    agreement_key TEXT NOT NULL,
+    confirmed_by TEXT NOT NULL CHECK (confirmed_by IN ('LINK', 'NUMBER')),
+    confirmed_at INTEGER NOT NULL,
+    PRIMARY KEY (account_id, device_id)
+);

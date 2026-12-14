@@ -1,6 +1,21 @@
-# Encryption between the devices of an account (ADR-042, proposed)
+# Encryption between the devices of an account (ADR-042)
 
-Status: plan written 2026-12-05. The owner said on 2026-12-05 to build it after the emulator windows. Step 1 is implemented on the branch `feature/device-encryption` (2026-12-07), not merged; step 2 is built on the same branch (2026-12-08) and is under independent review.
+## Implementation update · 2026-12-14
+
+Steps 1–5 of the live-stream plan are implemented locally. The earlier notes below record development history. Deployment, real-device acceptance and independent cryptographic review are outstanding. Do not rely on this build for public hosting yet.
+
+- The desktop and WebSocket endpoint require protocol 4. Coordinate server and desktop upgrades. Existing devices compare a number in Devices before sharing. No fallback to protocols 1–3. Existing local terminals still work without the relay.
+- The viewer initiates [Noise NN](https://noiseprotocol.org/noise.html) with X25519, ChaChaPoly and SHA-256. Ultima adds Ed25519 signatures in the handshake payloads. The prologue binds account, ordered device identities and public keys, stream type and ID. An encrypted ready message proves possession before any stream key is sent. This custom authentication layer needs review.
+- A fresh 32-byte group key encrypts one copy of each output or video frame. It travels separately to each viewer under its pairwise wrapping key. Membership and control changes rotate the group key. Input keys derive from the directional pairwise secret and group key. Input counters must be contiguous. Broadcast counters may skip dropped frames but cannot go backwards. Video authenticates the sequence and key-frame flag. Video overhead is 24 bytes per frame.
+- The relay still sees publication metadata, including user labels, screen titles, device names, routing, dimensions and traffic patterns. A shell-generated title is never published. A confirmed viewer knows the group key. The design trusts those viewers and does not provide non-repudiation between them. Stored data remains outside this scope.
+- Migration V17 stores signed removals with revocation in one transaction. Clients check the signer against their accepted keys and retire invalidated streams. A server may suppress a removal entirely. Old clients, self-revocation and devices without a locally accepted signing key use ordinary revocation. No key counter was introduced.
+- Local JDK 21 microbenchmark, 100 warmup and 400 measured iterations per size, one ChaCha20-Poly1305 seal plus open averaged 0.29 ms for 64 KiB and 1.60 ms for 400 KiB. This excludes capture, serialization, delivery, rendering and competing viewers.
+
+Local checks passed on 2026-12-14 with `bash release-checks.sh clients` and `python3 backend/scripts/test-postgres.py --clients`. The server suite was repeated after bounding removal storage to one statement per signer and subject. Review fixes cover duplicate reconnect handshakes, permission changes during queued input, and substituted directory keys at removal.
+
+Before deployment, test Linux keyring and Mac Keychain persistence, re-pairing, loss of a device, live control changes and concurrent emulator viewers on two physical computers. Arrange an outside review of key confirmation, signed removals, signed NN payloads, group rekeying and downgrade behavior. To roll back, stop remote sharing and restore matching builds together. Keep additive migrations in place.
+
+## Original plan and review history
 
 ## Why
 
@@ -117,3 +132,63 @@ For the owner, before step 3:
 
 Points 2 and 3 are changes to step 2 and are made on the branch together with whatever the independent review finds.
 
+## Two independent reviews of step 2 and what changed (2026-12-08 and 2026-12-09)
+
+Commits `691aea6`, `afd1ad1`, `bb4a9fe` on the branch. Not merged. The last round has not been reviewed again.
+
+**First review, critical, fixed.** The approving device answered every request the server listed, unasked and without limit. A server could collect tens of thousands of numbers from invented requests and bring forward the one that matched when the user really compared: a chance of one to ten in a hundred instead of one in a million. Now the device answers only when the user presses "Show the number" for the request on screen, one at a time.
+
+**Second review, no critical finding; fixed:**
+
+- **A removed device went on vouching** (high). A device removed here, or reported removed by the server, is denied for good on this device, with every signing key known for it; what rested on its word alone is no longer accepted. Local table `device_denied`.
+- **Every attempt of the joining device was a draw too.** Attempts are limited like answers.
+- **The number stayed on screen** when the server stopped answering. It is taken off after 3 minutes by the device's own timer.
+- **The limits were lost at a restart.** They are kept in the local database. Two exchanges that end in a way the user did not cause lock number comparison on the device for the rest of the hour, with the reason shown.
+- **A device with a pinned certificate and one without** always showed different numbers on an honest server. The request now says which form it uses, and a device that would use the other refuses with a clear text.
+- **Old keys with old signatures were accepted again** on devices that had not confirmed them themselves. A device remembers the keys it accepted on others' word; other keys mean "changed" until it confirms that device itself.
+
+**The bound now:** at most 6 answers and 6 attempts an hour per device, so at most 11 chances of one in a million per hour and pair of devices; discarding a miss unseen is limited to about 5 an hour by the lock.
+
+**What these fixes cost, to be known:**
+
+- After a device signs in again, every device that had accepted it has to compare with it again; signatures carry no order, and the owner declined a counter.
+- Removing a device un-confirms the devices that only it had confirmed. This narrows the owner's answer 3.
+- An approver without a pinned certificate no longer shows requests to join by account ID. If no connected device has a pin, a new device joins by link only.
+- Local migration 23 (three tables), server migration V16 (one column).
+
+**Open: a signed removal.** A device that did not do the removal itself learns of it from the server only. A server that hides it keeps the removed device's key and signatures accepted there. Closing it needs a statement of removal signed by the removing device (103 bytes: label, account, removed device, its signing key, signer), a server table and route, and the client honouring it where it honours the server's word today. The owner said no to signed revocations on 2026-12-08, before this was shown as an attack; asked again.
+
+Still weak: a stolen device that is not removed yet is a full member; a user who allows or says "yes" without comparing; the keys this device confirmed directly can be served again after that device got new ones.
+
+## Files added to the main workspace
+
+Includes the earlier device-encryption branch and the live-stream work. Sizes are in bytes.
+
+| File | Bytes | Responsibility |
+|---|---:|---|
+| [V14__device_keys.sql](../../backend/src/main/resources/db/migration/V14__device_keys.sql) | 819 | Store each device’s public signing and agreement keys |
+| [V15__device_key_signatures.sql](../../backend/src/main/resources/db/migration/V15__device_key_signatures.sql) | 1433 | Store signatures and key confirmation exchanges |
+| [V16__account_join_form.sql](../../backend/src/main/resources/db/migration/V16__account_join_form.sql) | 428 | Record which certificate form a joining client compares |
+| [V17__device_removal.sql](../../backend/src/main/resources/db/migration/V17__device_removal.sql) | 435 | Persist signed device removal statements |
+| [DeviceKeyDirectoryTest.kt](../../backend/src/test/kotlin/app/ultima/server/DeviceKeyDirectoryTest.kt) | 26660 | Exercise directory access, verification records, and revocation |
+| [DeviceKeys.kt](../../kmp/shared/data/src/commonMain/kotlin/app/ultima/data/DeviceKeys.kt) | 8390 | Manage private keys through the platform credential store |
+| [DeviceTrust.kt](../../kmp/shared/data/src/commonMain/kotlin/app/ultima/data/DeviceTrust.kt) | 27402 | Resolve trusted keys and invalidate retired stream identities |
+| [NumberExchangeLog.kt](../../kmp/shared/data/src/commonMain/kotlin/app/ultima/data/NumberExchangeLog.kt) | 2587 | Persist comparison attempts and lockouts |
+| [22.sqm](../../kmp/shared/data/src/commonMain/sqldelight/app/ultima/data/db/22.sqm) | 675 | Migrate existing SQLite workspaces to device trust storage |
+| [23.sqm](../../kmp/shared/data/src/commonMain/sqldelight/app/ultima/data/db/23.sqm) | 2048 | Add denial, comparison and trust history to SQLite |
+| [DeviceTrust.sq](../../kmp/shared/data/src/commonMain/sqldelight/app/ultima/data/db/DeviceTrust.sq) | 1179 | Define SQLDelight queries for device trust |
+| [JdkDeviceCrypto.kt](../../kmp/shared/data/src/jvmMain/kotlin/app/ultima/data/JdkDeviceCrypto.kt) | 9659 | Implement signing, agreement, key derivation and authenticated encryption on JDK 21 |
+| [SecureHandshake.kt](../../kmp/shared/data/src/jvmMain/kotlin/app/ultima/data/SecureHandshake.kt) | 4454 | Authenticate ephemeral session keys with signed Noise NN payloads |
+| [SecureRelay.kt](../../kmp/shared/data/src/jvmMain/kotlin/app/ultima/data/SecureRelay.kt) | 16721 | Protect live frames, manage viewer keys and reject replays |
+| [AccountJoinExchangeTest.kt](../../kmp/shared/data/src/jvmTest/kotlin/app/ultima/data/AccountJoinExchangeTest.kt) | 36628 | Test account ID joins and malicious exchanges |
+| [DeviceKeysTest.kt](../../kmp/shared/data/src/jvmTest/kotlin/app/ultima/data/DeviceKeysTest.kt) | 18499 | Verify key persistence, loss and replacement |
+| [DeviceTrustTest.kt](../../kmp/shared/data/src/jvmTest/kotlin/app/ultima/data/DeviceTrustTest.kt) | 38728 | Exercise trust propagation, changes and signed removals |
+| [JdkDeviceCryptoTest.kt](../../kmp/shared/data/src/jvmTest/kotlin/app/ultima/data/JdkDeviceCryptoTest.kt) | 15057 | Check cryptographic primitives against published vectors |
+| [KeyConfirmationFlowTest.kt](../../kmp/shared/data/src/jvmTest/kotlin/app/ultima/data/KeyConfirmationFlowTest.kt) | 20744 | Test link and number confirmation across devices |
+| [KeyConfirmationTest.kt](../../kmp/shared/data/src/jvmTest/kotlin/app/ultima/data/KeyConfirmationTest.kt) | 6967 | Check confirmation messages, signatures and number comparisons |
+| [SecureHandshakeTest.kt](../../kmp/shared/data/src/jvmTest/kotlin/app/ultima/data/SecureHandshakeTest.kt) | 3600 | Verify handshake vectors, transcript tampering and replay rejection |
+| [SecureRelayTest.kt](../../kmp/shared/data/src/jvmTest/kotlin/app/ultima/data/SecureRelayTest.kt) | 7580 | Check key rotation, input ordering, revocation and video integrity |
+| [DeviceCrypto.kt](../../kmp/shared/domain/src/commonMain/kotlin/app/ultima/domain/DeviceCrypto.kt) | 2759 | Define the cross-platform cryptographic interface |
+| [KeyConfirmation.kt](../../kmp/shared/domain/src/commonMain/kotlin/app/ultima/domain/KeyConfirmation.kt) | 8961 | Encode signed statements and derive confirmation values |
+| [KeyConfirmationCards.kt](../../kmp/shared/ui/src/commonMain/kotlin/app/ultima/ui/KeyConfirmationCards.kt) | 9107 | Present key status and number comparison controls |
+| [KeyConfirmationUiTest.kt](../../kmp/shared/ui/src/jvmTest/kotlin/app/ultima/ui/KeyConfirmationUiTest.kt) | 11517 | Verify confirmation prompts and key status displays |

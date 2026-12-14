@@ -40,7 +40,11 @@ class AdbScreenHostTest {
             printf '%s\n' "${'$'}*" >> "${'$'}dir/calls"
             case "${'$'}*" in
               version) echo "Android Debug Bridge version 1.0.41"; echo "Version 37.0.1-test" ;;
-              devices) cat "${'$'}dir/devices" ;;
+              devices) if [ -f "${'$'}dir/fail-once" ]; then
+                         mv "${'$'}dir/fail-once" "${'$'}dir/failed"
+                         exit 1
+                       fi
+                       cat "${'$'}dir/devices" ;;
               "-s "*" shell wm size") echo "Physical size: 1080x2400" ;;
               "-s "*" shell getprop ro.build.version.sdk") cat "${'$'}dir/sdk" 2>/dev/null || exit 1 ;;
               "-s "*" shell dumpsys window displays") cat "${'$'}dir/displays" 2>/dev/null || exit 1 ;;
@@ -346,6 +350,15 @@ class AdbScreenHostTest {
             )
             // One shell for all input, started without a terminal.
             assertEquals(1, calls.readText().lines().count { it == "-s emulator-5554 shell -T" })
+        }
+    }
+
+    @Test fun theFirstListingSkipsStartupAndAFailedAdbCall() = runBlocking<Unit> {
+        directory.resolve("fail-once").writeText("")
+        AdbScreenHost(adb).use { host ->
+            val first = withTimeout(20_000) { host.listings.first() }
+            assertTrue(directory.resolve("failed").exists())
+            assertEquals(listOf("emulator-5554"), first.map { it.id })
         }
     }
 

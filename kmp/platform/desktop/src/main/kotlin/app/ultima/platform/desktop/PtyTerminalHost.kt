@@ -19,6 +19,8 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 
 /**
@@ -31,6 +33,7 @@ class PtyTerminalHost(
     private val directory: String = System.getProperty("user.home"),
 ) : TerminalHost {
     private val lock = Any()
+    private val starting = Mutex()
     private val open = LinkedHashMap<String, Session>()
     private var started = 0
     private val listed = MutableStateFlow(emptyList<TerminalSession>())
@@ -40,7 +43,11 @@ class PtyTerminalHost(
         listed.value = synchronized(lock) { open.values.map { it.describe() } }
     }
 
-    override suspend fun start(): String =
+    // A local and a remote start can race for the last slot. Serialize admission through
+    // publication without holding the session monitor while the OS opens the PTY.
+    override suspend fun start(): String = starting.withLock { startSession() }
+
+    private suspend fun startSession(): String =
         withContext(Dispatchers.IO) {
             val number =
                 synchronized(lock) {

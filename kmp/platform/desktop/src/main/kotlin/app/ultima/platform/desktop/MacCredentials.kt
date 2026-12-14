@@ -1,6 +1,7 @@
 package app.ultima.platform.desktop
 
 import app.ultima.domain.CredentialStore
+import app.ultima.domain.StoredCredential
 import java.nio.file.Files
 import java.nio.file.Path
 import java.security.MessageDigest
@@ -60,6 +61,18 @@ class MacCredentials(
             run(listOf("find-generic-password", "-s", SERVICE, "-a", account(key), "-w"))
                 ?: return null
         return result.second.takeIf { result.first == 0 && CREDENTIAL.matches(it) }
+    }
+
+    /** The tool has an exit code of its own for an item that does not exist; anything else is a failure. */
+    override suspend fun lookup(key: String): StoredCredential {
+        val result =
+            run(listOf("find-generic-password", "-s", SERVICE, "-a", account(key), "-w"))
+                ?: return StoredCredential.Unreadable
+        return when {
+            result.first == ITEM_NOT_FOUND -> StoredCredential.Absent
+            result.first == 0 && CREDENTIAL.matches(result.second) -> StoredCredential.Found(result.second)
+            else -> StoredCredential.Unreadable
+        }
     }
 
     /**

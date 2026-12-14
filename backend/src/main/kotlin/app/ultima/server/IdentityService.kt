@@ -26,6 +26,9 @@ internal fun admitDevice(
     if (!repository.pairDevice(deviceId, accountId, deviceName, sha256(credential))) {
         throw ApiFailure(409, "device_account_mismatch", "Device belongs to another account.")
     }
+    // The public keys on record belong to the sign-in that just ended (ADR-042, ADR-034). The
+    // device makes new ones and uploads them; until then the directory has none for it.
+    repository.clearDeviceKeys(deviceId)
     val identity =
         DeviceIdentity(
             accountId.toString(),
@@ -68,10 +71,88 @@ class IdentityService(
         it.identities.devices(principal.accountId)
     }
 
+    /** The record and revocation commit together. Devices verify signatures independently. */
+    fun revokeSigned(principal: Principal, removal: DeviceRemoval) = database.readWrite(principal) {
+        val subject = uuid(removal.deviceId)
+        if (subject == principal.deviceId || subject.toString() != removal.deviceId || !SIGNATURE.matches(removal.signature))
+            throw ApiFailure(400, "invalid_removal", "Invalid device removal statement.")
+        publicKey(removal.signingKey)
+        if (!it.identities.revoke(principal.accountId, subject))
+            throw ApiFailure(404, "device_missing", "Device not found.")
+        // The signed key is the one the revoker trusted. The subject may have replaced
+        // its directory entry since then. Replacing a key must never prevent revocation.
+        it.identities.recordRemoval(principal.deviceId, removal)
+    }
+
     fun revoke(principal: Principal, deviceId: String) = database.readWrite(principal) {
         if (!it.identities.revoke(principal.accountId, uuid(deviceId))) {
             throw ApiFailure(404, "device_missing", "Device not found.")
         }
+    }
+
+    /**
+     * A device uploads its own public keys (ADR-042); no device can set another's. Only the form is
+     * checked: the server cannot tell whose keys these are, and clients do not trust it to.
+     */
+    fun publishKeys(principal: Principal, deviceId: String, keys: DevicePublicKeys) = database.readWrite(principal) {
+        if (uuid(deviceId) != principal.deviceId) {
+            throw ApiFailure(403, "not_own_device", "A device uploads only its own keys.")
+        }
+        val signing = publicKey(keys.signingKey)
+        val agreement = publicKey(keys.agreementKey)
+        val proof = keys.proof?.let(::proof)
+        // Other keys are another statement: what was signed for the old ones, and what the old
+        // ones signed, goes with them.
+        val known = it.identities.deviceKeyOf(principal.deviceId)
+        if (known != null && known != (signing to agreement)) it.identities.clearDeviceKeys(principal.deviceId)
+        it.identities.storeDeviceKeys(principal.deviceId, signing, agreement, proof, now())
+    }
+
+    /**
+     * A device signs the keys of another device of its account (ADR-042). The server checks who
+     * may store what and the form; whether the signature holds is for the devices to check, each
+     * for itself. A signature for keys the device no longer has is refused.
+     */
+    fun signKeys(principal: Principal, deviceId: String, request: SignDeviceKeys) = database.readWrite(principal) {
+        val subject = uuid(deviceId)
+        if (subject == principal.deviceId) {
+            throw ApiFailure(400, "own_device", "A device does not sign its own keys.")
+        }
+        val signing = publicKey(request.signingKey)
+        val agreement = publicKey(request.agreementKey)
+        if (!SIGNATURE.matches(request.signature)) {
+            throw ApiFailure(400, "invalid_signature", "A signature is 64 bytes as 128 lowercase hexadecimal digits.")
+        }
+        val proof = request.proof?.let(::proof)
+        // Another account's device is answered like a missing one.
+        val listed = it.identities.devices(principal.accountId).find { device -> device.id == deviceId }
+        if (listed == null || listed.revoked) throw ApiFailure(404, "device_missing", "Device not found.")
+        if (it.identities.deviceKeyOf(principal.deviceId) == null) {
+            throw ApiFailure(409, "signer_without_keys", "Upload this device's own keys first.")
+        }
+        if (it.identities.deviceKeyOf(subject) != (signing to agreement)) {
+            throw ApiFailure(409, "device_keys_changed", "That device has other keys now.")
+        }
+        it.identities.storeKeySignature(subject, principal.deviceId, request.signature, proof, now())
+    }
+
+    /** The public keys of the caller's account, without removed devices. */
+    fun deviceKeys(principal: Principal): List<DeviceKeyEntry> = database.readWrite(principal) {
+        it.identities.deviceKeys(principal.accountId)
+    }
+
+    private fun publicKey(value: String): String {
+        if (!PUBLIC_KEY.matches(value)) {
+            throw ApiFailure(400, "invalid_device_key", "A device key is 32 bytes as 64 lowercase hexadecimal digits.")
+        }
+        return value
+    }
+
+    private fun proof(value: String): String {
+        if (!PUBLIC_KEY.matches(value)) {
+            throw ApiFailure(400, "invalid_proof", "A proof is 32 bytes as 64 lowercase hexadecimal digits.")
+        }
+        return value
     }
 
     fun createPairing(principal: Principal): PairingTicket = database.readWrite(principal) {
@@ -134,4 +215,9 @@ class IdentityService(
     }
 
     private fun unavailablePairing() = ApiFailure(400, "pairing_unavailable", "Pairing code is invalid or expired.")
+
+    private companion object {
+        val PUBLIC_KEY = Regex("[0-9a-f]{64}")
+        val SIGNATURE = Regex("[0-9a-f]{128}")
+    }
 }
