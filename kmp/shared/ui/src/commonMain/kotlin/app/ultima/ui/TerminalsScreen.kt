@@ -4,6 +4,7 @@ import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.ui.input.pointer.pointerInput
@@ -44,6 +45,8 @@ import androidx.compose.ui.semantics.*
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.text.font.FontFamily
+import app.ultima.domain.AppAccess
+import app.ultima.domain.DesktopApp
 import app.ultima.domain.RelayState
 import app.ultima.domain.SCREEN_PANE_SHARE_MAX
 import app.ultima.domain.SCREEN_PANE_SHARE_MIN
@@ -98,6 +101,8 @@ fun TerminalsScreen(
             }
         }
         var settingsOpen by remember { mutableStateOf(false) }
+        var appSettings by remember { mutableStateOf(false) }
+        if (appSettings) AppAccessDialog(state, onIntent) { appSettings = false }
         val viewing = state.viewing
         val current = state.sessions.find { it.id == state.selected }.takeIf { viewing == null }
         // A second click on a tab soon after the first starts renaming it.
@@ -233,6 +238,7 @@ fun TerminalsScreen(
                 }
                 TerminalSettingsMenu(
                     settingsOpen, { settingsOpen = it }, state.preferences.fontSize, viewing != null,
+                    accessSettings = if (state.canShareWindow) ({ settingsOpen = false; appSettings = true }) else null,
                     onZoom = { onIntent(TerminalsIntent.Zoom(it)) },
                     allowHd = allowHd, onAllowHd = onAllowHd, emulators = state.pane.offered,
                 )
@@ -336,7 +342,7 @@ fun TerminalsScreen(
                 )
             val terminal: @Composable (Modifier) -> Unit = { modifier ->
                 // Swing draws above Compose popups. The desktop keeps the widget and shell alive.
-                if (prompt != null) Box(modifier)
+                if (prompt != null || appSettings) Box(modifier)
                 else if (settingsOpen && (viewing != null || current != null))
                     Box(
                         modifier.background(Color(0xFF242532), RoundedCornerShape(14.dp)),
@@ -424,6 +430,48 @@ fun TerminalsScreen(
 }
 
 @Composable
+private fun AppAccessDialog(state: TerminalsState, onIntent: (TerminalsIntent) -> Unit, close: () -> Unit) {
+    var choices by remember { mutableStateOf(state.appAccess) }
+    AlertDialog(
+        onDismissRequest = close,
+        title = { Text("Terminal app access") },
+        text = {
+            Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Text(
+                    "For this session, any shell in this workspace can open the frontmost window of allowed apps. " +
+                        "All confirmed devices on this account can see it, including other chats and tabs. Control also allows clicks and typing.",
+                    style = MaterialTheme.typography.bodyMedium,
+                )
+                DesktopApp.entries.forEach { app ->
+                    Text(app.label, style = MaterialTheme.typography.titleSmall)
+                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        AppAccess.entries.forEach { access ->
+                            val label = access.name.lowercase().replaceFirstChar { it.uppercase() }
+                            FilterChip(
+                                selected = (choices[app] ?: AppAccess.OFF) == access,
+                                onClick = { choices = choices + (app to access) },
+                                label = { Text(label) },
+                                modifier = Modifier.semantics { contentDescription = "${app.label} $label" },
+                            )
+                        }
+                    }
+                }
+                Text("Run ultima apps, ultima open telegram or ultima stop in a PC terminal.", style = MaterialTheme.typography.bodySmall)
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = {
+                choices.forEach { (app, access) ->
+                    if (state.appAccess[app] != access) onIntent(TerminalsIntent.TerminalAppAccess(app, access))
+                }
+                close()
+            }) { Text("Apply for this session") }
+        },
+        dismissButton = { TextButton(onClick = close) { Text("Cancel") } },
+    )
+}
+
+@Composable
 private fun TerminalSettingsMenu(
     expanded: Boolean,
     onExpanded: (Boolean) -> Unit,
@@ -433,6 +481,7 @@ private fun TerminalSettingsMenu(
     allowHd: Boolean,
     onAllowHd: (Boolean) -> Unit,
     emulators: Boolean,
+    accessSettings: (() -> Unit)?,
 ) {
     Box {
         IconButton(
@@ -446,6 +495,10 @@ private fun TerminalSettingsMenu(
                 Modifier.width(272.dp).padding(horizontal = 16.dp, vertical = 8.dp),
                 verticalArrangement = Arrangement.spacedBy(10.dp),
             ) {
+                if (accessSettings != null) {
+                    AppOutlinedButton(onClick = accessSettings, modifier = Modifier.fillMaxWidth()) { Text("Terminal app access") }
+                    HorizontalDivider()
+                }
                 Text("Font size", style = MaterialTheme.typography.titleSmall)
                 Row(
                     Modifier.fillMaxWidth(),

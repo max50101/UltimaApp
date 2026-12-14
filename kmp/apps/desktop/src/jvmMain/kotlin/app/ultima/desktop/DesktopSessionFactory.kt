@@ -89,10 +89,10 @@ internal class DesktopSessionFactory : WorkspaceSessionFactory {
                 manageHost = LocalDockerServer()::manage,
             )
         val locked = queries.locked().executeAsOne() != 0L
-        val terminalHost = PtyTerminalHost()
+        val applications = X11Applications.available()
+        val terminalHost = PtyTerminalHost(appCommands = { applications?.commandDirectory })
         val terminalAudit = SqlTerminalAudit(database, dispatcher)
         val screenHost = AdbScreenHost()
-        val applications = X11Applications.available()
         val screenSharing = DesktopScreenSharing(screenHost, sync, terminalAudit, applications)
         val terminalSharing =
             DesktopTerminalSharing(

@@ -35,6 +35,30 @@ class PtyTerminalHostTest {
     }
 
     @Test
+    fun ultimaCommandBelongsOnlyToTheCurrentWorkspace() = runBlocking {
+        if (!System.getProperty("os.name").startsWith("Linux")) return@runBlocking
+        val commands = TerminalAppCommands()
+        val server = launch { commands.serve { "Received $it" } }
+        val shell = PtyTerminalHost(listOf("/bin/sh"), appCommands = { commands.directory })
+        try {
+            kotlinx.coroutines.withTimeout(5000) { while (commands.directory == null) kotlinx.coroutines.delay(20) }
+            val io = assertNotNull(shell.io(shell.start()))
+            Capture(this, io).use { output ->
+                io.input("ultima open telegram\n".encodeToByteArray())
+                waitFor(output::text, "Received open telegram")
+                io.input("ultima open unknown\n".encodeToByteArray())
+                waitFor(output::text, "Usage: ultima")
+                assertFalse(output.text().contains("Received open unknown"))
+            }
+        } finally {
+            shell.closeAll()
+            server.cancel()
+            server.join()
+        }
+        assertNull(commands.directory)
+    }
+
+    @Test
     fun interactiveShellAdvertisesTrueColorAndTheRemoteCopyRetainsRgb() = runBlocking {
         try {
             val io = assertNotNull(host.io(host.start()))

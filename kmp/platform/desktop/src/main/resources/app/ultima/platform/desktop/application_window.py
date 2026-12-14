@@ -4,12 +4,27 @@ import os
 import struct
 import subprocess
 import sys
+import time
 
 import gi
 gi.require_version("Gtk", "3.0")
 gi.require_version("Wnck", "3.0")
 gi.require_version("Gst", "1.0")
-from gi.repository import GLib, Gst, Gtk, Wnck
+gi.require_version("Gdk", "3.0")
+gi.require_version("GdkX11", "3.0")
+from gi.repository import Gdk, GdkX11, GLib, Gst, Gtk, Wnck
+
+LAUNCH = {
+    "telegram": ("Telegram", os.path.expanduser("~/.local/bin/Telegram/Telegram")),
+    "chrome": ("Chrome", "/usr/bin/google-chrome"),
+    "chromium": ("Chromium", "/usr/bin/chromium"),
+    "studio": ("Android Studio", "/opt/android-studio/bin/studio"),
+}
+
+
+def timestamp():
+    return GdkX11.x11_get_server_time(Gdk.get_default_root_window())
+
 
 APPS = {"telegramdesktop": "Telegram", "org.telegram.desktop": "Telegram",
         "telegram": "Telegram", "google-chrome": "Chrome", "chromium": "Chromium",
@@ -40,6 +55,7 @@ def bind(fn, result, *args):
 
 open_display = bind(X.XOpenDisplay, ptr, c.c_char_p)
 root = bind(X.XDefaultRootWindow, xid, ptr)
+redirect = bind(composite.XCompositeRedirectWindow, None, ptr, xid, integer)
 name_pixmap = bind(composite.XCompositeNameWindowPixmap, xid, ptr, xid)
 free_pixmap = bind(X.XFreePixmap, integer, ptr, xid)
 geometry = bind(X.XGetGeometry, integer, ptr, xid, *([ptr] * 7))
@@ -51,6 +67,7 @@ next_event = bind(X.XNextEvent, integer, ptr, ptr)
 send_event = bind(X.XSendEvent, integer, ptr, xid, integer, xid, ptr)
 keycode = bind(X.XKeysymToKeycode, c.c_ubyte, ptr, xid)
 keysym = bind(X.XkbKeycodeToKeysym, xid, ptr, c.c_ubyte, integer, integer)
+translate = bind(X.XTranslateCoordinates, integer, ptr, xid, xid, integer, integer, ptr, ptr, ptr)
 flush = bind(X.XFlush, integer, ptr)
 
 
@@ -70,8 +87,12 @@ class Window:
         self.window.connect("state-changed", self.state_changed)
         self.down = False
         self.count = 0
+        self.failures = 0
         # DestroyNotify and UnmapNotify end consent, even if an XID is later reused.
         select_input(self.display, target, 1 << 17)
+        # A reparenting WM may redirect the outer frame only. Request automatic
+        # compositing on the selected client before naming its backing pixmap.
+        redirect(self.display, target, 0)
         self.pixmap = name_pixmap(self.display, target)
         self.size = self.dimensions(self.pixmap)
 
@@ -144,13 +165,21 @@ class Window:
 
     def send(self, kind, detail, state=0, x=0, y=0):
         # Never move the real pointer or type into whichever app happens to have focus.
+        # Qt uses the root coordinates for hit testing, even for client-directed events.
+        rx, ry, child = integer(), integer(), xid()
+        if not translate(self.display, self.target, root(self.display), x, y,
+                         c.byref(rx), c.byref(ry), c.byref(child)):
+            return
         event = Event(type=kind, display=self.display, window=self.target, root=root(self.display),
+                      rx=rx.value, ry=ry.value, time=int(time.monotonic() * 1000) & 0xffffffff,
                       detail=detail, state=state, same=1, x=x, y=y)
         send_event(self.display, self.target, 0, 0, c.byref(event))
 
     def command(self, line):
         if line in ("watch", "idle"):
             self.streaming = line == "watch"
+            if self.streaming and self.control and self.valid():
+                self.window.activate(timestamp())
             self.reset()
             self.down = False
             return
@@ -174,6 +203,9 @@ class Window:
                         self.send(4, button, 0, x, y)
                         self.send(5, button, 0, x, y)
             elif kind == "down":
+                if not self.window.is_active():
+                    self.window.activate(timestamp())
+                self.send(6, 0, 0, x, y)
                 self.send(4, 1, 0, x, y)
                 self.down = True
             elif self.down and kind == "move":
@@ -184,7 +216,7 @@ class Window:
         flush(self.display)
 
 
-def main():
+def main(request=None, allow_control=False):
     Gst.init(None)
     screen = Wnck.Screen.get_default()
     screen.force_update()
@@ -212,7 +244,7 @@ def main():
     box.add(launchers)
 
     def launch(_, path):
-        # Only local button clicks can launch these fixed desktop applications.
+        # Only the fixed local launcher list is accepted, with no user-supplied arguments.
         try:
             subprocess.Popen([path], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                              stderr=subprocess.DEVNULL, start_new_session=True)
@@ -220,9 +252,7 @@ def main():
         except OSError:
             note.set_text("Open the app manually, then refresh.")
 
-    for name, path in (("Telegram", os.path.expanduser("~/.local/bin/Telegram/Telegram")),
-                       ("Chrome", "/usr/bin/google-chrome"),
-                       ("Android Studio", "/opt/android-studio/bin/studio")):
+    for name, path in LAUNCH.values():
         if os.path.isfile(path) and os.access(path, os.X_OK):
             button = Gtk.Button(label="Open " + name)
             button.connect("clicked", launch, path)
@@ -274,7 +304,15 @@ def main():
                     Gtk.main_quit()
                     return False
                 if current.streaming:
-                    key, packet = current.encode()
+                    try:
+                        key, packet = current.encode()
+                        current.failures = 0
+                    except RuntimeError:
+                        current.reset()
+                        current.failures += 1
+                        if current.failures > 3:
+                            raise
+                        return True
                     sys.stdout.buffer.write(struct.pack(">I?", len(packet), key) + packet)
                     sys.stdout.buffer.flush()
             return True
@@ -299,6 +337,46 @@ def main():
     share.connect("clicked", begin)
     populate()
     panel.show_all()
+    if request is not None:
+        # The PC granted access to this application for this Ultima session. Never
+        # substitute another window class or expose titles to the requesting shell.
+        name, path = LAUNCH[request]
+        deadline = time.monotonic() + 40
+        picker.hide()
+        control.hide()
+        control.set_active(allow_control)
+        refresh.hide()
+        share.hide()
+        launchers.hide()
+        note.set_text(f"Opening {name} from an Ultima terminal…")
+        opened = False
+
+        def find():
+            nonlocal opened
+            if time.monotonic() > deadline:
+                os._exit(1)
+            screen.force_update()
+            matches = [w for w in screen.get_windows_stacked()
+                       if APPS.get((w.get_class_group_name() or "").lower()) == name
+                       and w.get_window_type() == Wnck.WindowType.NORMAL]
+            if not matches:
+                if not opened:
+                    opened = True
+                    launch(None, path)
+                return True
+            target = matches[-1]
+            if target.is_minimized():
+                target.unminimize(timestamp())
+                return True
+            choices.clear()
+            picker.remove_all()
+            choices.append((target, name))
+            picker.append_text(name)
+            picker.set_active(0)
+            begin()
+            return current is None
+
+        GLib.timeout_add(350, find)
     GLib.io_add_watch(0, GLib.IO_IN | GLib.IO_HUP, receive)
     GLib.timeout_add(83, tick)
     Gtk.main()
@@ -307,4 +385,9 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    if len(sys.argv) == 1:
+        main()
+    elif len(sys.argv) == 3 and sys.argv[1] in LAUNCH and sys.argv[2] in ("view", "control"):
+        main(sys.argv[1], sys.argv[2] == "control")
+    else:
+        sys.exit(2)

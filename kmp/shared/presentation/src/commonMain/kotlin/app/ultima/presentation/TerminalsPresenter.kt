@@ -1,6 +1,8 @@
 package app.ultima.presentation
 
 import app.ultima.domain.ApplicationWindows
+import app.ultima.domain.AppAccess
+import app.ultima.domain.DesktopApp
 import app.ultima.domain.DeviceScreen
 import app.ultima.domain.EmulatorWindowBounds
 import app.ultima.domain.DeviceScreenHost
@@ -123,6 +125,7 @@ data class TerminalsState(
     val audit: List<String> = emptyList(),
     val pane: EmulatorPaneState = EmulatorPaneState(),
     val canShareWindow: Boolean = false,
+    val appAccess: Map<DesktopApp, AppAccess> = emptyMap(),
     val choosingWindow: Boolean = false,
     val sharedWindow: String? = null,
     val windowControl: Boolean = false,
@@ -132,6 +135,7 @@ data class TerminalsState(
 }
 
 sealed interface TerminalsIntent {
+    data class TerminalAppAccess(val app: DesktopApp, val access: AppAccess) : TerminalsIntent
     data object ShareWindow : TerminalsIntent
     data object StopWindow : TerminalsIntent
     data object New : TerminalsIntent
@@ -250,6 +254,10 @@ class TerminalsPresenter(
         }
         if (sharing != null) launch { sharing.run() }
         applications?.let { windows ->
+            val owner = this
+            launch {
+                windows.serveCommands { command -> terminalCommand(owner, command) }
+            }
             launch {
                 try {
                     windows.active.collect { app ->
@@ -504,24 +512,70 @@ class TerminalsPresenter(
     private val picker = Mutex()
     private val pickerJob = MutableStateFlow<Job?>(null)
 
+    private val commandWindow = MutableStateFlow<DesktopApp?>(null)
+
+    private suspend fun terminalCommand(owner: CoroutineScope, command: String): String {
+        if (command == "apps") return DesktopApp.entries.joinToString("\n") {
+            "${it.name.lowercase()} · ${mutable.value.appAccess[it] ?: AppAccess.OFF}"
+        }
+        if (command == "stop") {
+            if (commandWindow.value == null) return "No terminal-launched share."
+            val running = pickerJob.value
+            handle(TerminalsIntent.StopWindow)
+            running?.join()
+            return "Sharing stopped. The application remains open."
+        }
+        val app = DesktopApp.entries.find { command == "open ${it.name.lowercase()}" } ?: return "Unknown app."
+        val access = mutable.value.appAccess[app] ?: AppAccess.OFF
+        if (access == AppAccess.OFF) return "Allow ${app.label} in Terminals → gear → Terminal app access on the PC first."
+        if (screenSharing?.status?.value?.available != true) return "The encrypted screen relay is offline."
+        if (picker.isLocked) return "Another picker or share is open. Use ultima stop for a terminal-launched share."
+        val ready = CompletableDeferred<Boolean>()
+        val job = owner.launch(start = CoroutineStart.UNDISPATCHED) { shareWindow(app, access, ready) }
+        job.invokeOnCompletion { ready.complete(false) }
+        val opened = withTimeoutOrNull(45_000) { ready.await() }
+        if (opened == null) job.cancelAndJoin()
+        return if (opened == true) "Sharing ${app.label} ($access). Open it in Ultima → Terminals. Run ultima stop to end sharing."
+        else "Could not open ${app.label}. Check that it is installed and available on the PC."
+    }
+
+    private suspend fun shareWindow(app: DesktopApp?, access: AppAccess, ready: CompletableDeferred<Boolean>? = null) {
+        val windows = applications ?: return
+        if (screenSharing?.status?.value?.available != true || !picker.tryLock()) return
+        try {
+            pickerJob.value = currentCoroutineContext().job
+            commandWindow.value = app
+            if (app != null && (access == AppAccess.OFF || mutable.value.appAccess[app] != access)) return
+            mutable.update { it.copy(choosingWindow = true, error = null) }
+            if (app == null) windows.choose()
+            else coroutineScope {
+                val started = launch(start = CoroutineStart.UNDISPATCHED) {
+                    windows.active.first { it != null }
+                    ready?.complete(true)
+                }
+                try { windows.open(app, access == AppAccess.CONTROL) } finally { started.cancel() }
+            }
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            mutable.update { it.copy(error = "Window sharing stopped. Check the app, X11 compositing and GStreamer on this PC.") }
+        } finally {
+            commandWindow.value = null
+            pickerJob.value = null
+            mutable.update { it.copy(choosingWindow = false) }
+            picker.unlock()
+        }
+    }
+
     suspend fun handle(intent: TerminalsIntent) {
         when (intent) {
+            is TerminalsIntent.TerminalAppAccess -> {
+                mutable.update { it.copy(appAccess = it.appAccess + (intent.app to intent.access)) }
+                if (commandWindow.value == intent.app) handle(TerminalsIntent.StopWindow)
+                return
+            }
             TerminalsIntent.ShareWindow -> {
-                val windows = applications ?: return
-                if (screenSharing?.status?.value?.available != true || !picker.tryLock()) return
-                try {
-                    pickerJob.value = currentCoroutineContext().job
-                    mutable.update { it.copy(choosingWindow = true, error = null) }
-                    windows.choose()
-                } catch (cancelled: CancellationException) {
-                    throw cancelled
-                } catch (_: Exception) {
-                    mutable.update { it.copy(error = "Window sharing stopped. Check X11 compositing, Python GTK, Wnck and GStreamer x264 on this PC.") }
-                } finally {
-                    pickerJob.value = null
-                    mutable.update { it.copy(choosingWindow = false) }
-                    picker.unlock()
-                }
+                shareWindow(null, AppAccess.OFF)
                 return
             }
             TerminalsIntent.StopWindow -> {

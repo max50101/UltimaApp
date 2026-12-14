@@ -251,7 +251,16 @@ interface ScreenSharing {
 /** A single PC-approved window for this session. Its opaque ID is never reused. */
 data class WindowOffer(val screen: DeviceScreen, val control: Boolean, val io: DeviceScreenIo)
 
+enum class DesktopApp(val label: String) {
+    TELEGRAM("Telegram"), CHROME("Chrome"), CHROMIUM("Chromium"), STUDIO("Android Studio")
+}
+
+enum class AppAccess { OFF, VIEW, CONTROL }
+
 interface ApplicationWindows {
+    /** Only available to a shell of this workspace. The presenter owns local consent. */
+    suspend fun serveCommands(handle: suspend (String) -> String) {}
+    suspend fun open(app: DesktopApp, control: Boolean) { error("Unavailable") }
     val active: StateFlow<WindowOffer?>
     /** Returns when the picker or its sharing session closes. */
     suspend fun choose()

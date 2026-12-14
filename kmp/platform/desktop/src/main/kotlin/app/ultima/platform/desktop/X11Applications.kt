@@ -22,9 +22,17 @@ class X11Applications : ApplicationWindows {
         child.get()?.destroyForcibly()
     }
 
-    override suspend fun choose() = withContext(Dispatchers.IO) {
+    private val commands = TerminalAppCommands()
+    val commandDirectory get() = commands.directory
+    override suspend fun serveCommands(handle: suspend (String) -> String) = commands.serve(handle)
+
+    override suspend fun choose() = runPicker(emptyList())
+    override suspend fun open(app: DesktopApp, control: Boolean) =
+        runPicker(listOf(app.name.lowercase(), if (control) "control" else "view"))
+
+    private suspend fun runPicker(arguments: List<String>) = withContext(Dispatchers.IO) {
         val script = checkNotNull(X11Applications::class.java.getResource("application_window.py")).readText()
-        val process = ProcessBuilder("/usr/bin/python3", "-I", "-u", "-c", script)
+        val process = ProcessBuilder(listOf("/usr/bin/python3", "-I", "-u", "-c", script) + arguments)
             .redirectError(ProcessBuilder.Redirect.DISCARD)
             .apply { environment()["GDK_BACKEND"] = "x11" }.start()
         if (!child.compareAndSet(null, process)) {

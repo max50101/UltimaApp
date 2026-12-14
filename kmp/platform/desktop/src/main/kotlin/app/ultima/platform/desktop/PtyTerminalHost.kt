@@ -31,6 +31,7 @@ import kotlinx.coroutines.withContext
 class PtyTerminalHost(
     private val command: List<String> = listOf(shell(), "-i"),
     private val directory: String = System.getProperty("user.home"),
+    private val appCommands: (() -> String?)? = null,
 ) : TerminalHost {
     private val lock = Any()
     private val starting = Mutex()
@@ -60,7 +61,9 @@ class PtyTerminalHost(
                     // remote viewer both support indexed and full RGB escape sequences.
                     .setEnvironment(
                         (System.getenv() - "NO_COLOR") +
-                            mapOf("TERM" to "xterm-256color", "COLORTERM" to "truecolor")
+                            mapOf("TERM" to "xterm-256color", "COLORTERM" to "truecolor") +
+                            (appCommands?.invoke()?.let { mapOf("PATH" to "$it:${System.getenv("PATH") ?: "/usr/bin:/bin"}") }
+                                ?: emptyMap())
                     )
                     .setDirectory(directory)
                     .setInitialColumns(80)

@@ -494,6 +494,44 @@ class TerminalsPresenterTest {
         }
     }
 
+    @Test
+    fun terminalAppCommandsRequireSpecificSessionConsentAndStopOnRevocation() = runBlocking {
+        val handler = kotlinx.coroutines.CompletableDeferred<suspend (String) -> String>()
+        val shared = Shared()
+        val windows = object : ApplicationWindows {
+            override val active = MutableStateFlow<WindowOffer?>(null)
+            override suspend fun serveCommands(handle: suspend (String) -> String) { handler.complete(handle) }
+            override suspend fun choose() = error("No picker for a terminal launch")
+            override suspend fun open(app: DesktopApp, control: Boolean) {
+                val remote = RemoteScreen("pc", "PC", "app-test", app.label, 720, 480, control)
+                active.value = WindowOffer(DeviceScreen(remote.id, app.label, 720, 480, true), control, shared.view(remote))
+                try { kotlinx.coroutines.awaitCancellation() } finally { stop() }
+            }
+            override fun stop() { active.value = null }
+        }
+        val presenter = TerminalsPresenter(Host(), screens = Screens(), screenSharing = shared, applications = windows)
+        val running = launch { presenter.run() }
+        try {
+            withTimeout(5000) {
+                val send = handler.await()
+                assertContains(send("open telegram"), "Allow Telegram")
+                presenter.handle(TerminalsIntent.TerminalAppAccess(DesktopApp.TELEGRAM, AppAccess.CONTROL))
+                assertContains(send("open chrome"), "Allow Chrome")
+                assertContains(send("open telegram; echo bad"), "Unknown")
+                assertContains(send("open telegram"), "Sharing Telegram")
+                assertTrue(assertNotNull(windows.active.value).control)
+                assertContains(send("stop"), "stopped")
+                assertNull(windows.active.value)
+                presenter.handle(TerminalsIntent.TerminalAppAccess(DesktopApp.TELEGRAM, AppAccess.VIEW))
+                assertContains(send("open telegram"), "Sharing Telegram")
+                assertFalse(assertNotNull(windows.active.value).control)
+                presenter.handle(TerminalsIntent.TerminalAppAccess(DesktopApp.TELEGRAM, AppAccess.OFF))
+                presenter.state.first { !it.choosingWindow }
+                assertNull(windows.active.value)
+            }
+        } finally { running.cancelAndJoin() }
+    }
+
     private class Shared : ScreenSharing {
         val state = MutableStateFlow(ScreenSharingStatus(available = true))
         override val status = state.asStateFlow()

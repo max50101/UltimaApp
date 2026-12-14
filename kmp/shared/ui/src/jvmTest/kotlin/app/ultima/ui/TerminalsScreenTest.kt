@@ -23,6 +23,12 @@ class TerminalsScreenTest {
                 )
             )
             setContent { WorkspaceTheme { TerminalsScreen(state, events::add, surface = { _, _ -> }) } }
+            onNodeWithContentDescription("Terminal settings").performClick()
+            onNodeWithText("Terminal app access").performClick()
+            onNodeWithContentDescription("Telegram Control").performClick()
+            assertTrue(events.isEmpty())
+            onNodeWithText("Apply for this session").performClick()
+            assertEquals(TerminalsIntent.TerminalAppAccess(DesktopApp.TELEGRAM, AppAccess.CONTROL), events.last())
             onNodeWithText("Share app window…").performClick()
             assertEquals(TerminalsIntent.ShareWindow, events.last())
             onNodeWithText("Open Telegram · PC").performClick()
