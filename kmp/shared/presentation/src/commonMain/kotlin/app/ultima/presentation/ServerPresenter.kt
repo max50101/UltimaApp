@@ -20,6 +20,7 @@ class ServerPresenter(
     private val discovery: ServerDiscovery? = null,
     /** Confirming device keys without relying on the server (ADR-042); without it nothing is confirmed. */
     private val confirming: KeyConfirming? = null,
+    private val manageHost: (suspend (ServerConnection, HostAction) -> Pair<LocalServer, String?>?)? = null,
     /** Milliseconds that only move forward: how long a number has been on screen (ADR-042). */
     private val monotonic: () -> Long = TimeSource.Monotonic.markNow().let { start -> { start.elapsedNow().inWholeMilliseconds } },
 ) {
@@ -27,6 +28,7 @@ class ServerPresenter(
         MutableStateFlow(
             ServerState(
                 defaultDeviceName = deviceName,
+                refreshAvailable = true,
                 joinAvailable = joining != null,
                 confirmAvailable = confirming != null && joining != null,
             )
@@ -66,7 +68,7 @@ class ServerPresenter(
                                 it.status.copy(
                                     devices =
                                         it.status.devices.map { device ->
-                                            if (device.trust == KeyTrust.THIS_DEVICE) device else device.copy(trust = KeyTrust.UNKNOWN)
+                                            if (device.trust == KeyTrust.THIS_DEVICE) device else device.copy(trust = KeyTrust.UNKNOWN, seenSecondsAgo = null)
                                         }
                                 )
                         )
@@ -96,6 +98,8 @@ class ServerPresenter(
         mutable.update {
             it.copy(
                 keyCheck = check,
+                host = it.host.takeIf { _ -> !status.locked && status.account == it.status.account },
+                hostMessage = it.hostMessage.takeIf { _ -> !status.locked && status.account == it.status.account },
                 lastSyncLabel = label,
                 pausedLabels =
                     status.time?.pausedSessions.orEmpty().associate { row ->
@@ -136,7 +140,7 @@ class ServerPresenter(
                     followConfirmation()
                     failures = 0
                 }
-                if (state.value.error != null) failures = (failures + 1).coerceAtMost(5)
+                if (state.value.error != null) failures = (failures + 1).coerceAtMost(3)
             }
             delay((5_000L shl failures) + Random.nextLong(1000))
         }
@@ -433,14 +437,58 @@ class ServerPresenter(
         }
     }
 
+    private val hostGate = Mutex()
+
+    private suspend fun localHost(action: HostAction) {
+        val execute = manageHost ?: return
+        val status = state.value.status
+        val account = status.account ?: return
+        if (status.locked || !hostGate.tryLock()) return
+        try {
+            if (action != HostAction.STATUS) mutable.update { it.copy(hostBusy = true) }
+            val result = execute(account.connection, action)
+            mutable.update {
+                if (it.status.account != account || it.status.locked) it
+                else it.copy(host = result?.first, hostMessage = result?.second ?: it.hostMessage)
+            }
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            mutable.update { it.copy(hostMessage = "Operation failed. Check local Docker access and server status.") }
+        } finally {
+            mutable.update { it.copy(hostBusy = false) }
+            hostGate.unlock()
+        }
+    }
+
     suspend fun handle(intent: ServerIntent) {
+        if (intent is ServerIntent.ManageHost) return localHost(intent.action)
+        if (intent == ServerIntent.PollServer) {
+            localHost(HostAction.STATUS)
+            if (!gate.tryLock()) return
+            try {
+                val status = state.value.status
+                if (status.connected && !status.reconnecting && !status.locked) {
+                    try {
+                        loadDevices()
+                    } catch (cancelled: CancellationException) {
+                        throw cancelled
+                    } catch (_: Exception) {
+                        // loadDevices clears stale presence and trust. Retry on the next poll.
+                    }
+                }
+            } finally {
+                gate.unlock()
+            }
+            return
+        }
         if (intent == ServerIntent.FindServers) findServers() else handleLocked(intent)
     }
 
     private suspend fun handleLocked(intent: ServerIntent) = gate.withLock {
         protect {
             when (intent) {
-                ServerIntent.FindServers -> Unit
+                ServerIntent.FindServers, ServerIntent.PollServer, is ServerIntent.ManageHost -> Unit
                 ServerIntent.DismissJoinWarning -> {
                     mutable.update { it.copy(joinWarning = null) }
                     return@protect
@@ -520,6 +568,7 @@ class ServerPresenter(
                 is ServerIntent.ReviewTime -> sync.reviewTime(intent.id)
                 ServerIntent.RecoverSnapshot -> sync.rebootstrap()
                 ServerIntent.SyncNow -> {
+                    if (!sync.status().connected) sync.reconnect()
                     sync.synchronize()
                 }
                 ServerIntent.Disconnect -> {

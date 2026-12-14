@@ -29,7 +29,8 @@ internal fun Route.identityRoutes(
     }
     get("/devices") {
         val principal = context.principal(call)
-        call.respond(blocking { identities.devices(principal) })
+        val devices = blocking { identities.devices(principal) }
+        call.respond(devices.map { if (it.revoked) it else it.copy(seenSecondsAgo = context.ageSeconds(it.id)) })
     }
     post("/devices/revoke-signed") {
         val principal = context.principal(call)

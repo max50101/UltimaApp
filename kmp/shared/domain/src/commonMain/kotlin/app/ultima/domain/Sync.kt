@@ -5,14 +5,16 @@ data class ServerConnection(val endpoint: String, val certificatePin: String = "
 data class LinkedAccount(val connection: ServerConnection, val accountId: String, val accountName: String, val deviceId: String, val deviceName: String)
 data class TaskSyncConflict(val id: String, val localTitle: String, val serverTitle: String, val serverDeleted: Boolean, val reason: String, val localDraft: TaskDraft, val serverDraft: TaskDraft, val serverAbsent: Boolean = false)
 /** [trust] is what this device thinks of the other device's keys (ADR-042); the server has no say in it. */
-data class PairedDevice(val id: String, val name: String, val revoked: Boolean, val trust: KeyTrust = KeyTrust.UNCONFIRMED)
+data class PairedDevice(val id: String, val name: String, val revoked: Boolean, val trust: KeyTrust = KeyTrust.UNCONFIRMED, val seenSecondsAgo: Long? = null)
 data class PairRequest(val id: String, val deviceName: String)
 data class ServerStatus(val account: LinkedAccount? = null, val connected: Boolean = false, val pending: Int = 0,
     val conflicts: List<TaskSyncConflict> = emptyList(), val lastSync: Long? = null,
     val devices: List<PairedDevice> = emptyList(), val requests: List<PairRequest> = emptyList(),
     val locked: Boolean = false, val recovering: Boolean = false, val reminderNotices: List<String> = emptyList(), val workspaceVersion: Long = 0, val time: SyncedTime? = null, val message: String = "Tasks are saved locally. Connect a server to synchronize them.",
     /** The account's number for joining by account ID (ADR-032); null when not connected or from an older server. */
-    val accountNumber: AccountId? = null)
+    val accountNumber: AccountId? = null,
+    val reconnecting: Boolean = false, val authorizationRequired: Boolean = false,
+    val autoConnect: Boolean = false)
 class SyncFailure(message: String) : Exception(message)
 /** What a key store says about one entry. */
 sealed interface StoredCredential {

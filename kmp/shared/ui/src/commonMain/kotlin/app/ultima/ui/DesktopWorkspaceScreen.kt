@@ -245,7 +245,7 @@ private fun WorkspaceTopbar(
                     }
                     if (showStatus)
                         Text(
-                            if (server.status.connected) "Connected" else "Local-first workspace",
+                            server.connectionLabel,
                             style = MaterialTheme.typography.labelSmall,
                             color = WorkspaceStyle.muted,
                         )

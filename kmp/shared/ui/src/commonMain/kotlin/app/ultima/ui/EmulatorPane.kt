@@ -159,7 +159,9 @@ internal fun EmulatorPane(
                         style = MaterialTheme.typography.bodySmall,
                     )
             }
-            if (shown != null)
+            if (shown?.application == true) {
+                if (shown.control) Text("Click to type. Basic input depends on the application.", style = MaterialTheme.typography.bodySmall)
+            } else if (shown != null)
                 Row(
                     Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
@@ -225,7 +227,7 @@ fun EmulatorWindowContent(
                 if (!screen.control) ScreenBadge("View only")
             }
             EmulatorScreen(screen, onEvent, picture, Modifier.weight(1f).fillMaxWidth())
-            FlowRow(
+            if (!screen.application) FlowRow(
                 Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(6.dp),
                 verticalArrangement = Arrangement.spacedBy(6.dp),

@@ -7,7 +7,7 @@ const val SYNC_PROTOCOL_VERSION = 1
 /** [accountNumber] is the account's short number for joining (ADR-032); empty from older servers. */
 @Serializable data class DeviceIdentity(val accountId: String, val accountName: String, val deviceId: String, val deviceName: String,
     val accountNumber: String = "")
-@Serializable data class DeviceInfo(val id: String, val name: String, val revoked: Boolean)
+@Serializable data class DeviceInfo(val id: String, val name: String, val revoked: Boolean, val seenSecondsAgo: Long? = null)
 // The text form of a value that holds a pairing code, a request secret or a credential leaves
 // it out, so that none of them reaches a log or a message through string formatting.
 @Serializable data class PairingTicket(val id: String, val code: String, val expiresAt: Long) {

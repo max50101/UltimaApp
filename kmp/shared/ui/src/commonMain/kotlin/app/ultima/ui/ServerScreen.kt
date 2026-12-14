@@ -22,6 +22,15 @@ import app.ultima.presentation.*
 @Composable
 fun ServerScreen(state: ServerState, onIntent: (ServerIntent) -> Unit) {
     val linked = state.status.account
+    val send by rememberUpdatedState(onIntent)
+    LaunchedEffect(linked, state.status.locked, state.refreshAvailable, state.status.connected) {
+        if (linked != null && !state.status.locked && state.refreshAvailable) {
+            while (true) {
+                send(ServerIntent.PollServer)
+                kotlinx.coroutines.delay(15_000)
+            }
+        }
+    }
     val pairing = rememberServerPairingForm(linked, state.defaultDeviceName)
     var recover by remember { mutableStateOf(false) }
     var revokeId by remember { mutableStateOf<String?>(null) }
@@ -59,7 +68,7 @@ fun ServerScreen(state: ServerState, onIntent: (ServerIntent) -> Unit) {
             item {
                 ScreenMetrics(
                     listOf(
-                        "Connection" to if (state.status.connected) "Connected" else "Offline",
+                        "Connection" to state.connectionLabel,
                         "Pending changes" to state.status.pending.toString(),
                         "Conflicts" to state.status.conflicts.size.toString(),
                     )
@@ -70,6 +79,7 @@ fun ServerScreen(state: ServerState, onIntent: (ServerIntent) -> Unit) {
                     "Connection status",
                     action = {
                         when {
+                            state.status.reconnecting -> ScreenBadge("Retrying", BadgeTone.AMBER)
                             state.status.connected -> ScreenBadge("Online", BadgeTone.GREEN)
                             state.status.locked -> ScreenBadge("Access closed", BadgeTone.AMBER)
                             linked != null -> ScreenBadge("Offline", BadgeTone.AMBER)
@@ -77,7 +87,14 @@ fun ServerScreen(state: ServerState, onIntent: (ServerIntent) -> Unit) {
                         }
                     },
                 ) {
-                    Text(state.status.message)
+                    Text(if (state.status.reconnecting) "Sync interrupted. Ultima will retry automatically." else state.status.message)
+                    if (state.status.autoConnect && !state.status.locked) {
+                        ScreenNote("Automatic sign-in enabled on this device")
+                        if (!state.status.connected)
+                            AppOutlinedButton(onClick = { onIntent(ServerIntent.SyncNow) }, enabled = !state.busy) {
+                                Text("Retry sign-in")
+                            }
+                    }
                     ScreenNote(state.lastSyncLabel)
                     if (state.busy) LinearProgressIndicator(Modifier.fillMaxWidth())
                     state.error?.let {
@@ -100,6 +117,10 @@ fun ServerScreen(state: ServerState, onIntent: (ServerIntent) -> Unit) {
                         }
                     }
                 }
+            }
+            if (linked != null && !state.status.locked) {
+                state.host?.let { host -> item { LocalServerPanel(host, state, onIntent) } }
+                state.hostMessage?.let { message -> item { SelectionContainer { Text(message) } } }
             }
             if (state.status.locked && linked != null)
                 item {
@@ -220,6 +241,22 @@ fun ServerScreen(state: ServerState, onIntent: (ServerIntent) -> Unit) {
                                 ) {
                                     Column(Modifier.weight(1f)) {
                                         Text(device.name, style = MaterialTheme.typography.titleSmall)
+                                        if (!device.revoked) {
+                                            val age = device.seenSecondsAgo
+                                            val fresh = state.status.connected && !state.status.reconnecting
+                                            val online = fresh && age != null && age < 45
+                                            Text(
+                                                when {
+                                                    !fresh || age == null -> "Activity unknown"
+                                                    online -> "Online now"
+                                                    age < 60 -> "Offline · last seen ${age}s ago"
+                                                    age < 3600 -> "Offline · last seen ${age / 60}m ago"
+                                                    else -> "Offline · last seen ${age / 3600}h ago"
+                                                },
+                                                color = if (online) WorkspaceStyle.green else WorkspaceStyle.muted,
+                                                style = MaterialTheme.typography.bodySmall,
+                                            )
+                                        }
                                         Text(
                                             when {
                                                 device.id == linked?.deviceId -> "This device"
@@ -408,5 +445,60 @@ private fun AddDeviceCard(link: String, state: ServerState, onIntent: (ServerInt
                 }
             }
         }
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun LocalServerPanel(host: LocalServer, state: ServerState, onIntent: (ServerIntent) -> Unit) {
+    var confirm by remember(state.status.account) { mutableStateOf<HostAction?>(null) }
+    ScreenSection("Server on this PC", action = {
+        if (host.running) ScreenBadge("Running", BadgeTone.GREEN) else ScreenBadge("Stopped", BadgeTone.AMBER)
+    }) {
+        ScreenNote("PostgreSQL ${host.database} · Image ${host.version} · Autostart ${if (host.autoStart) "on" else "off"}")
+        val devices = state.status.devices.filterNot { it.revoked }
+        if (state.status.connected && !state.status.reconnecting && devices.any { it.seenSecondsAgo != null }) {
+            val online = devices.count { (it.seenSecondsAgo ?: Long.MAX_VALUE) < 45 }
+            ScreenNote("$online of ${devices.size} devices active in the last 45 seconds")
+        }
+        if (state.hostBusy) LinearProgressIndicator(Modifier.fillMaxWidth())
+        FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            val actions = buildList {
+                if (host.running) {
+                    add(HostAction.RESTART)
+                    add(HostAction.STOP)
+                } else add(HostAction.START)
+                add(HostAction.LOGS)
+                add(HostAction.BACKUP)
+                add(if (host.autoStart) HostAction.DISABLE else HostAction.ENABLE)
+            }
+            actions.forEach { action ->
+                AppOutlinedButton(
+                    enabled = !state.hostBusy && (action != HostAction.BACKUP || host.database == "healthy"),
+                    onClick = {
+                        if (action == HostAction.LOGS || action == HostAction.START) onIntent(ServerIntent.ManageHost(action))
+                        else confirm = action
+                    },
+                ) { Text(action.label) }
+            }
+        }
+    }
+    confirm?.let { action ->
+        AlertDialog(
+            onDismissRequest = { confirm = null },
+            title = { Text("${action.label}?") },
+            text = {
+                Text(when (action) {
+                    HostAction.BACKUP -> "Temporarily stop sharing and sync. The private backup in ~/Ultima-backups includes the database, files and TLS private key. Keep it protected."
+                    HostAction.STOP -> "All devices will lose sync and sharing until you start the server again. PostgreSQL stays running."
+                    HostAction.RESTART -> "All devices will briefly lose sync and sharing."
+                    else -> "Change the restart policy for both local containers. Recreating them restores the LAN defaults."
+                })
+            },
+            confirmButton = {
+                TextButton(onClick = { confirm = null; onIntent(ServerIntent.ManageHost(action)) }) { Text("Confirm") }
+            },
+            dismissButton = { TextButton(onClick = { confirm = null }) { Text("Cancel") } },
+        )
     }
 }

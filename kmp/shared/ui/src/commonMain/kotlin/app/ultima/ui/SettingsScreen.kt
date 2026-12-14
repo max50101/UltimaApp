@@ -284,7 +284,7 @@ private fun GeneralPane(
             {
                 SettingsRow(
                     "Server and devices",
-                    if (server.status.connected) "Connected · ${server.lastSyncLabel}"
+                    if (server.status.account != null) "${server.connectionLabel} · ${server.lastSyncLabel}"
                     else "Local work is available while the server is offline.",
                 ) {
                     if (WorkspaceDestination.SERVER !in activity.hidden)

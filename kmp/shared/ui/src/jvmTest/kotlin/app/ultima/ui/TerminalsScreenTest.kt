@@ -10,6 +10,34 @@ import kotlin.test.*
 
 @OptIn(ExperimentalTestApi::class)
 class TerminalsScreenTest {
+    @org.junit.Test(timeout = 30000)
+    fun sharingAnApplicationIsSeparateFromEmulatorControls() =
+        runDesktopComposeUiTest(width = 1400, height = 900) {
+            val events = mutableListOf<TerminalsIntent>()
+            val app = RemoteScreen("pc", "PC", "app-1", "Telegram", 1024, 768, false)
+            var state by mutableStateOf(
+                TerminalsState(
+                    sharing = TerminalSharingStatus(true, RelayState.ONLINE),
+                    pane = EmulatorPaneState(offered = true, remote = listOf(app)),
+                    canShareWindow = true,
+                )
+            )
+            setContent { WorkspaceTheme { TerminalsScreen(state, events::add, surface = { _, _ -> }) } }
+            onNodeWithText("Share app window…").performClick()
+            assertEquals(TerminalsIntent.ShareWindow, events.last())
+            onNodeWithText("Open Telegram · PC").performClick()
+            assertEquals(TerminalsIntent.DetachScreen(remoteKey(app)), events.last())
+            state = state.copy(
+                choosingWindow = true, sharedWindow = "Chrome",
+                pane = state.pane.copy(open = true, selected = remoteKey(app), watched = mapOf("app-2" to listOf("Mac"))),
+            )
+            onNodeWithText("Sharing Chrome · View only · Watching · Mac").assertExists()
+            onNodeWithText("Recents").assertDoesNotExist()
+            onNodeWithTag("emulator-watched").assertDoesNotExist()
+            onNodeWithText("Stop sharing Chrome").performClick()
+            assertEquals(TerminalsIntent.StopWindow, events.last())
+        }
+
     private fun sessions(count: Int) =
         List(count) { TerminalSession("t${it + 1}", "Terminal ${it + 1}", 80, 24, it != 1) }
 

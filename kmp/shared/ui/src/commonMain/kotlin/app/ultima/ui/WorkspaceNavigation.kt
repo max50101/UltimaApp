@@ -115,15 +115,13 @@ internal fun WorkspaceSidebar(
                     Box(
                         Modifier.size(6.dp)
                             .background(
-                                if (server.status.connected) WorkspaceStyle.green
+                                if (server.status.connected && !server.status.reconnecting) WorkspaceStyle.green
                                 else WorkspaceStyle.muted,
                                 CircleShape,
                             )
                     )
                     Text(
-                        if (server.status.connected) "Connected"
-                        else if (server.status.account == null) "Local workspace"
-                        else "Working offline",
+                        server.connectionLabel,
                         style = MaterialTheme.typography.bodySmall,
                     )
                 }

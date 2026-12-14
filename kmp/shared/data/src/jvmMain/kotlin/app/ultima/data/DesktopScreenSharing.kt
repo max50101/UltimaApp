@@ -1,5 +1,6 @@
 package app.ultima.data
 
+import app.ultima.domain.ApplicationWindows
 import app.ultima.domain.DeviceScreen
 import app.ultima.domain.DeviceScreenHost
 import app.ultima.domain.DeviceScreenIo
@@ -67,10 +68,11 @@ class DesktopScreenSharing(
     private val audit: TerminalAudit? = null,
     private val now: () -> Long = System::currentTimeMillis,
     private val devicesMillis: Long = 10_000,
+    private val applications: ApplicationWindows? = null,
 ) : ScreenSharing, RelayPart {
     /** With the devices the account has paired, as the server stream of [sync] sees them. */
-    constructor(host: DeviceScreenHost, sync: SqlServerSync, audit: TerminalAudit? = null) :
-        this(host, { sync.pairedDevices() }, audit)
+    constructor(host: DeviceScreenHost, sync: SqlServerSync, audit: TerminalAudit? = null, applications: ApplicationWindows? = null) :
+        this(host, { sync.pairedDevices() }, audit, applications = applications)
 
     override val protocol = TERMINAL_PROTOCOL_SCREENS
 
@@ -192,22 +194,24 @@ class DesktopScreenSharing(
             announce()
         }
         while (true) {
-            if (!gate.withLock { offer }) {
-                withdraw(line)
-                changed.receive()
-                continue
-            }
+            val emulators = gate.withLock { offer }
             coroutineScope {
-                // The emulators are looked for only while they are offered.
-                val following = launch { host.screens.collect { publish(line, it) } }
+                val following = launch {
+                    if (emulators) host.screens.collect { publish(line, it) }
+                }
+                val windows = launch {
+                    applications?.active?.collect { publish(line, host.screens.value) }
+                }
+                if (!emulators && applications?.active?.value == null) withdraw(line)
                 // The device list changes without telling: a device paired or revoked.
                 val checking = launch {
                     while (true) {
                         delay(devicesMillis)
-                        publish(line, host.screens.value)
+                        if (emulators || applications?.active?.value != null) publish(line, host.screens.value)
                     }
                 }
                 changed.receive()
+                windows.cancel()
                 following.cancel()
                 checking.cancel()
             }
@@ -216,6 +220,10 @@ class DesktopScreenSharing(
 
     /** Offers what runs now to the devices there are now, and takes back what no longer runs. */
     private suspend fun publish(line: RelayLine, screens: List<DeviceScreen>) {
+        if (gate.withLock { !offer && applications?.active?.value == null }) {
+            withdraw(line)
+            return
+        }
         val active =
             try {
                 devices().filterNot { it.revoked }
@@ -225,21 +233,23 @@ class DesktopScreenSharing(
                 return // The list could not be read; what is offered stays as it is.
             }
         change {
-            if (!offer) return@change
+            val app = applications?.active?.value
             // Sorted, so the same devices in another order are not a change.
             val recipients = active.map { it.id }.sorted()
-            val running = screens.filter { it.running }.take(SCREEN_MAX_PUBLISHED).associateBy { it.id }
+            val running = (listOfNotNull(app?.screen) + screens.filter { offer && it.running })
+                .take(SCREEN_MAX_PUBLISHED).associateBy { it.id }
             offered.keys.filter { it !in running || recipients.isEmpty() }.forEach {
                 end(it)
                 line.control(ScreenUnpublish(it))
             }
             if (recipients.isEmpty()) return@change announce()
             for ((id, screen) in running) {
+                val allowInput = if (app != null && id == app.screen.id) app.control else control
                 val existing = offered[id]
-                if (existing != null && existing.screen == screen && existing.recipients == recipients && existing.control == control)
+                if (existing != null && existing.screen == screen && existing.recipients == recipients && existing.control == allowInput)
                     continue
-                val entry = existing ?: Offered(screen, recipients, control).also { offered[id] = it }
-                if (entry.control && !control) entry.viewers.forEach { (viewer, state) -> endControl(id, entry, viewer, state) }
+                val entry = existing ?: Offered(screen, recipients, allowInput).also { offered[id] = it }
+                if (entry.control && !allowInput) entry.viewers.forEach { (viewer, state) -> endControl(id, entry, viewer, state) }
                 // The screen was turned or the emulator started anew: its old recording has
                 // ended, and whoever watches is sent the new one without having to attach again.
                 if (existing != null && existing.screen != screen) {
@@ -248,18 +258,18 @@ class DesktopScreenSharing(
                 }
                 entry.screen = screen
                 entry.recipients = recipients
-                entry.control = control
+                entry.control = allowInput
                 // A device that is no longer named cannot go on watching.
                 entry.viewers.keys.filter { it !in recipients }.forEach { left(id, entry, it) }
                 line.control(
-                    ScreenPublish(id, screen.title.take(TERMINAL_TITLE_MAX_CHARS).ifBlank { id }, screen.width, screen.height, recipients, control)
+                    ScreenPublish(id, screen.title.take(TERMINAL_TITLE_MAX_CHARS).ifBlank { id }, screen.width, screen.height, recipients, allowInput)
                 )
             }
             // Whoever watches gets video: also after a recording ended by itself, for which
             // nobody attaches again.
             for ((id, entry) in offered)
                 if (entry.viewers.isNotEmpty() && entry.pump?.isActive != true)
-                    entry.pump = host.io(id)?.let { io -> serving?.launch { pump(id, io, line, entry.hd) } }
+                    entry.pump = screenIo(id)?.let { io -> serving?.launch { pump(id, io, line, entry.hd) } }
             announce()
         }
     }
@@ -308,9 +318,13 @@ class DesktopScreenSharing(
         state.events = 0
     }
 
+    private fun screenIo(id: String): DeviceScreenIo? =
+        if (id.startsWith("app-")) applications?.active?.value?.takeIf { it.screen.id == id }?.io
+        else host.io(id)
+
     private suspend fun input(id: String, event: ScreenEvent) {
         try {
-            host.io(id)?.input(event)
+            screenIo(id)?.input(event)
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (_: Exception) {
@@ -354,7 +368,7 @@ class DesktopScreenSharing(
                     announce()
                 }
             // From the server: a viewer fell behind or could not decode.
-            is ScreenKeyRequest -> if (gate.withLock { frame.screenId in offered }) host.io(frame.screenId)?.requestKeyFrame()
+            is ScreenKeyRequest -> if (gate.withLock { frame.screenId in offered }) screenIo(frame.screenId)?.requestKeyFrame()
             is ScreenInput -> controlled(frame)
             // The server took an offer back, for example because it named a device revoked since
             // the list was last read. Which offer is not said, so all are forgotten here and
@@ -388,7 +402,7 @@ class DesktopScreenSharing(
             entry.viewers.getValue(frame.viewerDeviceId).hd = frame.hd
             entry.hd.value = entry.viewers.values.any { it.hd }
             announce()
-            val io = host.io(frame.screenId) ?: return@change
+            val io = screenIo(frame.screenId) ?: return@change
             if (entry.pump?.isActive == true) io.requestKeyFrame()
             else {
                 val id = frame.screenId
@@ -434,7 +448,11 @@ class DesktopScreenSharing(
         change {
             val entry = offered[frame.screenId] ?: return@change
             val viewer = entry.viewers[frame.viewerDeviceId] ?: return@change
-            if (!control || !entry.control || frame.viewerDeviceId !in entry.recipients) return@change
+            if (!entry.control || frame.viewerDeviceId !in entry.recipients) return@change
+            if (frame.screenId.startsWith("app-")) {
+                val app = applications?.active?.value ?: return@change
+                if (app.screen.id != frame.screenId || !app.control) return@change
+            } else if (!control || !offer) return@change
             if (event is ScreenEvent.Touch) {
                 // A movement or a lift belongs to a touch this device began; alone it is nothing.
                 if (event.phase != TouchPhase.DOWN && !viewer.touching) return@change

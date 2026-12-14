@@ -20,6 +20,10 @@ class ServerSyncTest {
         override suspend fun remove(key: String): Boolean { if (available) values.remove(key); return available }
     }
     private class Faults(private val real: SyncTransport) : SyncTransport by real {
+        override suspend fun identity(connection: ServerConnection, token: String): DeviceIdentity {
+            if (offline) throw java.io.IOException("Offline at startup")
+            return real.identity(connection, token)
+        }
         var dropSnapshotPage = false
         override suspend fun snapshot(connection:ServerConnection,token:String,cursor:Long?,after:String?):SnapshotReply {
             val reply=real.snapshot(connection,token,cursor,after)
@@ -152,7 +156,13 @@ class ServerSyncTest {
                 val frozen = UltimaDatabase(client.driver).syncQueries.pending(account.accountId).executeAsOne().wire_request
                 assertNotNull(frozen)
                 val restarted = SqlServerSync(client.driver, client.dispatcher, client.faults, client.vault, System::currentTimeMillis)
-                restarted.reconnect(); restarted.synchronize()
+                client.faults.offline = true
+                assertFailsWith<java.io.IOException> { restarted.reconnect() }
+                assertTrue(restarted.status().reconnecting)
+                client.faults.offline = false
+                restarted.synchronize()
+                assertTrue(restarted.status().connected)
+                assertFalse(restarted.status().reconnecting)
                 assertEquals(0, restarted.status().pending)
                 assertEquals(listOf(created.id), client.tasks.tasks().map { it.id })
                 assertEquals(1, UltimaDatabase(client.driver).syncQueries.base("task", created.id).executeAsOne().revision)

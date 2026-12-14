@@ -1,0 +1,139 @@
+package app.ultima.platform.desktop
+
+import app.ultima.domain.*
+import java.io.DataInputStream
+import java.io.IOException
+import java.nio.file.Files
+import java.nio.file.Path
+import java.util.UUID
+import java.util.concurrent.atomic.AtomicReference
+import kotlinx.coroutines.*
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.flow.*
+
+/** One local picker per workspace. The child owns the native window reference and all X11 operations. */
+class X11Applications : ApplicationWindows {
+    private val child = AtomicReference<Process?>()
+    private val selected = MutableStateFlow<WindowOffer?>(null)
+    override val active = selected.asStateFlow()
+
+    override fun stop() {
+        selected.value = null
+        child.get()?.destroyForcibly()
+    }
+
+    override suspend fun choose() = withContext(Dispatchers.IO) {
+        val script = checkNotNull(X11Applications::class.java.getResource("application_window.py")).readText()
+        val process = ProcessBuilder("/usr/bin/python3", "-I", "-u", "-c", script)
+            .redirectError(ProcessBuilder.Redirect.DISCARD)
+            .apply { environment()["GDK_BACKEND"] = "x11" }.start()
+        if (!child.compareAndSet(null, process)) {
+            process.destroyForcibly()
+            return@withContext
+        }
+        // Cancellation must also interrupt a blocking read while the native picker is open.
+        val cleanup = launch(start = CoroutineStart.UNDISPATCHED) {
+            try { awaitCancellation() } finally { process.destroyForcibly() }
+        }
+        try {
+            val stream = DataInputStream(process.inputStream.buffered())
+            val header = StringBuilder()
+            while (header.length < 100) {
+                val byte = stream.read()
+                if (byte < 0 || byte == 10) break
+                header.append(byte.toChar())
+            }
+            if (header.isNotEmpty()) {
+                val (name, width, height, input) = header.split('|')
+                val scale = minOf(1.0, 1600.0 / width.toInt(), 1000.0 / height.toInt())
+                val screen = DeviceScreen(
+                    "app-" + UUID.randomUUID(), name,
+                    (width.toInt() * scale).toInt().coerceAtLeast(2),
+                    (height.toInt() * scale).toInt().coerceAtLeast(2), true,
+                )
+                val io = WindowIo(input == "1")
+                selected.value = WindowOffer(screen, input == "1", io)
+                io.read(process, stream)
+            }
+            val result = process.waitFor()
+            if (result != 0 && currentCoroutineContext().isActive) {
+                check(selected.value == null && result == 137)
+            }
+        } catch (failure: IOException) {
+            if (selected.value != null) throw failure
+        } finally {
+            selected.value = null
+            cleanup.cancel()
+            process.destroyForcibly()
+            child.compareAndSet(process, null)
+        }
+    }
+
+    companion object {
+        fun available(): X11Applications? =
+            if (System.getenv("XDG_SESSION_TYPE") == "x11" && Files.isExecutable(Path.of("/usr/bin/python3")))
+                X11Applications() else null
+    }
+}
+
+private class WindowIo(private val control: Boolean) : DeviceScreenIo {
+    override val frames = emptyFlow<ScreenPicture>()
+    private val packets = MutableSharedFlow<ScreenVideoUnit>(extraBufferCapacity = 8)
+    override val video = packets.asSharedFlow()
+    private val commands = Channel<String>(128)
+
+    override suspend fun input(event: ScreenInput) {
+        if (!control || !event.acceptable || packets.subscriptionCount.value == 0) return
+        val command = when (event) {
+            is ScreenInput.Touch -> "${event.phase.name.lowercase()} ${event.x} ${event.y}"
+            is ScreenInput.Scroll -> "scroll ${event.x} ${event.y} ${event.right} ${event.down}"
+            is ScreenInput.Text -> event.text.filter { it.code in 32..126 }.map { "key ${it.code}" }.joinToString("\n")
+            is ScreenInput.Key -> "key " + when (event.key) {
+                ScreenKey.ENTER -> 0xff0d
+                ScreenKey.DELETE -> 0xff08
+                ScreenKey.BACK -> 0xff1b
+                ScreenKey.LEFT -> 0xff51
+                ScreenKey.UP -> 0xff52
+                ScreenKey.RIGHT -> 0xff53
+                ScreenKey.DOWN -> 0xff54
+                else -> return
+            }
+        }
+        if (command.isNotEmpty()) commands.trySend(command)
+    }
+
+    suspend fun read(process: Process, stream: DataInputStream) = coroutineScope {
+        val writer = launch {
+            val out = process.outputStream.bufferedWriter()
+            try {
+                for (line in commands) {
+                    out.write(line)
+                    out.newLine()
+                    out.flush()
+                }
+            } catch (_: IOException) {
+                // The picker was closed.
+            }
+        }
+        val demand = launch {
+            packets.subscriptionCount.map { it > 0 }.distinctUntilChanged().collect {
+                commands.send(if (it) "watch" else "idle")
+            }
+        }
+        try {
+            var sequence = 0L
+            while (isActive) {
+                val length = try { stream.readInt() } catch (_: java.io.EOFException) { break }
+                check(length in 1..4_194_304)
+                val key = stream.readBoolean()
+                val bytes = ByteArray(length)
+                stream.readFully(bytes)
+                // A missing sequence makes the relay viewer wait for the next periodic keyframe.
+                packets.tryEmit(ScreenVideoUnit(++sequence, key, bytes))
+            }
+        } finally {
+            demand.cancel()
+            writer.cancel()
+        }
+    }
+}

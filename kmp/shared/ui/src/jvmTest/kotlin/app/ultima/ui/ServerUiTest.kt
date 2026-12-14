@@ -14,6 +14,22 @@ import kotlin.test.*
 
 @OptIn(ExperimentalTestApi::class)
 class ServerUiTest {
+    @org.junit.Test(timeout = 30000)
+    fun hostControlsRequireConfirmationAndRemainAvailableOffline() = runDesktopComposeUiTest(width = 1100, height = 1150) {
+        val events = mutableListOf<ServerIntent>()
+        val account = LinkedAccount(ServerConnection("https://pc"), "a", "Personal", "pc", "PC")
+        val state = ServerState(ServerStatus(account, reconnecting = true), host = LocalServer(true, "healthy", true, "abc"))
+        setContent { MaterialTheme { ServerScreen(state, events::add) } }
+        onNodeWithText("Reconnecting").assertExists()
+        onNodeWithText("Stop server").performScrollTo().performClick()
+        assertTrue(events.isEmpty())
+        onNodeWithText("Cancel").performClick()
+        assertTrue(events.isEmpty())
+        onNodeWithText("Restart server").performClick()
+        onNodeWithText("Confirm").performClick()
+        assertEquals(listOf<ServerIntent>(ServerIntent.ManageHost(HostAction.RESTART)), events)
+    }
+
     @org.junit.Test(timeout = 30000) fun pairingRequiresVisibleConsentsAndKeepsCredentialsMasked() = runDesktopComposeUiTest(width = 1100, height = 1100) {
         val events = mutableListOf<ServerIntent>()
         setContent { MaterialTheme { ServerScreen(ServerState(), events::add) } }
@@ -151,11 +167,12 @@ class ServerUiTest {
     @org.junit.Test(timeout = 30000) fun connectedScreenListsDevicesWithTheirStateAndRequests() = runDesktopComposeUiTest(width = 1100, height = 1100) {
         val events = mutableListOf<ServerIntent>()
         val account = LinkedAccount(ServerConnection("https://server.example"), "a", "Personal", "desktop", "Desktop")
-        val devices = listOf(PairedDevice("desktop", "Desktop", false), PairedDevice("laptop", "Laptop", false), PairedDevice("old", "Old laptop", true))
+        val devices = listOf(PairedDevice("desktop", "Desktop", false), PairedDevice("laptop", "Laptop", false, seenSecondsAgo = 5), PairedDevice("old", "Old laptop", true))
         val state = ServerState(ServerStatus(account, connected = true, devices = devices, requests = listOf(PairRequest("r", "Tablet"))))
         setContent { MaterialTheme { ServerScreen(state, events::add) } }
         onNodeWithText("Online").assertExists()
         onNodeWithText("2 paired").performScrollTo().assertIsDisplayed()
+        onNodeWithText("Online now").assertExists()
         onNodeWithText("This device").assertIsDisplayed()
         onNodeWithText("Revoked").assertIsDisplayed()
         onAllNodesWithText("Revoke")[2].assertIsNotEnabled()

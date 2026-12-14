@@ -190,6 +190,23 @@ fun TerminalsScreen(
                                 (viewing?.input == true && state.sharing.relay == RelayState.ONLINE),
                         ) { Text("Paste") }
                     }
+                    if (state.canShareWindow) {
+                        if (state.choosingWindow) {
+                            TextButton(onClick = { onIntent(TerminalsIntent.StopWindow) }) {
+                                Text(if (state.sharedWindow == null) "Cancel picker" else "Stop sharing ${state.sharedWindow}")
+                            }
+                        } else {
+                            TextButton(
+                                enabled = state.sharing.relay == RelayState.ONLINE,
+                                onClick = { onIntent(TerminalsIntent.ShareWindow) },
+                            ) { Text("Share app window…") }
+                        }
+                    }
+                    state.pane.inPane.filter { it.application }.forEach { app ->
+                        AppOutlinedButton(onClick = { onIntent(TerminalsIntent.DetachScreen(app.key)) }) {
+                            Text("Open ${app.title} · ${app.owner}")
+                        }
+                    }
                     TextButton(onClick = toggleTerminalFullscreen) {
                         Text(if (terminalFullscreen) "Exit fullscreen" else "Fullscreen")
                     }
@@ -198,7 +215,7 @@ fun TerminalsScreen(
                     FilterChip(
                         selected = state.pane.open,
                         onClick = { onIntent(TerminalsIntent.Pane(!state.pane.open)) },
-                        label = { Text("Emulator") },
+                        label = { Text(if (state.pane.items.any { it.application }) "Screens" else "Emulator") },
                         modifier =
                             Modifier.testTag("emulator-toggle").semantics {
                                 contentDescription = "Show an Android emulator of this computer beside the terminal"
@@ -300,10 +317,17 @@ fun TerminalsScreen(
             }
             // Shown whichever terminal is open and whether or not the pane is: somebody else
             // looking at this computer's emulator is never something to find out later.
-            if (state.pane.watched.isNotEmpty())
+            state.sharedWindow?.let { name ->
+                val viewers = state.pane.watched.filterKeys { it.startsWith("app-") }.values.flatten()
+                val access = if (state.windowControl) "Control allowed" else "View only"
+                val watching = if (viewers.isEmpty()) "No viewers" else "Watching · ${viewers.joinToString()}"
+                Text("Sharing $name · $access · $watching", color = MaterialTheme.colorScheme.primary)
+            }
+            val watchedEmulators = state.pane.watched.filterKeys { !it.startsWith("app-") }
+            if (watchedEmulators.isNotEmpty())
                 Text(
                     "An Android emulator of this computer is shown to " +
-                        state.pane.watched.values.flatten().distinct().joinToString() +
+                        watchedEmulators.values.flatten().distinct().joinToString() +
                         (if (state.pane.control) ", which can control it." else ", view only.") +
                         " Switch it off in Settings, Privacy.",
                     Modifier.testTag("emulator-watched").semantics { liveRegion = LiveRegionMode.Polite },

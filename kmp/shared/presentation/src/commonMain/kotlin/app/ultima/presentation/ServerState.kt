@@ -2,6 +2,13 @@ package app.ultima.presentation
 
 import app.ultima.domain.*
 
+enum class HostAction(val label: String) {
+    STATUS("Refresh status"), START("Start server"), STOP("Stop server"), RESTART("Restart server"),
+    LOGS("View logs"), BACKUP("Back up server"), ENABLE("Enable autostart"), DISABLE("Disable autostart"),
+}
+
+data class LocalServer(val running: Boolean, val database: String, val autoStart: Boolean, val version: String)
+
 data class ServerState(
     val status: ServerStatus = ServerStatus(),
     val busy: Boolean = false,
@@ -33,7 +40,19 @@ data class ServerState(
      * the user dismisses it, also over the next request, which would otherwise look like the last.
      */
     val joinWarning: String? = null,
+    val host: LocalServer? = null,
+    val hostMessage: String? = null,
+    val hostBusy: Boolean = false,
+    val refreshAvailable: Boolean = false,
 ) {
+    val connectionLabel: String get() = when {
+        status.locked || status.authorizationRequired -> "Authorization required"
+        status.reconnecting -> "Reconnecting"
+        status.connected -> "Connected"
+        status.account == null -> "Local workspace"
+        else -> "Offline"
+    }
+
     /** Without the connection link, which is as secret as the pairing code inside it. */
     override fun toString() =
         "ServerState(connected=${status.connected}, busy=$busy, link=${pairingLink != null}, waiting=$waitingApproval, join=${join?.stage})"
@@ -64,6 +83,8 @@ data class JoinView(
 )
 
 sealed interface ServerIntent {
+    data object PollServer : ServerIntent
+    data class ManageHost(val action: HostAction) : ServerIntent
     data class Pair(
         val connection: ServerConnection,
         val code: String,

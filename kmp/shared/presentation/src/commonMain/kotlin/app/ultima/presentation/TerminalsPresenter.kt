@@ -1,5 +1,6 @@
 package app.ultima.presentation
 
+import app.ultima.domain.ApplicationWindows
 import app.ultima.domain.DeviceScreen
 import app.ultima.domain.EmulatorWindowBounds
 import app.ultima.domain.DeviceScreenHost
@@ -55,7 +56,9 @@ data class PaneScreen(
     val owner: String? = null,
     /** Taps, swipes and keys are passed on. Always for this computer's own emulators. */
     val control: Boolean = true,
-)
+) {
+    val application: Boolean get() = owner != null && key.substringAfterLast(':').startsWith("app-")
+}
 
 /** The emulator pane beside the terminal (ADR-039). */
 data class EmulatorPaneState(
@@ -119,12 +122,18 @@ data class TerminalsState(
     /** The local log of typing from other devices, newest first, ready to show. */
     val audit: List<String> = emptyList(),
     val pane: EmulatorPaneState = EmulatorPaneState(),
+    val canShareWindow: Boolean = false,
+    val choosingWindow: Boolean = false,
+    val sharedWindow: String? = null,
+    val windowControl: Boolean = false,
 ) {
     val canStart
         get() = sessions.size < TERMINAL_SESSION_LIMIT
 }
 
 sealed interface TerminalsIntent {
+    data object ShareWindow : TerminalsIntent
+    data object StopWindow : TerminalsIntent
     data object New : TerminalsIntent
 
     data class Select(val id: String) : TerminalsIntent
@@ -217,11 +226,15 @@ class TerminalsPresenter(
     private val screenSettings: DeviceScreenSettings? = null,
     /** Shows this computer's emulators to other devices and theirs here; null where there is no server stream. */
     private val screenSharing: ScreenSharing? = null,
+    private val applications: ApplicationWindows? = null,
     private val display: (Long) -> String = { it.toString() },
 ) {
     private val mutable =
         MutableStateFlow(
-            TerminalsState(pane = EmulatorPaneState(offered = screens != null, sharing = screens != null && screenSharing != null))
+            TerminalsState(
+                pane = EmulatorPaneState(offered = screens != null, sharing = screens != null && screenSharing != null),
+                canShareWindow = applications != null && screenSharing != null,
+            )
         )
     val state = mutable.asStateFlow()
     private val gate = Mutex()
@@ -236,6 +249,17 @@ class TerminalsPresenter(
             }
         }
         if (sharing != null) launch { sharing.run() }
+        applications?.let { windows ->
+            launch {
+                try {
+                    windows.active.collect { app ->
+                        mutable.update { it.copy(sharedWindow = app?.screen?.title, windowControl = app?.control == true) }
+                    }
+                } finally {
+                    windows.stop()
+                }
+            }
+        }
         // Restore before collecting either list. Both may already be available when we subscribe.
         launch {
             if (screens != null) restorePane(screens)
@@ -477,8 +501,34 @@ class TerminalsPresenter(
         const val TOOLS_PATH_LIMIT = 1_000
     }
 
+    private val picker = Mutex()
+    private val pickerJob = MutableStateFlow<Job?>(null)
+
     suspend fun handle(intent: TerminalsIntent) {
         when (intent) {
+            TerminalsIntent.ShareWindow -> {
+                val windows = applications ?: return
+                if (screenSharing?.status?.value?.available != true || !picker.tryLock()) return
+                try {
+                    pickerJob.value = currentCoroutineContext().job
+                    mutable.update { it.copy(choosingWindow = true, error = null) }
+                    windows.choose()
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (_: Exception) {
+                    mutable.update { it.copy(error = "Window sharing stopped. Check X11 compositing, Python GTK, Wnck and GStreamer x264 on this PC.") }
+                } finally {
+                    pickerJob.value = null
+                    mutable.update { it.copy(choosingWindow = false) }
+                    picker.unlock()
+                }
+                return
+            }
+            TerminalsIntent.StopWindow -> {
+                pickerJob.value?.cancel()
+                applications?.stop()
+                return
+            }
             is TerminalsIntent.Pane -> {
                 if (screens != null)
                     mutable.update {
@@ -792,9 +842,9 @@ class TerminalsPresenter(
                 "${display(entry.startedAt)} – ${display(entry.endedAt)} · ${entry.deviceName ?: "A paired device"} typed " +
                     "${entry.bytes} ${if (entry.bytes == 1L) "byte" else "bytes"} in $title"
             TerminalAuditKind.SCREEN_WATCHED ->
-                "${display(entry.startedAt)} – ${display(entry.endedAt)} · ${entry.deviceName ?: "A paired device"} watched the emulator $title"
+                "${display(entry.startedAt)} – ${display(entry.endedAt)} · ${entry.deviceName ?: "A paired device"} watched $title"
             TerminalAuditKind.SCREEN_CONTROLLED ->
-                "${display(entry.startedAt)} – ${display(entry.endedAt)} · ${entry.deviceName ?: "A paired device"} controlled the emulator $title, " +
+                "${display(entry.startedAt)} – ${display(entry.endedAt)} · ${entry.deviceName ?: "A paired device"} controlled $title, " +
                     "${entry.bytes} ${if (entry.bytes == 1L) "touch or key" else "touches and keys"}"
         }
     }

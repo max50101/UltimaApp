@@ -155,3 +155,19 @@ If the restored backup is older than what a desktop last saw, open **Server** on
 - There is no automatic backup. Run section 7 on a schedule you choose.
 - `/health` reports that the process is up and the protocol version, not database health.
 - The containers have no restart policy. After a host reboot run `ultima up -d`.
+
+## Desktop host controls on Linux
+
+The LAN profile sets both services to `unless-stopped`. Enable Docker at boot and keep the configured LAN address available. An explicit stop keeps the server off across reboots. Starting the server again restores automatic restarts. The loopback development profile is unchanged. Updating a restart policy from the app affects the current containers. Recreating them reapplies the LAN profile.
+
+To enable **Settings → General → Manage server and devices** on the operator's PC, register the local deployment in a private file at `~/.config/ultima/lan-host` (mode 0600). Use exactly three lines.
+
+1. The HTTPS origin saved by the paired desktop, including the port.
+2. The verified leaf certificate SHA-256 fingerprint, lowercase hexadecimal without separators.
+3. The absolute Compose working directory ending in `/backend`.
+
+The app uses the local Docker socket and the default Compose names `backend-backend-1` and `backend-database-1`. It checks the service and working directory before targeting the inspected container IDs. No management API is exposed over the LAN. The operator must already have local Docker access. Recheck the registration after a certificate or address change. Remove the registration to hide controls. The log view only displays timestamps and event categories from recent output.
+
+The backup action stops a running backend, saves the three archives from section 7 under `~/Ultima-backups`, and attempts to restart it even if a copy fails. Incomplete directories start with `.partial-`. Keep the backups private and retain the passwords separately. Follow section 8 for restoration.
+
+Device activity is an estimate based on authenticated requests within 45 seconds. The server keeps a bounded in-memory list and forgets it on restart. The desktop checks the list every 15 seconds while the server screen is open. Activity does not grant remote access or indicate that a specific terminal is shared.

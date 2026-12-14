@@ -86,12 +86,14 @@ internal class DesktopSessionFactory : WorkspaceSessionFactory {
                 joining = sync,
                 discovery = discovery,
                 confirming = sync,
+                manageHost = LocalDockerServer()::manage,
             )
         val locked = queries.locked().executeAsOne() != 0L
         val terminalHost = PtyTerminalHost()
         val terminalAudit = SqlTerminalAudit(database, dispatcher)
         val screenHost = AdbScreenHost()
-        val screenSharing = DesktopScreenSharing(screenHost, sync, terminalAudit)
+        val applications = X11Applications.available()
+        val screenSharing = DesktopScreenSharing(screenHost, sync, terminalAudit, applications)
         val terminalSharing =
             DesktopTerminalSharing(
                 terminalHost,
@@ -120,6 +122,7 @@ internal class DesktopSessionFactory : WorkspaceSessionFactory {
                 screenHost,
                 SqlDeviceScreenSettings(database, dispatcher),
                 screenSharing,
+                applications,
                 calendar::display,
             ),
             terminalHost,

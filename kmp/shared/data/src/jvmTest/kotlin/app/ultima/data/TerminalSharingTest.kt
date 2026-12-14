@@ -497,6 +497,8 @@ class TerminalSharingTest {
                         val source = requireNotNull(first.sync.status().account)
                         val laptop = requireNotNull(second.sync.status().account)
 
+                        val seen = first.sync.devices().first.single { it.id == laptop.deviceId }.seenSecondsAgo
+                        assertTrue(assertNotNull(seen) >= 0)
                         val base = Host()
                         val launches = AtomicInteger()
                         val host = object : TerminalHost by base {
@@ -578,7 +580,12 @@ class TerminalSharingTest {
 
                         val emulators = Emulators()
                         val log = Log()
-                        val offering = DesktopScreenSharing(emulators, { first.sync.pairedDevices() }, log, devicesMillis = 200)
+                        val apps = object : ApplicationWindows {
+                            override val active = MutableStateFlow<WindowOffer?>(null)
+                            override suspend fun choose() = Unit
+                            override fun stop() { active.value = null }
+                        }
+                        val offering = DesktopScreenSharing(emulators, { first.sync.pairedDevices() }, log, devicesMillis = 200, applications = apps)
                         val watching = DesktopScreenSharing(Emulators(), { second.sync.pairedDevices() }, devicesMillis = 200)
                         val sender = DesktopTerminalSharing(Host(), first.sync, line, null, listOf(offering)) { 20 }
                         val receiver = DesktopTerminalSharing(Host(), second.sync, transport, null, listOf(watching)) { 20 }
@@ -719,6 +726,23 @@ class TerminalSharingTest {
                         withTimeout(15_000) { viewing.join() }
                         until("not recorded") { emulators.recording.get() == 0 }
                         until("not looked for") { emulators.lookers == 0 }
+
+                        // An explicit window share does not switch on emulator discovery or inherit control.
+                        val window = DeviceScreen("app-test", "Telegram", 800, 600, true)
+                        apps.active.value = WindowOffer(window, false, assertNotNull(emulators.io(emulators.screen.id)))
+                        until("window only") { watching.status.value.remote.singleOrNull()?.id == window.id }
+                        assertEquals(0, emulators.lookers)
+                        val appView = watching.view(watching.status.value.remote.single())
+                        val appJob = launch { appView.video.collect {} }
+                        until("window recording") { emulators.recording.get() == 1 }
+                        offering.allow(true, true)
+                        until("independent permissions") {
+                            val list = watching.status.value.remote
+                            list.size == 2 && list.single { it.id == window.id }.control.not() && list.single { it.id != window.id }.control
+                        }
+                        apps.stop()
+                        withTimeout(10_000) { appJob.join() }
+                        until("window removed") { watching.status.value.remote.singleOrNull()?.id == emulators.screen.id }
 
                         // Reconnecting offers the screen again only if the server still supports encryption.
                         offering.allow(offer = true, control = true)

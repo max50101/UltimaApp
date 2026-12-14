@@ -3,7 +3,10 @@
 #   docker compose -f backend/compose.yaml -f backend/compose.lan.yaml ...
 # Setup, fingerprint, backup and restore steps are in backend/OPERATIONS.md.
 services:
+  database:
+    restart: unless-stopped
   backend:
+    restart: unless-stopped
     environment:
       ULTIMA_TLS_KEYSTORE: /run/ultima/tls/server.p12
       ULTIMA_TLS_PASSWORD: ${ULTIMA_TLS_PASSWORD:?Set ULTIMA_TLS_PASSWORD}

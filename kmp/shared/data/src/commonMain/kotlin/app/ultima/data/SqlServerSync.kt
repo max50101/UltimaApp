@@ -90,8 +90,14 @@ class SqlServerSync(
     private var token: String?
         get() = currentToken.value
         set(value) {
+            retryLogin = false
+            syncFailed = false
+            needsAuthorization = false
             currentToken.value = value
         }
+    private var retryLogin = false
+    private var syncFailed = false
+    private var needsAuthorization = false
     private var grant: Pair<ServerConnection, JoinReply>? = null
     /** From the server's identity answer; shown only while connected. */
     private var accountNumber: AccountId? = null
@@ -275,18 +281,46 @@ class SqlServerSync(
                 workspaceVersion = workspaceVersion,
                 time = binding?.let { timeSync?.cached(it.deviceId) },
                 message = message,
+                reconnecting = retryLogin || syncFailed,
+                authorizationRequired = needsAuthorization,
+                autoConnect = q.binding().executeAsOneOrNull()?.auto_connect == 1L,
                 // Kept with the link, so an offline workspace can ask to sign in again (ADR-034).
                 accountNumber = q.binding().executeAsOneOrNull()?.account_number?.let(::number),
             )
         }
     }
 
-    override suspend fun reconnect() = gate.withLock {
+    override suspend fun reconnect() = gate.withLock { restoreLogin() }
+
+    private suspend fun restoreLogin() {
+        retryLogin = false
         val account =
             db { if (q.binding().executeAsOneOrNull()?.auto_connect == 1L) binding() else null }
-                ?: return@withLock
-        val stored = credentials.read(key(account)) ?: return@withLock
-        verify(account, stored)
+                ?: return
+        if (token != null || grant != null) return
+        val stored = credentials.read(key(account))
+        if (stored == null) {
+            needsAuthorization = true
+            message = "Unlock the OS keychain and retry. If the saved credential was removed, pair again."
+            return
+        }
+        needsAuthorization = false
+        try {
+            verify(account, stored)
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (failure: Exception) {
+            if (failure is TransportFailure && failure.status == 401) {
+                needsAuthorization = true
+                message = "Device authorization expired or was revoked. Pair again."
+            } else if (failure is SyncFailure) {
+                message = failure.message ?: "Server identity could not be verified."
+            } else {
+                retryLogin = true
+                message = "Cannot reach the saved server. Retrying automatically."
+            }
+            throw failure
+        }
         token = stored
         message = "Connected. Account tasks, time and reminders synchronize when connected."
         publishDeviceKeys(account, stored, admitted = false, persist = true)
@@ -499,6 +533,7 @@ class SqlServerSync(
     }
 
     override suspend fun synchronize() = gate.withLock {
+        if (retryLogin) restoreLogin()
         val account = db { binding() } ?: return@withLock
         val credential = token ?: return@withLock
         try {
@@ -556,9 +591,14 @@ class SqlServerSync(
             }
             // While two devices are confirming each other, the other one's part is looked for.
             if (deviceTrust?.waiting() == true) refreshTrust(account, credential)
-        } catch (failure: TransportFailure) {
-            if (failure.status == 401) {
+            syncFailed = false
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (failure: Exception) {
+            syncFailed = true
+            if (failure is TransportFailure && failure.status == 401) {
                 token = null
+                needsAuthorization = true
                 message =
                     "Device credential was revoked or expired. Local work is preserved; re-pair to continue."
             }
@@ -662,7 +702,11 @@ class SqlServerSync(
         // Removed here is removed for good on this device, whatever the server shows later:
         // its keys are never accepted again and its signatures no longer count (ADR-042).
         if (id != a.deviceId) deviceTrust?.remove(a, id)
-        if (id == a.deviceId) token = null
+        if (id == a.deviceId) {
+            token = null
+            needsAuthorization = true
+            message = "Access revoked. Pair again to resume synchronization."
+        }
     }
 
     override suspend fun devices(): Pair<List<PairedDevice>, List<PairRequest>> = gate.withLock {
@@ -672,7 +716,7 @@ class SqlServerSync(
         refreshTrust(a, t)
         val listed = transport.devices(a.connection, t)
         val requests = transport.pending(a.connection, t).map { PairRequest(it.id, it.deviceName) }
-        listed.map { PairedDevice(it.id, it.name, it.revoked, deviceTrust?.trustOf(it.id) ?: KeyTrust.UNCONFIRMED) } to requests
+        listed.map { PairedDevice(it.id, it.name, it.revoked, deviceTrust?.trustOf(it.id) ?: KeyTrust.UNCONFIRMED, it.seenSecondsAgo) } to requests
     }
 
     override suspend fun newLinkSecret(): String? = gate.withLock {

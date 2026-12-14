@@ -247,3 +247,13 @@ interface ScreenSharing {
     fun view(remote: RemoteScreen): DeviceScreenIo
 }
 
+
+/** A single PC-approved window for this session. Its opaque ID is never reused. */
+data class WindowOffer(val screen: DeviceScreen, val control: Boolean, val io: DeviceScreenIo)
+
+interface ApplicationWindows {
+    val active: StateFlow<WindowOffer?>
+    /** Returns when the picker or its sharing session closes. */
+    suspend fun choose()
+    fun stop()
+}

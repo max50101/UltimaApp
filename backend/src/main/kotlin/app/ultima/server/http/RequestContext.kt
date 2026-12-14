@@ -14,12 +14,25 @@ import kotlinx.coroutines.withContext
 
 /** The HTTP adapter owns blocking dispatch, bearer parsing and bounded JSON ingestion. */
 internal class RequestContext(private val authenticator: DeviceAuthenticator) {
+    // Only successful authentication counts. Retain neither tokens nor persistent activity history.
+    private val seen = linkedMapOf<String, Long>()
+
+    private fun record(id: String) = synchronized(seen) {
+        seen.remove(id)
+        seen[id] = System.nanoTime()
+        if (seen.size > 8192) seen.remove(seen.keys.first())
+    }
+
+    fun ageSeconds(id: String): Long? = synchronized(seen) {
+        seen[id]?.let { (System.nanoTime() - it) / 1_000_000_000L }
+    }
+
     suspend fun principal(call: ApplicationCall): Principal = blocking {
         val header = call.request.headers[HttpHeaders.Authorization].orEmpty()
         if (!header.startsWith("Bearer ")) {
             throw ApiFailure(401, "unauthorized", "Device credentials are required.")
         }
-        authenticator.authenticate(header.removePrefix("Bearer "))
+        authenticator.authenticate(header.removePrefix("Bearer ")).also { record(it.deviceId.toString()) }
     }
 }
 
