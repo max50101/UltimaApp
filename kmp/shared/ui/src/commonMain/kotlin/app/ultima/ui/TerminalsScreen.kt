@@ -153,7 +153,7 @@ fun TerminalsScreen(
                 mutableStateOf(!embedded && !compact && !terminalFullscreen)
             }
             val canExpand = maxWidth >= 760.dp
-            val tiled = state.pane.tiles.isNotEmpty()
+            val tiled = state.pane.open && state.pane.tiled
             var devicesExpanded by remember(terminalFullscreen) { mutableStateOf(!terminalFullscreen) }
             val sidebar = canExpand && if (tiled) devicesExpanded else expanded
             Row(Modifier.fillMaxSize()) {
@@ -171,9 +171,14 @@ fun TerminalsScreen(
                             }) { Text("Sidebar") }
                         }
                         WorkspaceIcon(WorkspaceDestination.SERVER, ShellAccent)
-                        val host = if (tiled) state.pane.tiles.map { it.owner ?: "This computer" }.distinct()
-                            .singleOrNull() ?: "Multiple devices" else viewing?.sourceName ?: "This computer"
-                        Text(host, Modifier.weight(1f).padding(horizontal = 10.dp),
+                        val hosts = state.pane.tiles.map { it.owner ?: "This computer" }.distinct()
+                        val host = when {
+                            tiled && state.pane.catalog != null -> state.sharing.emulatorHosts[state.pane.catalog?.hostId] ?: "This computer"
+                            tiled && hosts.size > 1 -> "Multiple devices"
+                            tiled && hosts.isNotEmpty() -> hosts.first()
+                            else -> viewing?.sourceName ?: "This computer"
+                        }
+                        Text(if (tiled && !compact) "$host   /   Emulators" else host, Modifier.weight(1f).padding(horizontal = 10.dp),
                             style = MaterialTheme.typography.titleMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
                         if (!compact) {
                             if (state.canShareWindow || state.pane.items.any { it.application })
@@ -184,7 +189,10 @@ fun TerminalsScreen(
                                 }
                         }
                         if (state.pane.offered) TextButton(
-                            onClick = { onIntent(TerminalsIntent.Pane(!state.pane.open)) },
+                            onClick = {
+                                if (state.pane.open) onIntent(TerminalsIntent.Pane(false))
+                                else onIntent(TerminalsIntent.TileScreens(true))
+                            },
                             modifier = Modifier.testTag("emulator-toggle"),
                             shape = RoundedCornerShape(9.dp),
                             colors = ButtonDefaults.textButtonColors(
@@ -200,7 +208,14 @@ fun TerminalsScreen(
                             Spacer(Modifier.width(6.dp))
                             Text("Files")
                         }
-                        if (state.pane.open && state.pane.inPane.any { !it.application })
+                        if (tiled && state.pane.tiles.isNotEmpty() && state.pane.catalog == null) {
+                            IconButton(onClick = {
+                                onIntent(TerminalsIntent.ListAvds(viewing?.sourceDeviceId?.takeIf { it in state.sharing.emulatorHosts }))
+                            }, modifier = Modifier.semantics { contentDescription = "Saved devices" }) {
+                                Text("+", fontSize = 24.sp, color = ShellAccent)
+                            }
+                        }
+                        if (state.pane.open)
                             TextButton(onClick = { onIntent(TerminalsIntent.TileScreens(!tiled)) }) {
                                 Text(if (tiled) "Split" else "Device view")
                             }
@@ -484,7 +499,32 @@ fun TerminalsScreen(
                     }
                     // Keep the Swing terminal in the same composition slot. Reparenting it between
                     // different split layouts can leave the native view at its old size on macOS.
-                    if (tiled) EmulatorTiles(state.pane, onIntent, emulatorPicture, Modifier.fillMaxWidth().weight(1f))
+                    if (tiled) {
+                        val pane = state.pane
+                        val area = Modifier.fillMaxWidth().weight(1f)
+                        if (pane.tiles.isNotEmpty() && pane.catalog == null) {
+                            EmulatorTiles(pane, onIntent, emulatorPicture, area)
+                        } else {
+                            Box(area.padding(20.dp), contentAlignment = Alignment.TopCenter) {
+                                val catalog = pane.catalog
+                                if (catalog != null) {
+                                    Surface(Modifier.widthIn(max = 620.dp), shape = RoundedCornerShape(18.dp), color = ShellBar) {
+                                        Box(Modifier.padding(20.dp)) {
+                                            SavedEmulators(catalog, state.sharing.emulatorHosts, pane.tiles.isNotEmpty(), onIntent)
+                                        }
+                                    }
+                                } else if (pane.looking || pane.tools == null) {
+                                    Text("Looking for Android emulators…", color = ShellMuted)
+                                } else {
+                                    val preferred = viewing?.sourceDeviceId?.takeIf { it in state.sharing.emulatorHosts }
+                                    LaunchedEffect(preferred) { onIntent(TerminalsIntent.ListAvds(preferred)) }
+                                    TextButton(onClick = { onIntent(TerminalsIntent.ListAvds(preferred)) }) {
+                                        Text("Saved devices")
+                                    }
+                                }
+                            }
+                        }
+                    }
                     else BoxWithConstraints(Modifier.fillMaxWidth().weight(1f)) {
                         val narrow = state.pane.open && maxWidth < 620.dp
                         val split = state.pane.open && !narrow
@@ -530,12 +570,12 @@ fun TerminalsScreen(
                             }
                         }
                     }
-                    Row(Modifier.fillMaxWidth().background(ShellBar).padding(horizontal = 14.dp, vertical = 7.dp),
+                    if (!tiled) Row(Modifier.fillMaxWidth().background(ShellBar).padding(horizontal = 14.dp, vertical = 7.dp),
                         verticalAlignment = Alignment.CenterVertically) {
                         Box(Modifier.weight(1f)) { TerminalStatusLine(state, current, onIntent) }
                         val cols = viewing?.cols ?: current?.cols
                         val rows = viewing?.rows ?: current?.rows
-                        if (!tiled && cols != null && !compact) Text("$cols × $rows    ·    ${state.preferences.fontSize} pt", color = ShellMuted, fontSize = 13.sp)
+                        if (cols != null && !compact) Text("$cols × $rows    ·    ${state.preferences.fontSize} pt", color = ShellMuted, fontSize = 13.sp)
                     }
                 }
             }

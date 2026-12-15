@@ -741,8 +741,8 @@ class TerminalsPresenter(
             is TerminalsIntent.TileScreens -> {
                 mutable.update { state ->
                     val pane = state.pane
-                    val enabled = intent.enabled && pane.open && pane.inPane.any { !it.application }
-                    state.copy(pane = pane.copy(tiled = enabled))
+                    if (intent.enabled && screens == null) return@update state
+                    state.copy(pane = pane.copy(open = pane.open || intent.enabled, tiled = intent.enabled))
                 }
                 return
             }

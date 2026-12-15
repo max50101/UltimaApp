@@ -530,7 +530,7 @@ class TerminalsScreenTest {
             val events = mutableListOf<TerminalsIntent>()
             val state = TerminalsState(
                 sharing = TerminalSharingStatus(emulatorHosts = mapOf("pc" to "Workstation")),
-                pane = pane().copy(catalog = AvdCatalog("pc", listOf("Pixel_9"))),
+                pane = pane().copy(tiled = true, catalog = AvdCatalog("pc", listOf("Pixel_9"))),
             )
             setContent { TerminalsScreen(state, { events += it }, { _, _ -> }) }
             onNodeWithText("Run on Workstation", substring = true).assertExists()
@@ -545,6 +545,9 @@ class TerminalsScreenTest {
     fun tiledEmulatorsUseIndependentInputAndReturnToSplit() =
         runDesktopComposeUiTest(width = 1400, height = 900) {
             var state by mutableStateOf(TerminalsState(sessions(1), "t1",
+                canShareWindow = true, filesAvailable = true,
+                sharing = TerminalSharingStatus(relay = RelayState.ONLINE,
+                    remote = listOf(RemoteTerminal("mac", "MacBook Air", "one", "Build", 80, 24))),
                 pane = pane(pixel, DeviceScreen("emulator-5556", "Tablet", 1080, 2400, true))))
             val events = mutableListOf<TerminalsIntent>()
             setContent {
@@ -572,6 +575,8 @@ class TerminalsScreenTest {
             assertTrue(first.right <= second.left)
             onAllNodesWithText("Home")[1].performClick()
             assertEquals(TerminalsIntent.ScreenEvent(ScreenInput.Key(ScreenKey.HOME), "emulator-5556"), events.last())
+            onNodeWithContentDescription("Saved devices").performClick()
+            assertEquals(TerminalsIntent.ListAvds(null), events.last())
             onNodeWithText("Split").performClick()
             onNodeWithText("Live shell").assertIsDisplayed()
         }
@@ -598,7 +603,7 @@ class TerminalsScreenTest {
             // Closed: only the switch is there.
             onNodeWithTag("emulator-pane").assertDoesNotExist()
             onNodeWithTag("emulator-toggle").performClick()
-            assertEquals(TerminalsIntent.Pane(true), events.single())
+            assertEquals(TerminalsIntent.TileScreens(true), events.single())
 
             state = state.copy(pane = pane(pixel, DeviceScreen("emulator-5556", "Tablet", 2000, 1000, true)))
             waitForIdle()

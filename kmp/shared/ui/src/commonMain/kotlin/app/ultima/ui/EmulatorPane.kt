@@ -284,6 +284,7 @@ internal fun EmulatorScreen(
     onEvent: (ScreenInput) -> Unit,
     picture: EmulatorPicture,
     modifier: Modifier,
+    framed: Boolean = false,
 ) {
     // The shape of the latest picture; the listed size stands in until one has arrived.
     var shape by remember(screen.key) { mutableStateOf(screen.width to screen.height) }
@@ -292,17 +293,19 @@ internal fun EmulatorScreen(
     val send by rememberUpdatedState(onEvent)
     val focus = remember { FocusRequester() }
     var focused by remember { mutableStateOf(false) }
-    val frame = RoundedCornerShape(if (screen.application) 5.dp else 18.dp)
+    val frame = RoundedCornerShape(if (screen.application) 5.dp else if (framed) 32.dp else 18.dp)
     Box(modifier, contentAlignment = Alignment.Center) {
         Box(
             Modifier.aspectRatio(shape.first.coerceAtLeast(1).toFloat() / shape.second.coerceAtLeast(1))
                 .border(
-                    2.dp,
-                    if (focused) ShellAccent else MaterialTheme.colorScheme.outlineVariant,
+                    if (framed && !focused) 1.dp else 2.dp,
+                    if (focused) ShellAccent else if (framed) ShellMuted else MaterialTheme.colorScheme.outlineVariant,
                     frame,
                 )
                 .clip(frame)
-                .padding(2.dp)
+                .background(Color.Black)
+                .padding(if (framed) 6.dp else 2.dp)
+                .clip(if (framed) RoundedCornerShape(26.dp) else frame)
                 .background(Color.Black)
                 .testTag("emulator-screen")
                 .semantics {
@@ -437,7 +440,7 @@ internal fun keyInput(key: Key, codePoint: Int, modified: Boolean): ScreenInput?
 }
 
 @Composable
-private fun SavedEmulators(
+internal fun SavedEmulators(
     catalog: AvdCatalog,
     hosts: Map<String, String>,
     canReturn: Boolean,

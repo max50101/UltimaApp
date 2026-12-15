@@ -787,10 +787,9 @@ class TerminalsPresenterTest {
         assertEquals(0, screens.toolChecks)
         assertTrue(presenter.state.value.pane.screens.isEmpty())
 
-        presenter.handle(TerminalsIntent.Pane(true))
-        val open = withTimeout(5_000) { presenter.state.first { it.pane.screens.size == 2 } }.pane
-        assertTrue(open.tiles.isEmpty())
         presenter.handle(TerminalsIntent.TileScreens(true))
+        val open = withTimeout(5_000) { presenter.state.first { it.pane.screens.size == 2 } }.pane
+        assertTrue(open.open && open.tiled)
         assertEquals(listOf("emulator-5554", "emulator-5556"), presenter.state.value.pane.tiles.map { it.key })
         assertEquals("emulator-5554", open.selected)
         assertEquals(true, open.tools?.available)

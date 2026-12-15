@@ -1,5 +1,6 @@
 package app.ultima.ui
 
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
@@ -64,27 +65,47 @@ internal fun TerminalSidebar(
     state: TerminalsState, onIntent: (TerminalsIntent) -> Unit, start: (RemoteStarter) -> Unit,
     raise: (String) -> Unit, collapse: () -> Unit,
 ) {
-    Column(Modifier.width(242.dp).fillMaxHeight().background(Color(0xFF242C3D))
+    Column(Modifier.width(if (state.pane.tiled) 264.dp else 242.dp).fillMaxHeight().background(Color(0xFF242C3D))
         .padding(12.dp).testTag("terminal-sidebar")) {
         Row(verticalAlignment = Alignment.CenterVertically) {
             Spacer(Modifier.weight(1f))
-            TextButton(onClick = collapse) { Text("Hide sidebar") }
+            IconButton(onClick = collapse, modifier = Modifier.semantics { contentDescription = "Hide sidebar" }) {
+                Canvas(Modifier.size(21.dp, 15.dp)) {
+                    drawRoundRect(ShellMuted, cornerRadius = androidx.compose.ui.geometry.CornerRadius(3.dp.toPx()),
+                        style = androidx.compose.ui.graphics.drawscope.Stroke(1.5.dp.toPx()))
+                    drawLine(ShellMuted, center.copy(x = size.width / 3, y = 0f),
+                        center.copy(x = size.width / 3, y = size.height), 1.5.dp.toPx())
+                }
+            }
         }
-        Text("Terminals", Modifier.padding(12.dp), style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.Bold)
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Text("Terminals", Modifier.weight(1f).padding(12.dp), style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.Bold)
+            if (state.pane.tiled) IconButton(onClick = { onIntent(TerminalsIntent.New) },
+                enabled = !state.busy && state.canStart, modifier = Modifier.semantics { contentDescription = "New terminal" }) {
+                Text("+", fontSize = 26.sp, color = ShellAccent)
+            }
+        }
         Column(Modifier.weight(1f).verticalScroll(rememberScrollState())) {
             Section("This computer")
             state.sessions.forEachIndexed { index, session ->
-                SideEntry("${index + 1}   ${session.title}", state.viewing == null && state.selected == session.id,
+                SideEntry("${index + 1}   ${session.title}", !state.pane.tiled && state.viewing == null && state.selected == session.id,
                     { onIntent(TerminalsIntent.Select(session.id)) })
             }
-            TextButton(onClick = { onIntent(TerminalsIntent.New) }, enabled = !state.busy && state.canStart) {
+            if (!state.pane.tiled) TextButton(onClick = { onIntent(TerminalsIntent.New) }, enabled = !state.busy && state.canStart) {
                 Text("New terminal")
             }
             if (state.sharing.remote.isNotEmpty() || state.sharing.starters.isNotEmpty()) Section("Remote devices")
             state.sharing.remote.groupBy { it.sourceDeviceId }.forEach { (id, sessions) ->
-                Text(sessions.first().sourceName, Modifier.padding(10.dp), fontWeight = FontWeight.SemiBold)
+                val activeHost = state.pane.tiles.any { it.key.startsWith("remote:$id:") }
+                Row(Modifier.fillMaxWidth().background(if (activeHost) selection else Color.Transparent, RoundedCornerShape(9.dp))
+                    .padding(10.dp), verticalAlignment = Alignment.CenterVertically) {
+                    WorkspaceIcon(WorkspaceDestination.SERVER, ShellAccent)
+                    Text(sessions.first().sourceName, Modifier.weight(1f).padding(horizontal = 10.dp),
+                        fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    if (state.sharing.relay == RelayState.ONLINE) Box(Modifier.size(8.dp).background(Color(0xFF18CA99), RoundedCornerShape(4.dp)))
+                }
                 sessions.forEach { session ->
-                    SideEntry(session.title, state.viewing?.let { it.sourceDeviceId == id && it.id == session.id } == true,
+                    SideEntry(session.title, !state.pane.tiled && state.viewing?.let { it.sourceDeviceId == id && it.id == session.id } == true,
                         { onIntent(TerminalsIntent.View(id, session.id)) }, Modifier.padding(start = 8.dp))
                 }
             }
@@ -97,7 +118,7 @@ internal fun TerminalSidebar(
             val detached = pane.windows.mapNotNull { key -> pane.items.find { it.key == key } }
             if (detached.isNotEmpty() || pane.tiles.isNotEmpty()) Section("Open windows")
             pane.tiles.forEach { screen ->
-                SideEntry(screen.title, true, { onIntent(TerminalsIntent.ChooseScreen(screen.key)) },
+                SideEntry(screen.title.replace('_', ' '), true, { onIntent(TerminalsIntent.ChooseScreen(screen.key)) },
                     Modifier.padding(vertical = 2.dp), device = true)
             }
             detached.forEachIndexed { index, screen ->
@@ -120,11 +141,11 @@ internal fun EmulatorTiles(pane: EmulatorPaneState, send: (TerminalsIntent) -> U
                 if (index > 0) VerticalDivider()
                 key(screen.key) {
                     val input = { event: ScreenInput -> send(TerminalsIntent.ScreenEvent(event, screen.key)) }
-                    Column(Modifier.width(width).fillMaxHeight().padding(12.dp)) {
+                    Column(Modifier.width(width).fillMaxHeight().padding(horizontal = 18.dp, vertical = 20.dp)) {
                         Row(verticalAlignment = Alignment.CenterVertically) {
                             DeviceGlyph()
                             Column(Modifier.weight(1f)) {
-                                Text(screen.title, fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                Text(screen.title.replace('_', ' '), fontSize = 18.sp, fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis)
                                 Text("${screen.owner ?: "This computer"} · ${screen.key.substringAfterLast(':')}",
                                     color = ShellMuted, fontSize = 13.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
                             }
@@ -155,7 +176,7 @@ internal fun EmulatorTiles(pane: EmulatorPaneState, send: (TerminalsIntent) -> U
                             }
                         }
                         if (!screen.control) Text("View only", color = ShellMuted, fontSize = 13.sp)
-                        EmulatorScreen(screen, input, picture, Modifier.fillMaxWidth().weight(1f).padding(vertical = 12.dp))
+                        EmulatorScreen(screen, input, picture, Modifier.fillMaxWidth().weight(1f).padding(vertical = 18.dp), framed = true)
                         DeviceNavigation(screen, input)
                         Spacer(Modifier.height(12.dp))
                     }
