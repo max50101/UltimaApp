@@ -216,52 +216,183 @@ static void start(void) {
     [NSTimer scheduledTimerWithTimeInterval:0.125 repeats:YES block:^(NSTimer *timer) { capture(); }];
 }
 
+// Keep the native window reference with the row through filtering and selection.
+@interface WindowList : NSObject <NSTableViewDataSource, NSTableViewDelegate, NSSearchFieldDelegate>
+@property(nonatomic, strong) NSArray *items;
+@property(nonatomic, strong) NSArray *rows;
+@property(nonatomic, strong) NSTableView *table;
+@property(nonatomic, strong) NSButton *accept;
+@property(nonatomic, strong) NSButton *allow;
+@end
+
+@implementation WindowList
+- (NSString *)label:(id)item {
+    if ([item isKindOfClass:NSString.class]) return item;
+    if ([item isKindOfClass:NSRunningApplication.class])
+        return [NSString stringWithFormat:@"Show %@…", [item localizedName]];
+    SCWindow *candidate = item;
+    return [NSString stringWithFormat:@"%@   —   %@", candidate.owningApplication.applicationName,
+            candidate.title.length ? candidate.title : @"Untitled window"];
+}
+- (NSInteger)numberOfRowsInTableView:(NSTableView *)tableView { return self.rows.count; }
+- (BOOL)tableView:(NSTableView *)tableView isGroupRow:(NSInteger)row {
+    return [self.rows[row] isKindOfClass:NSString.class];
+}
+- (BOOL)tableView:(NSTableView *)tableView shouldSelectRow:(NSInteger)row {
+    return ![self.rows[row] isKindOfClass:NSString.class];
+}
+- (NSView *)tableView:(NSTableView *)tableView viewForTableColumn:(NSTableColumn *)column row:(NSInteger)row {
+    id item = self.rows[row];
+    NSTextField *label = [NSTextField labelWithString:[self label:item]];
+    label.lineBreakMode = NSLineBreakByTruncatingTail;
+    if ([item isKindOfClass:NSString.class]) label.textColor = NSColor.secondaryLabelColor;
+    else if ([item isKindOfClass:NSRunningApplication.class]) label.textColor = NSColor.linkColor;
+    return label;
+}
+- (id)selection {
+    NSInteger row = self.table.selectedRow;
+    return row >= 0 && row < (NSInteger)self.rows.count ? self.rows[row] : nil;
+}
+- (void)tableViewSelectionDidChange:(NSNotification *)note {
+    id item = [self selection];
+    BOOL share = [item isKindOfClass:SCWindow.class];
+    self.accept.enabled = share || [item isKindOfClass:NSRunningApplication.class];
+    self.accept.title = share ? @"Share window" : @"Show app";
+    self.allow.enabled = share;
+    self.allow.state = NSControlStateValueOff;
+}
+- (void)filter:(NSString *)query {
+    [self.table deselectAll:nil];
+    NSMutableArray *result = [NSMutableArray array];
+    for (Class kind in @[SCWindow.class, NSRunningApplication.class]) {
+        BOOL first = YES;
+        for (id item in self.items) {
+            if (![item isKindOfClass:kind] || (query.length && ![[self label:item] localizedCaseInsensitiveContainsString:query])) continue;
+            if (first) [result addObject:kind == SCWindow.class ? @"Visible windows" : @"Running in the background"];
+            [result addObject:item];
+            first = NO;
+        }
+    }
+    self.rows = result.count ? result : @[@"No matching windows. Restore the app and refresh."];
+    [self.table reloadData];
+    [self tableViewSelectionDidChange:nil];
+}
+- (void)controlTextDidChange:(NSNotification *)note { [self filter:[note.object stringValue]]; }
+@end
+
+static void selectWindow(int retries);
+
+static void refreshLater(void) {
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC), dispatch_get_main_queue(),
+                   ^{ selectWindow(0); });
+}
+
+// Bringing an app forward never consents to sharing an arbitrary window of that app.
+static void reveal(NSRunningApplication *app) {
+    if (!app || app.terminated) { refreshLater(); return; }
+    [app unhide];
+    [app activateWithOptions:0];
+    if (app.bundleURL) {
+        [NSWorkspace.sharedWorkspace openApplicationAtURL:app.bundleURL
+            configuration:[NSWorkspaceOpenConfiguration configuration]
+            completionHandler:^(NSRunningApplication *opened, NSError *error) { refreshLater(); }];
+    } else refreshLater();
+}
+
 static void selectWindow(int retries) {
-    [SCShareableContent getShareableContentExcludingDesktopWindows:YES onScreenWindowsOnly:YES
+    [SCShareableContent getShareableContentExcludingDesktopWindows:YES onScreenWindowsOnly:NO
         completionHandler:^(SCShareableContent *content, NSError *error) {
         dispatch_async(dispatch_get_main_queue(), ^{
             if (error) fail(@"Allow Screen Recording for Ultima in Privacy & Security and reopen the app.");
+            NSMutableDictionary<NSNumber *, SCWindow *> *candidates = [NSMutableDictionary dictionary];
             NSMutableArray<SCWindow *> *choices = [NSMutableArray array];
             for (SCWindow *item in content.windows) {
                 if (!item.owningApplication || item.windowLayer != 0 || item.frame.size.width < 100 ||
                     item.frame.size.height < 80 || item.owningApplication.processID == getpid()) continue;
                 if (requested && ![bundleIDs containsObject:item.owningApplication.bundleIdentifier]) continue;
+                candidates[@(item.windowID)] = item;
+            }
+            // Use the same visibility and ownership checks as capture, in front-to-back order.
+            NSArray *ordered = CFBridgingRelease(CGWindowListCopyWindowInfo(
+                kCGWindowListOptionOnScreenOnly | kCGWindowListExcludeDesktopElements, kCGNullWindowID));
+            for (NSDictionary *row in ordered) {
+                NSNumber *number = row[(__bridge NSString *)kCGWindowNumber];
+                SCWindow *item = candidates[number];
+                if (!item || item.owningApplication.processID != [row[(__bridge NSString *)kCGWindowOwnerPID] intValue]) continue;
                 [choices addObject:item];
+                [candidates removeObjectForKey:number];
             }
             if (requested) {
-                NSArray *ordered = CFBridgingRelease(CGWindowListCopyWindowInfo(
-                    kCGWindowListOptionOnScreenOnly | kCGWindowListExcludeDesktopElements, kCGNullWindowID));
-                for (NSDictionary *row in ordered) {
-                    for (SCWindow *item in choices) {
-                        if (item.windowID == [row[(__bridge NSString *)kCGWindowNumber] unsignedIntValue]) {
-                            window = item;
-                            start();
-                            return;
-                        }
-                    }
+                if (choices.count) {
+                    window = choices.firstObject;
+                    start();
+                    return;
                 }
                 if (!retries) exit(1);
                 dispatch_after(dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC / 2), dispatch_get_main_queue(),
                                ^{ selectWindow(retries - 1); });
                 return;
             }
-            if (!choices.count) fail(@"Open a visible application window and try again.");
+
+            // Other Spaces, minimized windows and menu-bar apps may be absent from the on-screen list.
+            NSMutableArray<NSRunningApplication *> *hidden = [NSMutableArray array];
+            for (NSRunningApplication *app in NSWorkspace.sharedWorkspace.runningApplications) {
+                if (!app.localizedName.length || app.processIdentifier == getppid() ||
+                    app.processIdentifier == getpid()) continue;
+                BOOL offscreen = NO;
+                for (SCWindow *item in candidates.allValues)
+                    if (item.owningApplication.processID == app.processIdentifier) { offscreen = YES; break; }
+                if (!offscreen && app.activationPolicy != NSApplicationActivationPolicyRegular) continue;
+                BOOL visible = NO;
+                for (SCWindow *item in choices)
+                    if (item.owningApplication.processID == app.processIdentifier) { visible = YES; break; }
+                if (!visible) [hidden addObject:app];
+            }
             NSAlert *picker = [NSAlert new];
             picker.messageText = @"Share one Mac window";
-            picker.informativeText = @"All confirmed devices can see this window, including changes of tabs or chats. Control permits clicks and typing while this window is frontmost.";
-            NSPopUpButton *menu = [[NSPopUpButton alloc] initWithFrame:NSMakeRect(0,0,440,28) pullsDown:NO];
-            for (SCWindow *item in choices)
-                [menu addItemWithTitle:[NSString stringWithFormat:@"%ld. %@ — %@", (long)menu.numberOfItems+1,
-                    item.owningApplication.applicationName, item.title ?: @""]];
-            picker.accessoryView = menu;
-            [picker addButtonWithTitle:@"View only"];
-            [picker addButtonWithTitle:@"Allow control"];
+            picker.informativeText = @"Choose a window to share with all confirmed devices. A Show entry only brings the app forward and refreshes this list. Restore minimized windows first.";
+            WindowList *list = [WindowList new];
+            list.items = [choices arrayByAddingObjectsFromArray:hidden];
+            NSView *box = [[NSView alloc] initWithFrame:NSMakeRect(0,0,490,336)];
+            NSSearchField *search = [[NSSearchField alloc] initWithFrame:NSMakeRect(0,304,490,28)];
+            search.placeholderString = @"Search apps and windows";
+            search.delegate = list;
+            [box addSubview:search];
+            NSScrollView *scroll = [[NSScrollView alloc] initWithFrame:NSMakeRect(0,36,490,258)];
+            scroll.hasVerticalScroller = YES;
+            list.table = [[NSTableView alloc] initWithFrame:scroll.bounds];
+            NSTableColumn *column = [[NSTableColumn alloc] initWithIdentifier:@"Window"];
+            column.width = 462;
+            [list.table addTableColumn:column];
+            list.table.headerView = nil;
+            list.table.rowHeight = 32;
+            list.table.delegate = list;
+            list.table.dataSource = list;
+            scroll.documentView = list.table;
+            [box addSubview:scroll];
+            NSButton *allow = [NSButton checkboxWithTitle:@"Allow clicks and typing while frontmost" target:nil action:nil];
+            [allow sizeToFit];
+            [box addSubview:allow];
+            picker.accessoryView = box;
+            list.allow = allow;
+            list.accept = [picker addButtonWithTitle:@"Share window"];
+            [list filter:@""];
+            [picker addButtonWithTitle:@"Refresh"];
             [picker addButtonWithTitle:@"Cancel"];
             [NSApp activateIgnoringOtherApps:YES];
             NSModalResponse response = [picker runModal];
-            if (response != NSAlertFirstButtonReturn && response != NSAlertSecondButtonReturn) exit(0);
-            control = response == NSAlertSecondButtonReturn;
-            window = choices[menu.indexOfSelectedItem];
+            if (response == NSAlertSecondButtonReturn) { selectWindow(0); return; }
+            id selected = [list selection];
+            if (response != NSAlertFirstButtonReturn) exit(0);
+            if ([selected isKindOfClass:NSRunningApplication.class]) {
+                reveal(selected);
+                return;
+            }
+            if (![selected isKindOfClass:SCWindow.class]) exit(0);
+            control = allow.state == NSControlStateValueOn;
+            window = selected;
+            CGRect rect;
+            if (!bounds(NO, &rect)) { selectWindow(0); return; }
             start();
         });
     }];
@@ -281,7 +412,16 @@ int main(int argc, const char **argv) {
             if (!bundleIDs) return 1;
             control = !strcmp(argv[2], "control");
             NSURL *url = nil;
+            // Prefer a running installation when both Telegram variants are installed.
+            for (NSRunningApplication *app in NSWorkspace.sharedWorkspace.runningApplications) {
+                if ([bundleIDs containsObject:app.bundleIdentifier] && app.bundleURL) {
+                    url = app.bundleURL;
+                    [app unhide];
+                    break;
+                }
+            }
             for (NSString *identifier in bundleIDs) {
+                if (url) break;
                 url = [NSWorkspace.sharedWorkspace URLForApplicationWithBundleIdentifier:identifier];
                 if (url) break;
             }

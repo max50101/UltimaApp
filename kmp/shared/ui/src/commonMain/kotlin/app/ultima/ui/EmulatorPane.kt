@@ -73,19 +73,20 @@ internal fun EmulatorPane(
     ) {
         Column(Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
             val shown = pane.shown
+            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                Text(
+                    if (shown == null) "Android emulator" else "${shown.owner ?: "This computer"} · ${shown.title}",
+                    Modifier.weight(1f), style = MaterialTheme.typography.titleSmall,
+                    maxLines = 1, overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis,
+                )
+                if (shown != null && !shown.control) ScreenBadge("View only")
+            }
             FlowRow(
                 Modifier.fillMaxWidth(),
                 itemVerticalAlignment = Alignment.CenterVertically,
                 verticalArrangement = Arrangement.spacedBy(4.dp),
                 horizontalArrangement = Arrangement.spacedBy(6.dp),
             ) {
-                Text(
-                    if (shown == null) "Android emulator" else "${shown.owner ?: "This computer"} · ${shown.title}",
-                    Modifier.weight(1f),
-                    style = MaterialTheme.typography.labelLarge,
-                    maxLines = 1,
-                )
-                if (shown != null && !shown.control) ScreenBadge("View only")
                 pane.inPane.filter { it != shown }.forEach { other ->
                     AppOutlinedButton(
                         onClick = { onIntent(TerminalsIntent.ChooseScreen(other.key)) },
@@ -139,11 +140,11 @@ internal fun EmulatorPane(
                     Text(
                         "Every emulator is in its own window. Choose “Back to the pane” in a window to show it here.",
                         Modifier.semantics { liveRegion = LiveRegionMode.Polite },
-                        color = WorkspaceStyle.muted,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
                         style = MaterialTheme.typography.bodySmall,
                     )
                 tools == null || (tools.available && pane.looking) ->
-                    Text("Looking for Android emulators…", color = WorkspaceStyle.muted)
+                    Text("Looking for Android emulators…", color = MaterialTheme.colorScheme.onSurfaceVariant)
                 !tools.available ->
                     Text(
                         tools.message,
@@ -155,7 +156,7 @@ internal fun EmulatorPane(
                     Text(
                         "No Android emulator is running on this computer. Start one, for example " +
                             "in a terminal: emulator -avd <name>. A phone attached to the computer is never shown.",
-                        color = WorkspaceStyle.muted,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
                         style = MaterialTheme.typography.bodySmall,
                     )
             }
@@ -171,7 +172,7 @@ internal fun EmulatorPane(
                         if (shown.control) "Drag and scroll as on a phone. Click the screen to type: Latin letters, digits and signs only."
                         else "View only: ${shown.owner ?: "its computer"} does not let other devices control this emulator.",
                         Modifier.weight(1f).align(Alignment.CenterVertically),
-                        color = WorkspaceStyle.muted,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
                         style = MaterialTheme.typography.bodySmall,
                     )
                     listOf("Back" to ScreenKey.BACK, "Home" to ScreenKey.HOME, "Recents" to ScreenKey.RECENTS)
@@ -205,50 +206,52 @@ fun EmulatorWindowContent(
     onTop: (Boolean) -> Unit,
     onAttach: () -> Unit,
 ) {
-    Surface(Modifier.fillMaxSize().testTag("emulator-window"), color = MaterialTheme.colorScheme.surface) {
-        Column(Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            FlowRow(
-                Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
-                verticalArrangement = Arrangement.spacedBy(6.dp),
-            ) {
-                AppOutlinedButton(
-                    onClick = { onTop(!top) },
-                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 3.dp),
+    TerminalTheme {
+        Surface(Modifier.fillMaxSize().testTag("emulator-window"), color = MaterialTheme.colorScheme.surface) {
+            Column(Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                FlowRow(
+                    Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
-                    Text(if (top) "Kept on top: stop" else "Keep on top")
-                }
-                AppOutlinedButton(
-                    onClick = onAttach,
-                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 3.dp),
-                ) {
-                    Text("Back to the pane")
-                }
-                if (!screen.control) ScreenBadge("View only")
-            }
-            EmulatorScreen(screen, onEvent, picture, Modifier.weight(1f).fillMaxWidth())
-            if (!screen.application) FlowRow(
-                Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
-                verticalArrangement = Arrangement.spacedBy(6.dp),
-            ) {
-                listOf(
-                        "Back" to ScreenKey.BACK,
-                        "Home" to ScreenKey.HOME,
-                        "Recents" to ScreenKey.RECENTS,
-                        "Power" to ScreenKey.POWER,
-                        "Volume −" to ScreenKey.VOLUME_DOWN,
-                        "Volume +" to ScreenKey.VOLUME_UP,
-                    )
-                    .forEach { (name, key) ->
-                        AppOutlinedButton(
-                            onClick = { onEvent(ScreenInput.Key(key)) },
-                            enabled = screen.control,
-                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
-                        ) {
-                            Text(name)
-                        }
+                    AppOutlinedButton(
+                        onClick = { onTop(!top) },
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 3.dp),
+                    ) {
+                        Text(if (top) "Kept on top: stop" else "Keep on top")
                     }
+                    AppOutlinedButton(
+                        onClick = onAttach,
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 3.dp),
+                    ) {
+                        Text("Back to the pane")
+                    }
+                    if (!screen.control) ScreenBadge("View only")
+                }
+                EmulatorScreen(screen, onEvent, picture, Modifier.weight(1f).fillMaxWidth())
+                if (!screen.application) FlowRow(
+                    Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    listOf(
+                            "Back" to ScreenKey.BACK,
+                            "Home" to ScreenKey.HOME,
+                            "Recents" to ScreenKey.RECENTS,
+                            "Power" to ScreenKey.POWER,
+                            "Volume −" to ScreenKey.VOLUME_DOWN,
+                            "Volume +" to ScreenKey.VOLUME_UP,
+                        )
+                        .forEach { (name, key) ->
+                            AppOutlinedButton(
+                                onClick = { onEvent(ScreenInput.Key(key)) },
+                                enabled = screen.control,
+                                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
+                            ) {
+                                Text(name)
+                            }
+                        }
+                }
             }
         }
     }
@@ -260,7 +263,7 @@ fun EmulatorWindowContent(
  * in the wrong side of the split.
  */
 @Composable
-private fun EmulatorScreen(
+internal fun EmulatorScreen(
     screen: PaneScreen,
     onEvent: (ScreenInput) -> Unit,
     picture: EmulatorPicture,

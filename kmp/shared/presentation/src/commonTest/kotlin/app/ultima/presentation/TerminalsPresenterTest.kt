@@ -357,7 +357,11 @@ class TerminalsPresenterTest {
         val presenter = TerminalsPresenter(host, null, stored)
         val running = launch { presenter.run() }
         withTimeout(5000) { presenter.state.first { it.preferences.fontSize == TERMINAL_FONT_MAX - 1 } }
+        presenter.handle(TerminalsIntent.DetachWorkspace(true))
         repeat(3) { presenter.handle(TerminalsIntent.Zoom(1)) }
+        assertTrue(stored.saved.detached)
+        presenter.handle(TerminalsIntent.DetachWorkspace(false))
+        assertFalse(stored.saved.detached)
         assertEquals(TERMINAL_FONT_MAX, presenter.state.value.preferences.fontSize)
         assertEquals(TERMINAL_FONT_MAX, stored.saved.fontSize)
         repeat(40) { presenter.handle(TerminalsIntent.Zoom(-1)) }
@@ -800,6 +804,15 @@ class TerminalsPresenterTest {
             listOf("emulator-5554" to tap, "emulator-5556" to ScreenInput.Text("hi")),
             screens.inputs.toList(),
         )
+        presenter.handle(TerminalsIntent.TileScreens(true))
+        presenter.handle(TerminalsIntent.ScreenEvent(tap, "emulator-5554"))
+        presenter.handle(TerminalsIntent.ScreenEvent(tap, "emulator-5556"))
+        presenter.handle(TerminalsIntent.ScreenEvent(tap, "emulator-9999"))
+        presenter.handle(TerminalsIntent.ScreenEvent(tap))
+        assertEquals(listOf("emulator-5554" to tap, "emulator-5556" to tap), screens.inputs.drop(2))
+        presenter.handle(TerminalsIntent.TileScreens(false))
+        presenter.handle(TerminalsIntent.ScreenEvent(tap, "emulator-5554"))
+        assertEquals(4, screens.inputs.size)
         assertFalse(presenter.state.value.busy)
         // Pictures come from the emulator asked for, and none from one that is not listed.
         assertEquals('6'.code.toByte(), withTimeout(5_000) { presenter.frames("emulator-5556").first() }.bytes[0])

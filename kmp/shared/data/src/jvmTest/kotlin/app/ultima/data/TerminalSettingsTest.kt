@@ -19,12 +19,12 @@ class TerminalSettingsTest {
             val settings = SqlTerminalSettings(driver, Dispatchers.Unconfined)
             assertEquals(TerminalPreferences(shareNew = false, fontSize = TERMINAL_FONT_DEFAULT), settings.load())
             settings.save(TerminalPreferences(shareNew = true, fontSize = 18))
-            settings.save(TerminalPreferences(shareNew = true, fontSize = 19, typeNew = true))
+            settings.save(TerminalPreferences(shareNew = true, fontSize = 19, typeNew = true, detached = true))
             assertEquals(0L, UltimaDatabase(driver).outboxQueries.changedRows().executeAsOne())
         }
         openDesktopDatabase(path).use { driver ->
             val settings = SqlTerminalSettings(driver, Dispatchers.Unconfined)
-            assertEquals(TerminalPreferences(shareNew = true, fontSize = 19, typeNew = true), settings.load())
+            assertEquals(TerminalPreferences(shareNew = true, fontSize = 19, typeNew = true, detached = true), settings.load())
             // A stored value outside the limits is brought back inside them.
             UltimaDatabase(driver).deviceSettingsQueries.put("terminal.font_size", "500")
             assertEquals(TERMINAL_FONT_MAX, settings.load().fontSize)

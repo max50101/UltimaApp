@@ -1,6 +1,8 @@
 package app.ultima.ui
 
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.clickable
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.horizontalScroll
@@ -68,9 +70,8 @@ import kotlin.time.TimeMark
 import kotlin.time.TimeSource
 
 /**
- * Local shell sessions and the ones other devices share. The screen is kept to one row of controls
- * and, only when there is something to say, one status line, so the terminal gets the space. One
- * terminal is shown at a time and nothing here scrolls, because the terminal is a native widget
+ * The device sidebar collapses before the terminal gets narrow. Tabs and the status bar stay
+ * alongside the live terminal. The scrolling navigation is separate from the native widget
  * that other content cannot be drawn over. [surface] is supplied by the application, which keeps
  * this module free of the widget toolkit.
  *
@@ -92,8 +93,11 @@ fun TerminalsScreen(
     terminalClipboard: (paste: Boolean) -> Unit = {},
     allowHd: Boolean = false,
     onAllowHd: (Boolean) -> Unit = {},
+    embedded: Boolean = false,
+    toggleWindow: (() -> Unit)? = null,
+    openInboxFiles: (() -> Unit)? = null,
 ) {
-    ScreenSurface {
+    TerminalTheme {
         var prompt by remember(state.sharing.starters) { mutableStateOf<RemoteStarter?>(null) }
         prompt?.let { target ->
             StartPasswordDialog(target, onDismiss = { prompt = null }) { password ->
@@ -138,321 +142,398 @@ fun TerminalsScreen(
         // A second click on a tab soon after the first starts renaming it.
         var renaming by remember { mutableStateOf<String?>(null) }
         var lastClick by remember { mutableStateOf<Pair<String, TimeMark>?>(null) }
-        Column(
-            Modifier.fillMaxSize()
-                .padding(horizontal = 12.dp, vertical = 10.dp)
-                .testTag("terminals-screen"),
-            verticalArrangement = Arrangement.spacedBy(8.dp),
-        ) {
-            Row(
-                Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                FlowRow(
-                    Modifier.weight(1f),
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                    verticalArrangement = Arrangement.spacedBy(6.dp),
-                    itemVerticalAlignment = Alignment.CenterVertically,
-                ) {
-                    state.sessions.forEach { session ->
-                        if (session.id == renaming)
-                            TerminalNameField(session.title) { name ->
-                                renaming = null
-                                if (name != null) onIntent(TerminalsIntent.Rename(session.id, name))
+        var menu by remember { mutableStateOf<String?>(null) }
+        val start: (RemoteStarter) -> Unit = { target ->
+            if (target.password) prompt = target else onIntent(TerminalsIntent.StartRemote(target.deviceId))
+        }
+        BoxWithConstraints(Modifier.fillMaxSize().testTag("terminals-screen")) {
+            val compact = maxWidth < 1040.dp
+            val windowAction = if (embedded) "Detach" else "Dock"
+            var expanded by remember(compact, terminalFullscreen, embedded) {
+                mutableStateOf(!embedded && !compact && !terminalFullscreen)
+            }
+            val canExpand = maxWidth >= 760.dp
+            val sidebar = expanded && canExpand
+            val tiled = state.pane.tiles.size == 2
+            Row(Modifier.fillMaxSize()) {
+                if (sidebar) TerminalSidebar(state, onIntent, start, showEmulatorWindow) { expanded = false }
+                Column(Modifier.weight(1f).fillMaxHeight()) {
+                    Row(
+                        Modifier.fillMaxWidth().background(ShellBar).padding(horizontal = 10.dp, vertical = 4.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        if (!sidebar) {
+                            if (canExpand) TextButton(onClick = { expanded = true }) { Text("Sidebar") }
+                        }
+                        WorkspaceIcon(WorkspaceDestination.SERVER, ShellAccent)
+                        Text(viewing?.sourceName ?: "This computer", Modifier.weight(1f).padding(horizontal = 10.dp),
+                            style = MaterialTheme.typography.titleMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        if (!compact) {
+                            if (state.canShareWindow || state.pane.items.any { it.application })
+                                TextButton(onClick = { menu = "Apps" }) {
+                                    WorkspaceIcon(WorkspaceDestination.TASKS, ShellMuted)
+                                    Spacer(Modifier.width(6.dp))
+                                    Text("Apps")
+                                }
+                        }
+                        if (state.pane.offered) TextButton(
+                            onClick = { onIntent(TerminalsIntent.Pane(!state.pane.open)) },
+                            modifier = Modifier.testTag("emulator-toggle"),
+                        ) {
+                            if (!compact) {
+                                WorkspaceIcon(WorkspaceDestination.SERVER, ShellMuted)
+                                Spacer(Modifier.width(6.dp))
                             }
-                        else
-                            FilterChip(
-                                selected = session == current,
-                                onClick = {
-                                    val last = lastClick
-                                    if (last?.first == session.id && last.second.elapsedNow() < 500.milliseconds)
-                                        renaming = session.id
-                                    else onIntent(TerminalsIntent.Select(session.id))
-                                    lastClick = session.id to TimeSource.Monotonic.markNow()
-                                },
-                                label = {
-                                    val title = session.title.shortened()
-                                    val origin = state.sharing.startedFrom[session.id]
-                                    val label = when {
-                                        !session.running -> "$title (ended)"
-                                        session.id in state.sharing.shares -> "$title · shared"
-                                        else -> title
+                            Text(if (state.pane.open) "Hide screens" else "Emulators")
+                        }
+                        if (!compact && state.filesAvailable) TextButton(onClick = { menu = "Files" }) {
+                            WorkspaceIcon(WorkspaceDestination.INBOX, ShellMuted)
+                            Spacer(Modifier.width(6.dp))
+                            Text("Files")
+                        }
+                        if (state.pane.open && state.pane.inPane.count { !it.application } >= 2)
+                            TextButton(onClick = { onIntent(TerminalsIntent.TileScreens(!tiled)) }) {
+                                Text(if (tiled) "Split" else "Tile")
+                            }
+                        if (!compact && toggleWindow != null)
+                            TextButton(onClick = toggleWindow) { Text(windowAction) }
+                        if (!compact) TextButton(onClick = toggleTerminalFullscreen) {
+                            Text(if (terminalFullscreen) "Exit fullscreen" else "Fullscreen")
+                        }
+                        TerminalSettingsMenu(
+                            settingsOpen, { settingsOpen = it }, state.preferences.fontSize, viewing != null,
+                            fileAccess = if (state.filesAvailable) ({ settingsOpen = false; fileSettings = true }) else null,
+                            accessSettings = if (state.canShareWindow) ({ settingsOpen = false; appSettings = true }) else null,
+                            onZoom = { onIntent(TerminalsIntent.Zoom(it)) },
+                            allowHd = allowHd, onAllowHd = onAllowHd, emulators = state.pane.offered,
+                        )
+                        Box {
+                            IconButton(onClick = { menu = "More" }, modifier = Modifier.semantics { contentDescription = "More actions" }) {
+                                Text("•••", color = ShellMuted)
+                            }
+                            DropdownMenu(expanded = menu != null, onDismissRequest = { menu = null }) {
+                                when (menu) {
+                                    "Apps" -> {
+                                        Text("Apps on this computer", Modifier.padding(12.dp), color = ShellMuted)
+                                        if (state.canShareWindow && !state.choosingWindow)
+                                            DropdownMenuItem(text = { Text("Share app window…") },
+                                                enabled = state.sharing.relay == RelayState.ONLINE,
+                                                onClick = { menu = null; onIntent(TerminalsIntent.ShareWindow) })
+                                        if (state.canShareWindow)
+                                            DropdownMenuItem(text = { Text("Terminal app access") }, onClick = { menu = null; appSettings = true })
+                                        HorizontalDivider()
+                                        Text("Shared with you", Modifier.padding(12.dp), color = ShellMuted)
+                                        state.pane.items.filter { it.application }.forEach { app ->
+                                            DropdownMenuItem(text = { Text("Open ${app.title} · ${app.owner}") }, onClick = {
+                                                menu = null
+                                                if (app.key in state.pane.windows) showEmulatorWindow(app.key)
+                                                else onIntent(TerminalsIntent.DetachScreen(app.key))
+                                            })
+                                        }
+                                        if (state.pane.items.none { it.application })
+                                            Text("No app windows shared. Run ultima apps in the remote shell to check access.",
+                                                Modifier.width(275.dp).padding(12.dp))
                                     }
-                                    Text(if (origin == null) label else "$label · started from ${origin.shortened()}")
-                                },
-                                modifier =
-                                    Modifier.semantics {
-                                        role = Role.Tab
-                                        stateDescription = "Click twice to rename"
-                                    },
-                            )
-                    }
-                    state.sharing.remote.forEach { remote ->
-                        FilterChip(
-                            selected = remote == viewing,
-                            onClick = {
-                                onIntent(TerminalsIntent.View(remote.sourceDeviceId, remote.id))
-                            },
-                            label = { Text("${remote.sourceName}: ${remote.title.shortened()}") },
-                            modifier = Modifier.semantics { role = Role.Tab },
-                        )
-                    }
-                    AppButton(
-                        onClick = { onIntent(TerminalsIntent.New) },
-                        enabled = !state.busy && state.canStart,
-                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 5.dp),
-                    ) {
-                        Text("New terminal")
-                    }
-                    state.sharing.starters.forEach { target ->
-                        AppOutlinedButton(
-                            onClick = {
-                                if (target.password) prompt = target
-                                else onIntent(TerminalsIntent.StartRemote(target.deviceId))
-                            },
-                            enabled = !state.busy && state.sharing.relay == RelayState.ONLINE,
-                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 5.dp),
-                        ) {
-                            Text("New terminal on ${target.name.shortened()}")
-                        }
-                    }
-                    if (current != null || viewing != null) {
-                        TextButton(onClick = { terminalClipboard(false) }) { Text("Copy") }
-                        TextButton(
-                            onClick = { terminalClipboard(true) },
-                            enabled = current?.running == true ||
-                                (viewing?.input == true && state.sharing.relay == RelayState.ONLINE),
-                        ) { Text("Paste") }
-                    }
-                    if (state.canShareWindow) {
-                        if (state.choosingWindow) {
-                            TextButton(onClick = { onIntent(TerminalsIntent.StopWindow) }) {
-                                Text(if (state.sharedWindow == null) "Cancel picker" else "Stop sharing ${state.sharedWindow}")
-                            }
-                        } else {
-                            TextButton(
-                                enabled = state.sharing.relay == RelayState.ONLINE,
-                                onClick = { onIntent(TerminalsIntent.ShareWindow) },
-                            ) { Text("Share app window…") }
-                        }
-                    }
-                    state.pane.inPane.filter { it.application }.forEach { app ->
-                        AppOutlinedButton(onClick = { onIntent(TerminalsIntent.DetachScreen(app.key)) }) {
-                            Text("Open ${app.title} · ${app.owner}")
-                        }
-                    }
-                    TextButton(onClick = toggleTerminalFullscreen) {
-                        Text(if (terminalFullscreen) "Exit fullscreen" else "Fullscreen")
-                    }
-                }
-                if (state.pane.offered)
-                    FilterChip(
-                        selected = state.pane.open,
-                        onClick = { onIntent(TerminalsIntent.Pane(!state.pane.open)) },
-                        label = { Text(if (state.pane.items.any { it.application }) "Screens" else "Emulator") },
-                        modifier =
-                            Modifier.testTag("emulator-toggle").semantics {
-                                contentDescription = "Show an Android emulator of this computer beside the terminal"
-                            },
-                    )
-                // The design's state label of a session tile, kept in the one row of controls.
-                when {
-                    viewing?.input == true -> ScreenBadge("You can type", BadgeTone.AMBER)
-                    viewing != null -> ScreenBadge("View only")
-                    current == null -> Unit
-                    !current.running -> ScreenBadge("Ended")
-                    state.sharing.shares[current.id]?.typing == true -> ScreenBadge("Typing allowed", BadgeTone.AMBER)
-                    current.id in state.sharing.shares -> ScreenBadge("Shared", BadgeTone.GREEN)
-                    else -> ScreenBadge("Private")
-                }
-                TerminalSettingsMenu(
-                    settingsOpen, { settingsOpen = it }, state.preferences.fontSize, viewing != null,
-                    fileAccess = if (state.filesAvailable) ({ settingsOpen = false; fileSettings = true }) else null,
-                    accessSettings = if (state.canShareWindow) ({ settingsOpen = false; appSettings = true }) else null,
-                    onZoom = { onIntent(TerminalsIntent.Zoom(it)) },
-                    allowHd = allowHd, onAllowHd = onAllowHd, emulators = state.pane.offered,
-                )
-                if (current != null) {
-                    if (current.running) {
-                        val shared = current.id in state.sharing.shares
-                        // Always enabled: when sharing is not possible the reason is shown below.
-                        FilledTonalIconToggleButton(
-                            checked = shared,
-                            onCheckedChange = { onIntent(TerminalsIntent.Share(current.id, it)) },
-                            enabled = !state.busy,
-                            modifier =
-                                Modifier.size(34.dp).semantics {
-                                    contentDescription = "Show ${current.title} on my devices"
-                                },
-                        ) {
-                            TerminalControlIcon(ControlIcon.SHARE, LocalContentColor.current)
-                        }
-                        // Shown only while shared: typing needs a share, and starts off.
-                        state.sharing.shares[current.id]?.let { share ->
-                            FilledTonalIconToggleButton(
-                                checked = share.typing,
-                                onCheckedChange = { onIntent(TerminalsIntent.AllowTyping(current.id, it)) },
-                                enabled = !state.busy,
-                                modifier =
-                                    Modifier.size(34.dp).testTag("terminal-allow-typing").semantics {
-                                        contentDescription = "Allow typing into ${current.title} from my devices"
-                                    },
-                            ) {
-                                TerminalControlIcon(ControlIcon.KEYBOARD, LocalContentColor.current)
+                                    "Files" -> {
+                                        Text("Run ultima files in the remote shell to browse its approved folder. Downloads arrive in Inbox.",
+                                            Modifier.width(280.dp).padding(16.dp))
+                                        if (openInboxFiles != null)
+                                            DropdownMenuItem(text = { Text("Open Inbox files") }, onClick = { menu = null; openInboxFiles() })
+                                        DropdownMenuItem(text = { Text("File access on this computer") }, onClick = { menu = null; fileSettings = true })
+                                    }
+                                    else -> {
+                                        if (compact) {
+                                            DropdownMenuItem(text = { Text("Apps") }, onClick = { menu = "Apps" })
+                                            if (state.filesAvailable) DropdownMenuItem(text = { Text("Files") }, onClick = { menu = "Files" })
+                                            if (toggleWindow != null)
+                                                DropdownMenuItem(text = { Text(windowAction) },
+                                                    onClick = { menu = null; toggleWindow() })
+                                            DropdownMenuItem(text = { Text(if (terminalFullscreen) "Exit fullscreen" else "Fullscreen") },
+                                                onClick = { menu = null; toggleTerminalFullscreen() })
+                                        }
+                                        if (current != null || viewing != null) {
+                                            DropdownMenuItem(text = { Text("Copy") }, onClick = { menu = null; terminalClipboard(false) })
+                                            DropdownMenuItem(text = { Text("Paste") }, onClick = { menu = null; terminalClipboard(true) },
+                                                enabled = current?.running == true || (viewing?.input == true && state.sharing.relay == RelayState.ONLINE))
+                                        }
+                                        if (!sidebar) {
+                                            state.sharing.starters.forEach { target ->
+                                                DropdownMenuItem(text = { Text("New terminal on ${target.name.shortened()}") },
+                                                    enabled = !state.busy && state.sharing.relay == RelayState.ONLINE,
+                                                    onClick = { menu = null; start(target) })
+                                            }
+                                        }
+                                    }
+                                }
                             }
                         }
                     }
-                    IconButton(
-                        onClick = { onIntent(TerminalsIntent.Close(current.id)) },
-                        enabled = !state.busy,
-                        modifier =
-                            Modifier.size(34.dp).semantics {
-                                contentDescription = "Close ${current.title}"
-                            },
-                    ) {
-                        TerminalControlIcon(ControlIcon.CLOSE, LocalContentColor.current)
-                    }
-                }
-            }
-            state.error?.let {
-                Text(
-                    it,
-                    color = MaterialTheme.colorScheme.error,
-                    style = MaterialTheme.typography.bodySmall,
-                    modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite },
-                )
-            }
-            TerminalStatusLine(state, current, onIntent)
-            // Keep detached emulators reachable even after the last one closes the split.
-            // A disconnected screen has no native window until the source lists it again.
-            val screens = state.pane.items.associateBy { it.key }
-            val windows = state.pane.windows.mapNotNull { screens[it] }
-            if (windows.isNotEmpty()) {
-                Row(
-                    Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
-                    Text("Open windows", style = MaterialTheme.typography.labelLarge)
-                    windows.forEachIndexed { index, screen ->
-                        val label = "${index + 1} · ${screen.title.shortened()}" +
-                            (screen.owner?.let { " · ${it.shortened()}" } ?: "")
-                        AppOutlinedButton(
-                            onClick = { showEmulatorWindow(screen.key) },
-                            modifier = Modifier.testTag("show-window-${screen.key}"),
-                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
-                        ) { Text("Show $label") }
-                        TextButton(
-                            onClick = { onIntent(TerminalsIntent.AttachScreen(screen.key)) },
-                            modifier = Modifier.testTag("return-window-${screen.key}").semantics {
-                                contentDescription = "Return $label to the pane"
-                            },
-                        ) { Text("Back to pane") }
-                    }
-                }
-            }
-            // Shown whichever terminal is open and whether or not the pane is: somebody else
-            // looking at this computer's emulator is never something to find out later.
-            state.sharedWindow?.let { name ->
-                val viewers = state.pane.watched.filterKeys { it.startsWith("app-") }.values.flatten()
-                val access = if (state.windowControl) "Control allowed" else "View only"
-                val watching = if (viewers.isEmpty()) "No viewers" else "Watching · ${viewers.joinToString()}"
-                Text("Sharing $name · $access · $watching", color = MaterialTheme.colorScheme.primary)
-            }
-            val watchedEmulators = state.pane.watched.filterKeys { !it.startsWith("app-") }
-            if (watchedEmulators.isNotEmpty())
-                Text(
-                    "An Android emulator of this computer is shown to " +
-                        watchedEmulators.values.flatten().distinct().joinToString() +
-                        (if (state.pane.control) ", which can control it." else ", view only.") +
-                        " Switch it off in Settings, Privacy.",
-                    Modifier.testTag("emulator-watched").semantics { liveRegion = LiveRegionMode.Polite },
-                    color = MaterialTheme.colorScheme.primary,
-                    style = MaterialTheme.typography.bodySmall,
-                )
-            val terminal: @Composable (Modifier) -> Unit = { modifier ->
-                // Swing draws above Compose popups. The desktop keeps the widget and shell alive.
-                if (prompt != null || appSettings || fileSettings) Box(modifier)
-                else if (settingsOpen && (viewing != null || current != null))
-                    Box(
-                        modifier.background(Color(0xFF242532), RoundedCornerShape(14.dp)),
-                        contentAlignment = Alignment.Center,
-                    ) {
-                        Text(
-                            "Close settings to return to the terminal.",
-                            Modifier.padding(16.dp),
-                            color = Color(0xFFE6E8F0),
-                        )
-                    }
-                else if (viewing != null)
-                    TerminalFrame(modifier) {
-                        androidx.compose.runtime.key(viewing.sourceDeviceId, viewing.id) {
-                            remoteSurface(viewing, Modifier.fillMaxSize().padding(1.dp))
+                    if (state.choosingWindow)
+                        TextButton(onClick = { onIntent(TerminalsIntent.StopWindow) }) {
+                            Text(if (state.sharedWindow == null) "Cancel picker" else "Stop sharing ${state.sharedWindow}")
                         }
-                    }
-                else if (current == null)
-                    Text(
-                        "No terminal is open. Start one with New terminal.",
-                        modifier,
-                        color = WorkspaceStyle.muted,
-                    )
-                else
-                    TerminalFrame(modifier) {
-                        androidx.compose.runtime.key(current.id) {
-                            surface(current, Modifier.fillMaxSize().padding(1.dp))
-                        }
-                    }
-            }
-            // Kept outside the branches below, so a change of layout does not reset them.
-            // Follows the remembered border; while it is dragged the pointer decides.
-            var share by remember(state.pane.share) { mutableStateOf(state.pane.share) }
-            val keepShare = { onIntent(TerminalsIntent.ResizePane(share)) }
-            var showEmulator by remember { mutableStateOf(true) }
-            LaunchedEffect(viewing?.sourceDeviceId, viewing?.id) {
-                if (viewing != null) showEmulator = false
-            }
-            // Keep the Swing terminal in the same composition slot. Reparenting it between
-            // different split layouts can leave the native view at its old size on macOS.
-            BoxWithConstraints(Modifier.fillMaxWidth().weight(1f)) {
-                val narrow = state.pane.open && maxWidth < 620.dp
-                val split = state.pane.open && !narrow
-                val side = split && state.pane.layout == PaneLayout.SIDE
-                val stacked = split && !side
-                val width = constraints.maxWidth.coerceAtLeast(1)
-                val height = constraints.maxHeight.coerceAtLeast(1)
-                val emulator: @Composable (Modifier) -> Unit = { modifier ->
-                    EmulatorPane(state.pane, onIntent, emulatorPicture, modifier)
-                }
-                Column(Modifier.fillMaxSize()) {
-                    if (narrow) {
-                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                            listOf("Terminal" to false, "Emulator screen" to true).forEach { (name, value) ->
-                                FilterChip(
-                                    selected = showEmulator == value,
-                                    onClick = { showEmulator = value },
-                                    label = { Text(name) },
+                    Row(Modifier.fillMaxWidth().background(Color(0xFF1B202C)).padding(horizontal = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically) {
+                        Row(Modifier.weight(1f).horizontalScroll(rememberScrollState()),
+                            verticalAlignment = Alignment.CenterVertically) {
+                            state.sessions.forEach { session ->
+                                if (session.id == renaming)
+                                    TerminalNameField(session.title) { name ->
+                                        renaming = null
+                                        if (name != null) onIntent(TerminalsIntent.Rename(session.id, name))
+                                    }
+                                else
+                                    SessionTab(
+                                        selected = session == current,
+                                        onClick = {
+                                            val last = lastClick
+                                            if (last?.first == session.id && last.second.elapsedNow() < 500.milliseconds)
+                                                renaming = session.id
+                                            else onIntent(TerminalsIntent.Select(session.id))
+                                            lastClick = session.id to TimeSource.Monotonic.markNow()
+                                        },
+                                        label = {
+                                            val title = session.title.shortened()
+                                            val origin = state.sharing.startedFrom[session.id]
+                                            val label = when {
+                                                !session.running -> "$title (ended)"
+                                                session.id in state.sharing.shares -> "$title · shared"
+                                                else -> title
+                                            }
+                                            Text(if (origin == null) label else "$label · started from ${origin.shortened()}")
+                                        },
+                                        modifier =
+                                            Modifier.semantics {
+                                                role = Role.Tab
+                                                stateDescription = "Click twice to rename"
+                                            },
+                                    )
+                            }
+                            state.sharing.remote.forEach { remote ->
+                                SessionTab(
+                                    selected = remote == viewing,
+                                    onClick = {
+                                        onIntent(TerminalsIntent.View(remote.sourceDeviceId, remote.id))
+                                    },
+                                    label = { Text("${remote.sourceName}: ${remote.title.shortened()}") },
                                     modifier = Modifier.semantics { role = Role.Tab },
                                 )
                             }
                         }
-                        Spacer(Modifier.height(8.dp))
-                    }
-                    Row(Modifier.fillMaxWidth().weight(if (stacked) share else 1f)) {
-                        if (narrow && showEmulator) emulator(Modifier.fillMaxSize())
-                        else terminal(Modifier.fillMaxHeight().weight(if (side) share else 1f))
-                        if (side) {
-                            SplitDivider(vertical = true, keepShare) {
-                                share = (share + it / width).coerceIn(SCREEN_PANE_SHARE_MIN, SCREEN_PANE_SHARE_MAX)
+                        if (!sidebar) TextButton(onClick = { onIntent(TerminalsIntent.New) }, enabled = !state.busy && state.canStart) {
+                            Text("New terminal")
+                        }
+                        val access = when {
+                            viewing != null && state.sharing.relay != RelayState.ONLINE -> "Disconnected"
+                            viewing?.input == true -> "You can type"
+                            viewing != null -> "View only"
+                            current == null -> null
+                            !current.running -> "Ended"
+                            state.sharing.shares[current.id]?.typing == true -> "Typing allowed"
+                            current.id in state.sharing.shares -> "Shared"
+                            else -> "Private"
+                        }
+                        if (access != null) {
+                            val tint = when (access) {
+                                "You can type", "Shared" -> Color(0xFF73DCB5)
+                                "View only", "Typing allowed", "Disconnected" -> Color(0xFFFFCE8D)
+                                else -> ShellMuted
                             }
-                            emulator(Modifier.fillMaxHeight().weight(1f - share))
+                            Text(access, Modifier.padding(horizontal = 6.dp)
+                                .background(tint.copy(alpha = 0.1f), RoundedCornerShape(7.dp))
+                                .padding(horizontal = 10.dp, vertical = 5.dp), color = tint,
+                                style = MaterialTheme.typography.labelLarge, maxLines = 1)
+                        }
+                        if (current != null) {
+                            if (current.running) {
+                                val shared = current.id in state.sharing.shares
+                                // Always enabled: when sharing is not possible the reason is shown below.
+                                FilledTonalIconToggleButton(
+                                    checked = shared,
+                                    onCheckedChange = { onIntent(TerminalsIntent.Share(current.id, it)) },
+                                    enabled = !state.busy,
+                                    modifier =
+                                        Modifier.size(34.dp).semantics {
+                                            contentDescription = "Show ${current.title} on my devices"
+                                        },
+                                ) {
+                                    TerminalControlIcon(ControlIcon.SHARE, LocalContentColor.current)
+                                }
+                                // Shown only while shared: typing needs a share, and starts off.
+                                state.sharing.shares[current.id]?.let { share ->
+                                    FilledTonalIconToggleButton(
+                                        checked = share.typing,
+                                        onCheckedChange = { onIntent(TerminalsIntent.AllowTyping(current.id, it)) },
+                                        enabled = !state.busy,
+                                        modifier =
+                                            Modifier.size(34.dp).testTag("terminal-allow-typing").semantics {
+                                                contentDescription = "Allow typing into ${current.title} from my devices"
+                                            },
+                                    ) {
+                                        TerminalControlIcon(ControlIcon.KEYBOARD, LocalContentColor.current)
+                                    }
+                                }
+                            }
+                            IconButton(
+                                onClick = { onIntent(TerminalsIntent.Close(current.id)) },
+                                enabled = !state.busy,
+                                modifier =
+                                    Modifier.size(34.dp).semantics {
+                                        contentDescription = "Close ${current.title}"
+                                    },
+                            ) {
+                                TerminalControlIcon(ControlIcon.CLOSE, LocalContentColor.current)
+                            }
                         }
                     }
-                    if (stacked) {
-                        SplitDivider(vertical = false, keepShare) {
-                            share = (share + it / height).coerceIn(SCREEN_PANE_SHARE_MIN, SCREEN_PANE_SHARE_MAX)
+                    state.error?.let {
+                        Text(
+                            it,
+                            color = MaterialTheme.colorScheme.error,
+                            style = MaterialTheme.typography.bodySmall,
+                            modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite },
+                        )
+                    }
+
+                    // Keep detached emulators reachable even after the last one closes the split.
+                    // A disconnected screen has no native window until the source lists it again.
+                    val screens = state.pane.items.associateBy { it.key }
+                    val windows = state.pane.windows.mapNotNull { screens[it] }
+                    if (!sidebar && windows.isNotEmpty()) {
+                        Row(
+                            Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            Text("Open windows", style = MaterialTheme.typography.labelLarge)
+                            windows.forEachIndexed { index, screen ->
+                                val label = "${index + 1} · ${screen.title.shortened()}" +
+                                    (screen.owner?.let { " · ${it.shortened()}" } ?: "")
+                                AppOutlinedButton(
+                                    onClick = { showEmulatorWindow(screen.key) },
+                                    modifier = Modifier.testTag("show-window-${screen.key}"),
+                                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                                ) { Text("Show $label") }
+                                TextButton(
+                                    onClick = { onIntent(TerminalsIntent.AttachScreen(screen.key)) },
+                                    modifier = Modifier.testTag("return-window-${screen.key}").semantics {
+                                        contentDescription = "Return $label to the pane"
+                                    },
+                                ) { Text("Back to pane") }
+                            }
                         }
-                        emulator(Modifier.fillMaxWidth().weight(1f - share))
+                    }
+                    // Shown whichever terminal is open and whether or not the pane is: somebody else
+                    // looking at this computer's emulator is never something to find out later.
+                    state.sharedWindow?.let { name ->
+                        val viewers = state.pane.watched.filterKeys { it.startsWith("app-") }.values.flatten()
+                        val access = if (state.windowControl) "Control allowed" else "View only"
+                        val watching = if (viewers.isEmpty()) "No viewers" else "Watching · ${viewers.joinToString()}"
+                        Text("Sharing $name · $access · $watching", color = MaterialTheme.colorScheme.primary)
+                    }
+                    val watchedEmulators = state.pane.watched.filterKeys { !it.startsWith("app-") }
+                    if (watchedEmulators.isNotEmpty())
+                        Text(
+                            "An Android emulator of this computer is shown to " +
+                                watchedEmulators.values.flatten().distinct().joinToString() +
+                                (if (state.pane.control) ", which can control it." else ", view only.") +
+                                " Switch it off in Settings, Privacy.",
+                            Modifier.testTag("emulator-watched").semantics { liveRegion = LiveRegionMode.Polite },
+                            color = MaterialTheme.colorScheme.primary,
+                            style = MaterialTheme.typography.bodySmall,
+                        )
+                    val terminal: @Composable (Modifier) -> Unit = { modifier ->
+                        // Swing draws above Compose popups. The desktop keeps the widget and shell alive.
+                        if (prompt != null || appSettings || fileSettings || menu != null) Box(modifier)
+                        else if (settingsOpen && (viewing != null || current != null))
+                            Box(
+                                modifier.background(ShellSurface, RoundedCornerShape(14.dp)),
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                Text(
+                                    "Close settings to return to the terminal.",
+                                    Modifier.padding(16.dp),
+                                    color = Color(0xFFE6E8F0),
+                                )
+                            }
+                        else if (viewing != null)
+                            TerminalFrame(modifier) {
+                                androidx.compose.runtime.key(viewing.sourceDeviceId, viewing.id) {
+                                    remoteSurface(viewing, Modifier.fillMaxSize().padding(1.dp))
+                                }
+                            }
+                        else if (current == null)
+                            Text(
+                                "No terminal is open. Start one with New terminal.",
+                                modifier,
+                                color = ShellMuted,
+                            )
+                        else
+                            TerminalFrame(modifier) {
+                                androidx.compose.runtime.key(current.id) {
+                                    surface(current, Modifier.fillMaxSize().padding(1.dp))
+                                }
+                            }
+                    }
+                    // Kept outside the branches below, so a change of layout does not reset them.
+                    // Follows the remembered border; while it is dragged the pointer decides.
+                    var share by remember(state.pane.share) { mutableStateOf(state.pane.share) }
+                    val keepShare = { onIntent(TerminalsIntent.ResizePane(share)) }
+                    var showEmulator by remember { mutableStateOf(true) }
+                    LaunchedEffect(viewing?.sourceDeviceId, viewing?.id) {
+                        if (viewing != null) showEmulator = false
+                    }
+                    // Keep the Swing terminal in the same composition slot. Reparenting it between
+                    // different split layouts can leave the native view at its old size on macOS.
+                    if (tiled) EmulatorTiles(state.pane, onIntent, emulatorPicture, Modifier.fillMaxWidth().weight(1f))
+                    else BoxWithConstraints(Modifier.fillMaxWidth().weight(1f)) {
+                        val narrow = state.pane.open && maxWidth < 620.dp
+                        val split = state.pane.open && !narrow
+                        val side = split && state.pane.layout == PaneLayout.SIDE
+                        val stacked = split && !side
+                        val width = constraints.maxWidth.coerceAtLeast(1)
+                        val height = constraints.maxHeight.coerceAtLeast(1)
+                        val emulator: @Composable (Modifier) -> Unit = { modifier ->
+                            EmulatorPane(state.pane, onIntent, emulatorPicture, modifier)
+                        }
+                        Column(Modifier.fillMaxSize()) {
+                            if (narrow) {
+                                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                    listOf("Terminal" to false, "Emulator screen" to true).forEach { (name, value) ->
+                                        FilterChip(
+                                            selected = showEmulator == value,
+                                            onClick = { showEmulator = value },
+                                            label = { Text(name) },
+                                            modifier = Modifier.semantics { role = Role.Tab },
+                                        )
+                                    }
+                                }
+                                Spacer(Modifier.height(8.dp))
+                            }
+                            Row(Modifier.fillMaxWidth().weight(if (stacked) share else 1f)) {
+                                if (narrow && showEmulator) emulator(Modifier.fillMaxSize())
+                                else terminal(Modifier.fillMaxHeight().weight(if (side) share else 1f))
+                                if (side) {
+                                    SplitDivider(vertical = true, keepShare) {
+                                        share = (share + it / width).coerceIn(SCREEN_PANE_SHARE_MIN, SCREEN_PANE_SHARE_MAX)
+                                    }
+                                    emulator(Modifier.fillMaxHeight().weight(1f - share))
+                                }
+                            }
+                            if (stacked) {
+                                SplitDivider(vertical = false, keepShare) {
+                                    share = (share + it / height).coerceIn(SCREEN_PANE_SHARE_MIN, SCREEN_PANE_SHARE_MAX)
+                                }
+                                emulator(Modifier.fillMaxWidth().weight(1f - share))
+                            }
+                        }
+                    }
+                    Row(Modifier.fillMaxWidth().background(ShellBar).padding(horizontal = 14.dp, vertical = 7.dp),
+                        verticalAlignment = Alignment.CenterVertically) {
+                        Box(Modifier.weight(1f)) { TerminalStatusLine(state, current, onIntent) }
+                        val cols = viewing?.cols ?: current?.cols
+                        val rows = viewing?.rows ?: current?.rows
+                        if (cols != null && !compact) Text("$cols × $rows    ·    ${state.preferences.fontSize} pt", color = ShellMuted, fontSize = 13.sp)
                     }
                 }
             }
@@ -527,13 +608,8 @@ private fun TerminalSettingsMenu(
                 Modifier.width(272.dp).padding(horizontal = 16.dp, vertical = 8.dp),
                 verticalArrangement = Arrangement.spacedBy(10.dp),
             ) {
-                if (fileAccess != null) {
-                    AppOutlinedButton(onClick = fileAccess, modifier = Modifier.fillMaxWidth()) { Text("Terminal file access") }
-                }
-                if (accessSettings != null) {
-                    AppOutlinedButton(onClick = accessSettings, modifier = Modifier.fillMaxWidth()) { Text("Terminal app access") }
-                    HorizontalDivider()
-                }
+                Text("Terminal settings", style = MaterialTheme.typography.titleMedium)
+                Text("On this computer", color = ShellMuted, style = MaterialTheme.typography.bodySmall)
                 Text("Font size", style = MaterialTheme.typography.titleSmall)
                 Row(
                     Modifier.fillMaxWidth(),
@@ -553,16 +629,29 @@ private fun TerminalSettingsMenu(
                     ) { Text("+", fontSize = 20.sp) }
                 }
                 Box(
-                    Modifier.fillMaxWidth().height(64.dp).background(Color(0xFF242532), RoundedCornerShape(8.dp)),
+                    Modifier.fillMaxWidth().height(64.dp).background(ShellSurface, RoundedCornerShape(8.dp)),
                     contentAlignment = Alignment.Center,
                 ) {
                     Text("Aa 0O 1l >_", fontFamily = FontFamily.Monospace, fontSize = size.sp, color = Color(0xFFE6E8F0))
                 }
                 Text(
-                    if (remote) "Remote text scales to fit the shared screen. This adjusts the size on this device."
+                    if (remote) "Remote text fits the window automatically. Adjust zoom on this device only."
                     else "Applies to all terminals on this device.",
                     style = MaterialTheme.typography.bodySmall,
                 )
+                if (remote) TextButton(onClick = { onZoom(0) }, enabled = size != TERMINAL_FONT_DEFAULT) {
+                    Text("Fit to window")
+                }
+                if (fileAccess != null) {
+                    AppOutlinedButton(onClick = fileAccess, modifier = Modifier.fillMaxWidth()) { Text("Terminal file access") }
+                }
+                if (accessSettings != null) {
+                    AppOutlinedButton(onClick = accessSettings, modifier = Modifier.fillMaxWidth()) { Text("Terminal app access") }
+                    HorizontalDivider()
+                }
+                Text("Keyboard shortcuts", style = MaterialTheme.typography.titleSmall)
+                Text("Ctrl / ⌘  +  or  −    Zoom\nCtrl / ⌘  0    Reset zoom\nF11    Fullscreen",
+                    color = ShellMuted, style = MaterialTheme.typography.bodySmall)
                 if (emulators) {
                     HorizontalDivider()
                     Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
@@ -696,7 +785,7 @@ private fun TerminalNameField(title: String, done: (String?) -> Unit) {
                 }
                 .semantics { contentDescription = "Terminal name" },
             singleLine = true,
-            textStyle = MaterialTheme.typography.labelLarge.copy(color = WorkspaceStyle.ink),
+            textStyle = MaterialTheme.typography.labelLarge.copy(color = MaterialTheme.colorScheme.onSurface),
             cursorBrush = SolidColor(MaterialTheme.colorScheme.primary),
             keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
             keyboardActions = KeyboardActions(onDone = { done(value.text) }),
@@ -706,16 +795,19 @@ private fun TerminalNameField(title: String, done: (String?) -> Unit) {
 
 @Composable
 private fun TerminalFrame(modifier: Modifier, content: @Composable () -> Unit) {
-    // The design's session tile: a white rounded card around the dark screen. The terminal is a
-    // native rectangle, so the margin is what keeps its corners inside the rounded card.
-    val shape = RoundedCornerShape(14.dp)
-    Surface(
-        modifier.softShadow(shape),
-        color = MaterialTheme.colorScheme.surface,
-        shape = shape,
-        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
-    ) {
-        Box(Modifier.padding(6.dp)) { content() }
+    Box(modifier.background(ShellSurface).padding(12.dp)) { content() }
+}
+
+@Composable
+private fun SessionTab(selected: Boolean, onClick: () -> Unit, label: @Composable () -> Unit, modifier: Modifier) {
+    Column(modifier.clickable(onClick = onClick).semantics { this.selected = selected }
+        .width(IntrinsicSize.Max)) {
+        Box(Modifier.padding(horizontal = 14.dp, vertical = 13.dp)) {
+            androidx.compose.runtime.CompositionLocalProvider(LocalContentColor provides if (selected) Color.White else ShellMuted) {
+                ProvideTextStyle(MaterialTheme.typography.labelLarge, label)
+            }
+        }
+        Box(Modifier.fillMaxWidth().height(2.dp).background(if (selected) ShellAccent else Color.Transparent))
     }
 }
 
@@ -765,7 +857,7 @@ private fun TerminalStatusLine(
     val viewing = state.viewing
     val share = current?.let { sharing.shares[it.id] }
     val involved = sharing.shares.isNotEmpty() || sharing.remote.isNotEmpty()
-    val kept = if (viewing != null) " The terminal below shows the last content received." else ""
+    val kept = if (viewing != null) " The terminal above shows the last content received." else ""
     val connection =
         when {
             !sharing.linked || !involved || sharing.relay == RelayState.ONLINE -> null
@@ -777,11 +869,9 @@ private fun TerminalStatusLine(
     val text =
         connection
             ?: when {
-                viewing?.input == true ->
-                    "You can type · ${viewing.title} on ${viewing.sourceName}, ${viewing.cols}×${viewing.rows} there. What you type runs on ${viewing.sourceName}." +
-                        (sharing.typingNotice?.let { " $it" } ?: "")
-                viewing != null ->
-                    "View only · ${viewing.title} on ${viewing.sourceName}, ${viewing.cols}×${viewing.rows} there. You cannot type here."
+                viewing != null -> "Encrypted   ·   Connected   ·   " +
+                    (if (viewing.input) "Typing on ${viewing.sourceName}" else "Viewing ${viewing.sourceName}") +
+                    (sharing.typingNotice?.let { "   ·   $it" } ?: "")
                 share != null -> {
                     val names = sharing.devices.associate { it.id to it.name }
                     fun named(ids: Collection<String>) = ids.joinToString { names[it] ?: "a paired device" }
@@ -793,7 +883,7 @@ private fun TerminalStatusLine(
                 }
                 !state.canStart -> "$TERMINAL_SESSION_LIMIT of $TERMINAL_SESSION_LIMIT terminals are open."
                 current?.running == false -> "The shell has ended."
-                else -> return
+                else -> if (current == null) "Ready" else "Local session"
             }
     Row(
         Modifier.fillMaxWidth().semantics { liveRegion = LiveRegionMode.Polite },
@@ -803,7 +893,7 @@ private fun TerminalStatusLine(
         Text(
             text,
             Modifier.weight(1f, fill = false),
-            color = if (connection != null) MaterialTheme.colorScheme.error else WorkspaceStyle.muted,
+            color = if (connection != null) MaterialTheme.colorScheme.error else ShellMuted,
             style = MaterialTheme.typography.bodySmall,
         )
         if (connection != null)

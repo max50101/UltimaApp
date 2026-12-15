@@ -24,6 +24,7 @@ data class TerminalPreferences(
     val startNew: Boolean = false,
     /** The verifier itself stays in this computer's key store. */
     val startPassword: Boolean = false,
+    val detached: Boolean = false,
 )
 
 /** Kept in the workspace's local database only: never synchronized, never in the outbox. */

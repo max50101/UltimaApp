@@ -139,7 +139,7 @@ internal fun AppOutlinedButton(
     modifier: Modifier = Modifier,
     enabled: Boolean = true,
     shape: Shape = RoundedCornerShape(9.dp),
-    colors: ButtonColors = ButtonDefaults.outlinedButtonColors(contentColor = WorkspaceStyle.ink),
+    colors: ButtonColors = ButtonDefaults.outlinedButtonColors(contentColor = MaterialTheme.colorScheme.onSurface),
     contentPadding: PaddingValues = PaddingValues(horizontal = 14.dp, vertical = 9.dp),
     content: @Composable RowScope.() -> Unit,
 ) {

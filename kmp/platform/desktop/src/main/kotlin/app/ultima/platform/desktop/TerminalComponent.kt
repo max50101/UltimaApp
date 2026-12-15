@@ -9,6 +9,7 @@ import com.jediterm.terminal.emulator.ColorPalette
 import com.jediterm.core.util.TermSize
 import com.jediterm.terminal.TerminalColor
 import com.jediterm.terminal.TerminalStarter
+import com.jediterm.terminal.TextStyle
 import com.jediterm.terminal.model.StyleState
 import com.jediterm.terminal.model.TerminalTextBuffer
 import com.jediterm.terminal.ui.TerminalPanel
@@ -114,7 +115,7 @@ class TerminalComponent(
         grid?.let {
             JScrollPane(widget).apply {
                 border = BorderFactory.createEmptyBorder()
-                viewport.background = java.awt.Color(0x24, 0x25, 0x32)
+                viewport.background = java.awt.Color(0x15, 0x1A, 0x24)
                 addComponentListener(
                     object : ComponentAdapter() {
                         override fun componentResized(event: ComponentEvent) = fit()
@@ -327,9 +328,12 @@ class TerminalComponent(
 
         override fun getTerminalColorPalette() = DarkPalette
 
-        override fun getDefaultBackground() = TerminalColor.rgb(0x24, 0x25, 0x32)
+        // JediTerm applies the composite style on RIS (including each remote snapshot).
+        override fun getDefaultStyle() = TextStyle(defaultForeground, defaultBackground)
 
-        override fun getDefaultForeground() = TerminalColor.rgb(0xE6, 0xE8, 0xF0)
+        override fun getDefaultBackground() = TerminalColor.rgb(0x15, 0x1A, 0x24)
+
+        override fun getDefaultForeground() = TerminalColor.rgb(0xF4, 0xF6, 0xFC)
     }
 
     /** Higher contrast for ANSI status lines and diffs on the dark surface. RGB and 256-colour

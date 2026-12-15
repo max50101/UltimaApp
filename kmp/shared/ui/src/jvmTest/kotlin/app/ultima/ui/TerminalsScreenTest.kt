@@ -29,8 +29,10 @@ class TerminalsScreenTest {
             assertTrue(events.isEmpty())
             onNodeWithText("Apply for this session").performClick()
             assertEquals(TerminalsIntent.TerminalAppAccess(DesktopApp.TELEGRAM, AppAccess.CONTROL), events.last())
+            onNodeWithText("Apps").performClick()
             onNodeWithText("Share app window…").performClick()
             assertEquals(TerminalsIntent.ShareWindow, events.last())
+            onNodeWithText("Apps").performClick()
             onNodeWithText("Open Telegram · PC").performClick()
             assertEquals(TerminalsIntent.DetachScreen(remoteKey(app)), events.last())
             state = state.copy(
@@ -59,6 +61,36 @@ class TerminalsScreenTest {
             assertEquals(TerminalsIntent.FileAccess(TerminalFolder("/Users/test/Projects", true)), events.single())
         }
 
+    @org.junit.Test(timeout = 30000)
+    fun compactShellKeepsItsHostAndProvidesActionsWithoutTheSidebar() =
+        runDesktopComposeUiTest(width = 780, height = 680) {
+            val remote = RemoteTerminal("mac", "MacBook Air", "one", "Build", 80, 24)
+            val state = TerminalsState(viewing = remote, filesAvailable = true,
+                sharing = TerminalSharingStatus(true, RelayState.ONLINE, remote = listOf(remote)))
+            setContent { TerminalsScreen(state, {}, { _, _ -> }) }
+            onNodeWithTag("terminal-sidebar").assertDoesNotExist()
+            onNodeWithText("MacBook Air").assertIsDisplayed()
+            onNodeWithText("View only").assertIsDisplayed()
+            onNodeWithContentDescription("More actions").performClick()
+            onNodeWithText("Files").performClick()
+            onNodeWithText("File access on this computer").assertIsDisplayed()
+        }
+
+    @org.junit.Test(timeout = 30000)
+    fun filesMenuNavigatesToIncomingFiles() =
+        runDesktopComposeUiTest(width = 1280, height = 800) {
+            var activity by mutableStateOf(ActivityState(loading = false, destination = WorkspaceDestination.TERMINALS))
+            setContent {
+                DesktopWorkspaceScreen(TaskBoardState(loading = false), activity, {},
+                    { if (it is ActivityIntent.Navigate) activity = activity.copy(destination = it.destination) },
+                    terminals = TerminalsState(filesAvailable = true))
+            }
+            onNodeWithText("Files").performClick()
+            onNodeWithText("Open Inbox files").performClick()
+            onNodeWithText("Send a file").assertIsDisplayed()
+            onNodeWithText("New message").assertDoesNotExist()
+        }
+
     private fun sessions(count: Int) =
         List(count) { TerminalSession("t${it + 1}", "Terminal ${it + 1}", 80, 24, it != 1) }
 
@@ -81,16 +113,20 @@ class TerminalsScreenTest {
             }
             onNodeWithText("Fullscreen").performClick()
             onNodeWithText("Exit fullscreen").performClick()
+            onNodeWithContentDescription("More actions").performClick()
             onNodeWithText("Copy").performClick()
+            onNodeWithContentDescription("More actions").performClick()
             onNodeWithText("Paste").performClick()
             assertEquals(listOf(false, true), clipboard)
             state = state.copy(viewing = remote, sharing = TerminalSharingStatus(true, RelayState.ONLINE, remote = listOf(remote)))
+            onNodeWithContentDescription("More actions").performClick()
             onNodeWithText("Paste").assertIsNotEnabled()
             onNodeWithText("Copy").assertIsEnabled()
             state = state.copy(viewing = remote.copy(input = true))
             onNodeWithText("Paste").assertIsEnabled()
             state = state.copy(sharing = state.sharing.copy(relay = RelayState.OFFLINE))
             onNodeWithText("Paste").assertIsNotEnabled()
+            onNodeWithText("Copy").performClick()
             onNodeWithContentDescription("Terminal settings").performClick()
             onNodeWithContentDescription("Adaptive 1080p for emulators").assertIsOff().performClick().assertIsOn()
         }
@@ -139,6 +175,8 @@ class TerminalsScreenTest {
             var state by mutableStateOf(TerminalsState(sessions(2), "t1"))
             val events = mutableListOf<TerminalsIntent>()
             var menu = false
+            var detached by mutableStateOf(false)
+            var fullscreen by mutableStateOf(false)
             setContent {
                 DesktopWorkspaceScreen(
                     TaskBoardState(loading = false),
@@ -151,6 +189,10 @@ class TerminalsScreenTest {
                         if (it is TerminalsIntent.Select) state = state.copy(selected = it.id)
                     },
                     terminalSurface = { session, _ -> Text("surface ${session.id}") },
+                    toggleTerminalWindow = { detached = !detached },
+                    terminalWindow = if (detached) ({ content -> content() }) else null,
+                    terminalFullscreen = fullscreen,
+                    toggleTerminalFullscreen = { fullscreen = !fullscreen },
                     workspaceActions = {
                         WorkspaceMenu("Personal", true, false, {}, {}, {}) { menu = it }
                     },
@@ -174,6 +216,18 @@ class TerminalsScreenTest {
             onNodeWithText("Terminal 2 (ended)").performClick()
             onNodeWithText("surface t2").assertExists()
             onNodeWithText("surface t1").assertDoesNotExist()
+            onNodeWithTag("navigation-TASKS").assertExists()
+            onNodeWithText("Fullscreen").performClick()
+            onNodeWithTag("navigation-TASKS").assertDoesNotExist()
+            onNodeWithText("Exit fullscreen").performClick()
+            onNodeWithText("Detach").performClick()
+            onNodeWithText("Dock here").assertExists()
+            onNodeWithTag("navigation-TASKS").performClick()
+            onNodeWithText("surface t2").assertExists()
+            onNodeWithText("Dock").assertExists()
+            onNodeWithTag("navigation-TERMINALS").performClick()
+            onNodeWithText("Dock here").performClick()
+            onNodeWithText("surface t2").assertExists()
             onNodeWithText("The shell has ended.").assertExists()
             onNodeWithText("Ended").assertExists()
             onNodeWithContentDescription("Close Terminal 2").performClick()
@@ -288,7 +342,7 @@ class TerminalsScreenTest {
             state = state.copy(viewing = remote)
             onNodeWithText("remote r1").assertExists()
             onNodeWithText("local t1").assertDoesNotExist()
-            onNodeWithText("View only · Terminal 3 on Laptop, 120×40 there. You cannot type here.")
+            onNodeWithText("Encrypted   ·   Connected   ·   Viewing Laptop")
                 .assertExists()
             onNodeWithContentDescription("Close Terminal 1").assertDoesNotExist()
             onNodeWithContentDescription("Show Terminal 1 on my devices").assertDoesNotExist()
@@ -297,7 +351,7 @@ class TerminalsScreenTest {
             state =
                 state.copy(sharing = TerminalSharingStatus(true, RelayState.OFFLINE, remote = listOf(remote)))
             onNodeWithText("remote r1").assertExists()
-            onNodeWithText("The terminal below shows the last content received.", substring = true)
+            onNodeWithText("The terminal above shows the last content received.", substring = true)
                 .assertExists()
             onNodeWithText("Reconnect").assertExists()
         }
@@ -397,13 +451,13 @@ class TerminalsScreenTest {
             val remote = RemoteTerminal("desktop", "Desktop", "r1", "build", 100, 30, input = true)
             state = TerminalsState(sharing = TerminalSharingStatus(true, RelayState.ONLINE, remote = listOf(remote)), viewing = remote)
             onNodeWithText("You can type").assertExists()
-            onNodeWithText("You can type · build on Desktop, 100×30 there. What you type runs on Desktop.").assertExists()
+            onNodeWithText("Encrypted   ·   Connected   ·   Typing on Desktop").assertExists()
             state = state.copy(sharing = state.sharing.copy(typingNotice = "That paste is over 256 KB, so none of it was typed."))
-            onNodeWithText("What you type runs on Desktop. That paste is over 256 KB, so none of it was typed.", substring = true).assertExists()
+            onNodeWithText("Typing on Desktop   ·   That paste is over 256 KB, so none of it was typed.", substring = true).assertExists()
             val viewOnly = remote.copy(input = false)
             state = TerminalsState(sharing = TerminalSharingStatus(true, RelayState.ONLINE, remote = listOf(viewOnly)), viewing = viewOnly)
             onNodeWithText("View only").assertExists()
-            onNodeWithText("You cannot type here.", substring = true).assertExists()
+            onNodeWithText("Viewing Desktop", substring = true).assertExists()
         }
 
     private val pixel = DeviceScreen("emulator-5554", "Pixel_10_Pro", 1000, 2000, true)
@@ -446,6 +500,29 @@ class TerminalsScreenTest {
                 assertEquals(full, bounds())
                 assertEquals(1, mounts)
             }
+        }
+
+    @org.junit.Test(timeout = 30000)
+    fun tiledEmulatorsUseIndependentInputAndReturnToSplit() =
+        runDesktopComposeUiTest(width = 1400, height = 900) {
+            var state by mutableStateOf(TerminalsState(sessions(1), "t1",
+                pane = pane(pixel, DeviceScreen("emulator-5556", "Tablet", 1080, 2400, true))))
+            val events = mutableListOf<TerminalsIntent>()
+            setContent {
+                TerminalsScreen(state, {
+                    events += it
+                    if (it is TerminalsIntent.TileScreens) state = state.copy(pane = state.pane.copy(tiled = it.enabled))
+                }, { _, _ -> Text("Live shell") }, emulatorPicture = { screen, modifier, _ -> Text(screen.key, modifier) })
+            }
+            onNodeWithText("Tile").performClick()
+            onNodeWithTag("emulator-tiles").assertIsDisplayed()
+            val first = onNodeWithText("emulator-5554").fetchSemanticsNode().boundsInRoot
+            val second = onNodeWithText("emulator-5556").fetchSemanticsNode().boundsInRoot
+            assertTrue(first.right <= second.left)
+            onAllNodesWithText("Home")[1].performClick()
+            assertEquals(TerminalsIntent.ScreenEvent(ScreenInput.Key(ScreenKey.HOME), "emulator-5556"), events.last())
+            onNodeWithText("Split").performClick()
+            onNodeWithText("Live shell").assertIsDisplayed()
         }
 
     @org.junit.Test(timeout = 30000)

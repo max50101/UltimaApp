@@ -2,7 +2,7 @@ package app.ultima.ui
 
 import androidx.compose.foundation.layout.*
 import androidx.compose.material3.*
-import androidx.compose.runtime.Composable
+import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.unit.dp
@@ -41,7 +41,14 @@ fun DesktopWorkspaceScreen(
     terminalClipboard: (paste: Boolean) -> Unit = {},
     allowHd: Boolean = false,
     onAllowHd: (Boolean) -> Unit = {},
+    toggleTerminalWindow: (() -> Unit)? = null,
+    showTerminalWindow: () -> Unit = {},
+    terminalWindow: (@Composable (@Composable () -> Unit) -> Unit)? = null,
 ) {
+    var openFiles by remember { mutableStateOf(false) }
+    LaunchedEffect(activity.destination) {
+        if (activity.destination != WorkspaceDestination.TERMINALS) openFiles = false
+    }
     WorkspaceTheme {
         Surface(Modifier.fillMaxSize(), color = WorkspaceStyle.canvas) {
             if (locked)
@@ -64,7 +71,22 @@ fun DesktopWorkspaceScreen(
             else
                 BoxWithConstraints(Modifier.fillMaxSize().safeDrawingPadding()) {
                     val wide = maxWidth >= 1000.dp
-                    val immersive = terminalFullscreen && activity.destination == WorkspaceDestination.TERMINALS
+                    val detached = terminalWindow != null
+                    val immersive = !detached && terminalFullscreen && activity.destination == WorkspaceDestination.TERMINALS
+                    val terminalContent: @Composable () -> Unit = {
+                        TerminalsScreen(
+                            terminals, onTerminals, terminalSurface, remoteTerminalSurface,
+                            emulatorPicture, showEmulatorWindow, terminalFullscreen, toggleTerminalFullscreen,
+                            terminalClipboard, allowHd, onAllowHd,
+                            embedded = !detached,
+                            toggleWindow = toggleTerminalWindow,
+                            openInboxFiles = if (WorkspaceDestination.INBOX in activity.hidden) null else ({
+                                openFiles = true
+                                onActivity(ActivityIntent.Navigate(WorkspaceDestination.INBOX))
+                            }),
+                        )
+                    }
+                    terminalWindow?.invoke(terminalContent)
                     Row(Modifier.fillMaxSize()) {
                         if (wide && !immersive)
                             WorkspaceSidebar(
@@ -128,21 +150,22 @@ fun DesktopWorkspaceScreen(
                                             chooseFile,
                                             saveFile,
                                             attachFile,
+                                            startWithFiles = openFiles,
                                         )
                                     WorkspaceDestination.TERMINALS ->
-                                        TerminalsScreen(
-                                            terminals,
-                                            onTerminals,
-                                            terminalSurface,
-                                            remoteTerminalSurface,
-                                            emulatorPicture,
-                                            showEmulatorWindow,
-                                            terminalFullscreen,
-                                            toggleTerminalFullscreen,
-                                            terminalClipboard,
-                                            allowHd,
-                                            onAllowHd,
-                                        )
+                                        if (!detached) terminalContent()
+                                        else Column(
+                                            Modifier.align(androidx.compose.ui.Alignment.Center),
+                                            horizontalAlignment = androidx.compose.ui.Alignment.CenterHorizontally,
+                                        ) {
+                                            Text("Terminals are open in a separate window")
+                                            Row {
+                                                TextButton(onClick = showTerminalWindow) { Text("Show window") }
+                                                toggleTerminalWindow?.let { dock ->
+                                                    TextButton(onClick = dock) { Text("Dock here") }
+                                                }
+                                            }
+                                        }
                                 }
                             }
                             if (!immersive) Box(

@@ -17,6 +17,7 @@ import app.ultima.platform.desktop.TerminalCommand
 import app.ultima.platform.desktop.TerminalComponent
 import app.ultima.platform.desktop.chooseTransferFile
 import app.ultima.platform.desktop.chooseWorkspaceDirectory
+import app.ultima.presentation.ActivityIntent
 import app.ultima.presentation.FileIntent
 import app.ultima.presentation.InboxIntent
 import app.ultima.presentation.PaneLayout
@@ -139,20 +140,39 @@ internal fun DesktopApplication(controller: DesktopController, exit: () -> Unit)
         }
     }
     val mainWindow = rememberWindowState(width = 1440.dp, height = 900.dp)
-    var beforeFullscreen by remember { mutableStateOf<WindowPlacement?>(null) }
-    val fullscreen = mainWindow.placement == WindowPlacement.Fullscreen
+    val terminalWindowState = key(session) { rememberWindowState(width = 1160.dp, height = 780.dp) }
+    var terminalFrame by remember(session) { mutableStateOf<java.awt.Frame?>(null) }
+    val available = !state.locked && activity?.hidden?.contains(WorkspaceDestination.TERMINALS) == false
+    val inTerminals = activity?.destination == WorkspaceDestination.TERMINALS
+    var visited by remember(session, available) { mutableStateOf(false) }
+    LaunchedEffect(session, available, inTerminals) {
+        if (available && inTerminals) visited = true
+    }
+    val detached = available && (visited || inTerminals) && terminals?.preferences?.detached == true
+    val host = if (detached) terminalWindowState else mainWindow
+    var beforeFullscreen by remember(host) { mutableStateOf<WindowPlacement?>(null) }
+    val fullscreen = host.placement == WindowPlacement.Fullscreen
     fun toggleFullscreen() {
         if (fullscreen) {
-            mainWindow.placement = beforeFullscreen ?: WindowPlacement.Floating
+            host.placement = beforeFullscreen ?: WindowPlacement.Floating
             beforeFullscreen = null
         } else {
-            beforeFullscreen = mainWindow.placement
-            mainWindow.placement = WindowPlacement.Fullscreen
+            beforeFullscreen = host.placement
+            host.placement = WindowPlacement.Fullscreen
         }
     }
-    LaunchedEffect(state.locked, activity?.destination, fullscreen) {
-        if (beforeFullscreen != null && fullscreen &&
-            (state.locked || activity?.destination != WorkspaceDestination.TERMINALS)) toggleFullscreen()
+    fun toggleWindow() {
+        if (session == null || controller.state.value.session !== session) return
+        if (fullscreen) toggleFullscreen()
+        if (detached) {
+            controller.sendActivity(ActivityIntent.Navigate(WorkspaceDestination.TERMINALS))
+            mainWindow.isMinimized = false
+        }
+        controller.sendTerminals(TerminalsIntent.DetachWorkspace(!detached))
+    }
+    LaunchedEffect(available, inTerminals, detached, fullscreen) {
+        if (beforeFullscreen != null && fullscreen && (!available || (!detached && !inTerminals)))
+            toggleFullscreen()
         if (!fullscreen) beforeFullscreen = null
     }
     Window(
@@ -187,7 +207,7 @@ internal fun DesktopApplication(controller: DesktopController, exit: () -> Unit)
                         val fileState by session.fileState.collectAsState()
                         val terminalState by session.terminalState.collectAsState()
                         // The native terminal widget cannot be drawn under a menu or dialog.
-                        val terminalCovered = mainOverlay
+                        val terminalCovered = !detached && mainOverlay
                         val widgets = remember(session) { TerminalWidgets() }
                         DisposableEffect(widgets) { onDispose { widgets.disposeAll() } }
                         SideEffect {
@@ -291,6 +311,26 @@ internal fun DesktopApplication(controller: DesktopController, exit: () -> Unit)
                                 showEmulatorWindow = emulatorWindows::show,
                                 allowHd = allowHd,
                                 onAllowHd = { allowHd = it },
+                                toggleTerminalWindow = ::toggleWindow,
+                                showTerminalWindow = {
+                                    terminalWindowState.isMinimized = false
+                                    terminalFrame?.toFront()
+                                    terminalFrame?.requestFocus()
+                                },
+                                terminalWindow = if (!detached) null else { content ->
+                                    Window(
+                                        onCloseRequest = ::toggleWindow,
+                                        title = "Ultima · Terminals",
+                                        icon = icon,
+                                        state = terminalWindowState,
+                                    ) {
+                                        DisposableEffect(window) {
+                                            terminalFrame = window
+                                            onDispose { terminalFrame = null }
+                                        }
+                                        content()
+                                    }
+                                },
                                 terminalFullscreen = fullscreen,
                                 toggleTerminalFullscreen = ::toggleFullscreen,
                                 terminalClipboard = { paste ->

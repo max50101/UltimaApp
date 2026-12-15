@@ -25,6 +25,42 @@ import org.junit.Assume
 
 class TerminalComponentTest {
     @Test
+    fun remoteResetKeepsThePromptOnTheDarkSurface() = runBlocking {
+        Assume.assumeFalse("Needs a display", GraphicsEnvironment.isHeadless())
+        val io = object : TerminalIo {
+            override val output = kotlinx.coroutines.flow.flowOf(
+                "\u001bcMacBook % ".toByteArray()
+            )
+            override fun screenThenOutput(maxBytes: Int) = output
+            override fun input(bytes: ByteArray) = Unit
+            override fun resize(cols: Int, rows: Int) = Unit
+        }
+        lateinit var terminal: TerminalComponent
+        SwingUtilities.invokeAndWait { terminal = TerminalComponent(io, emptyFlow()) }
+        try {
+            val widget = (terminal.component as javax.swing.JScrollPane).viewport.view as JediTermWidget
+            val buffer = widget.terminalTextBuffer
+            withTimeout(5000) {
+                while (true) {
+                    buffer.lock()
+                    try {
+                        val line = buffer.getLine(0)
+                        if (line.text.startsWith("MacBook %")) {
+                            val style = checkNotNull(line.getStyleAt(0))
+                            assertEquals(com.jediterm.terminal.TerminalColor.rgb(21, 26, 36), style.background)
+                            assertEquals(com.jediterm.terminal.TerminalColor.rgb(244, 246, 252), style.foreground)
+                            break
+                        }
+                    } finally { buffer.unlock() }
+                    delay(20)
+                }
+            }
+        } finally {
+            SwingUtilities.invokeAndWait { terminal.dispose() }
+        }
+    }
+
+    @Test
     fun fullScreenOutputUsesSourceDimensionsBeforeTheFirstResizeEvent() = runBlocking {
         Assume.assumeFalse("Needs a display", GraphicsEnvironment.isHeadless())
         val io = object : TerminalIo {

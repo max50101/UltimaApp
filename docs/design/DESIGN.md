@@ -18,7 +18,7 @@ Found on 2026-11-22: the tokens, typography, shapes, sidebar and the shared scre
 | Shared inbox | Done 2026-11-23: **Send something** in the page head; each file, shared file and text entry starts with the icon tile, name, one line of detail and a state badge; received text in a grey box; the empty state as the blue note; quieter explanations in the composer |
 | Reminders | Done 2026-11-23. The prototype has no Reminders screen, so the screen uses the design's own parts: the small line above the title, a state badge on **Desktop delivery**, the amber callout when notifications are unavailable, and each reminder as a timeline row (coloured line, title, time, state badge) |
 | Devices | Done 2026-11-23: **Add a device** in the page head; a state badge on **Connection status**; **Your devices** and **Pairing requests** as one panel each with rows, a state badge per device and the count in the panel head; the pairing form and the Add-a-device card as design panels; recovery and re-pairing notices as amber callouts |
-| Terminals | Done 2026-11-23, look only: the terminal sits in the design's rounded white tile with the soft shadow; a state label (Private, Shared, View only, Ended) in the row of controls; **New terminal** as the primary button. The layout stays the compact one of `terminals-comfort.md` |
+| Terminals | Updated 2026-12-15. The dedicated dark workspace has a collapsible device sidebar, session tabs, a host toolbar and a connection footer. |
 
 Kept from the application where the prototype has no counterpart: the completion checkbox on a task card (the prototype completes only by moving), and "No date" when a task has no planned date.
 
@@ -32,7 +32,7 @@ Shared inbox keeps one panel per entry instead of one "Ready to pick up" panel, 
 
 Devices keeps the title "Server & devices" and the three counters, because this screen is also where the server connection is managed. The device table has no Connection, Last sync and Capabilities columns: the server reports only a device's name and whether it is revoked. The "Personal server" and "Beyond your home network" panels are not added.
 
-Terminals does not follow the prototype's layout on purpose. The prototype shows a large page head, a grid of small tiles and two explanation panels; the owner found that too heavy in use, and `docs/implementation/terminals-comfort.md` (2026-11-22) replaced it with one row of controls, one status line and one terminal that gets the rest of the window. That later decision stands.
+The [approved terminal proposal](ultima-terminals-proposal.pdf) supersedes the earlier terminal tile layout on desktop. The dark terminal opens inside the light workspace with its session sidebar collapsed. Fullscreen hides the workspace navigation. Detach moves the same sessions to a separate window. Dock or close that window to return to the embedded layout. At widths below 1040 dp the sidebar collapses and Apps, Files, Detach or Dock, and fullscreen move into More. Choose Tile to show two emulators together, or Split to keep the shell visible beside a device. Detached windows remain reachable in the sidebar or the compact window strip. The Mac picker separates showing an app from sharing an individual window, with control off by default.
 
 ## Open the design
 
@@ -59,7 +59,7 @@ The status board remains the primary screen. Twelve sample tasks stay organized 
 | Time | Confirmed totals, illustrative weekly chart, current timer, history and overlap review explanation |
 | Focus | Rule name, applications/tasks, ANY/ALL condition, release time and device setup status |
 | Shared inbox | Sample text/files, explicit recipient selection, in-memory send queue and transfer explanations |
-| Terminals | Planned feature (ADR-026). Up to six sample sessions started inside Ultima, a per-session “Show on my devices” switch, enlarge/close, a viewer preview of what a paired desktop sees, and view-only/privacy explanations |
+| Terminals | Updated 2026-12-15. The dedicated dark workspace has a collapsible device sidebar, session tabs, a host toolbar and a connection footer. |
 | Devices | Sample device inventory, capabilities, personal-server explanation and pairing flow preview |
 | Settings | macOS System Settings layout: searchable section list (General, Features, Notifications, Appearance, Privacy, Design playground) beside grouped rows with switches. Features decides which destinations appear in the menu |
 

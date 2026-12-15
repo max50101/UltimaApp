@@ -93,6 +93,7 @@ data class EmulatorPaneState(
     val sharing: Boolean = false,
     /** The keys of the screens that are in a window of their own (ADR-040), in the order they were opened. */
     val windows: List<String> = emptyList(),
+    val tiled: Boolean = false,
     val windowBounds: Map<String, EmulatorWindowBounds> = emptyMap(),
 ) {
     /** Every emulator there is, in the pane or in a window, this computer's first. */
@@ -104,6 +105,10 @@ data class EmulatorPaneState(
     /** What the pane can show: every emulator that is not in a window. */
     val inPane: List<PaneScreen>
         get() = items.filterNot { it.key in windows }
+
+    /** At most two live emulator streams. App windows stay separate. */
+    val tiles: List<PaneScreen>
+        get() = if (open && tiled) inPane.filterNot { it.application }.take(2) else emptyList()
 
     /** [selected] holds the key of what the pane shows. */
     val shown: PaneScreen?
@@ -175,6 +180,7 @@ sealed interface TerminalsIntent {
     data class AllowTyping(val id: String, val allowed: Boolean) : TerminalsIntent
 
     /** Font size one step up or down; zero returns to the default. */
+    data class DetachWorkspace(val detached: Boolean) : TerminalsIntent
     data class Zoom(val step: Int) : TerminalsIntent
 
     /** Closes the selected local terminal; does nothing while a remote one is watched. */
@@ -203,6 +209,9 @@ sealed interface TerminalsIntent {
     /** Whether those devices may tap, swipe and type. Needs [OfferScreens]. */
     data class ControlScreens(val enabled: Boolean) : TerminalsIntent
 
+    /** Compare two emulator screens without detaching either one. */
+    data class TileScreens(val enabled: Boolean) : TerminalsIntent
+
     /** Shows another running emulator in the pane. */
     data class ChooseScreen(val id: String) : TerminalsIntent
 
@@ -219,7 +228,7 @@ sealed interface TerminalsIntent {
 
     /**
      * A touch, key or text for an emulator: the one shown in the pane when [key] is null, else
-     * the one with that key, which must be in a window.
+     * the one with that key, which must be in a window or a visible tile.
      */
     data class ScreenEvent(val event: ScreenInput, val key: String? = null) : TerminalsIntent
 }
@@ -597,7 +606,7 @@ class TerminalsPresenter(
             is TerminalsIntent.Pane -> {
                 if (screens != null)
                     mutable.update {
-                        val pane = it.pane.copy(open = intent.open)
+                        val pane = it.pane.copy(open = intent.open, tiled = false)
                         // While a window keeps the emulators listed, opening the pane starts no
                         // new look that would settle its choice: one that is gone or in a window
                         // gives way here to the first emulator the pane has.
@@ -636,10 +645,18 @@ class TerminalsPresenter(
                 }
                 return
             }
+            is TerminalsIntent.TileScreens -> {
+                mutable.update { state ->
+                    val pane = state.pane
+                    val enabled = intent.enabled && pane.open && pane.inPane.count { !it.application } >= 2
+                    state.copy(pane = pane.copy(tiled = enabled))
+                }
+                return
+            }
             is TerminalsIntent.ChooseScreen -> {
                 mutable.update { state ->
                     if (state.pane.inPane.any { it.key == intent.id })
-                        state.copy(pane = state.pane.copy(selected = intent.id))
+                        state.copy(pane = state.pane.copy(selected = intent.id, tiled = false))
                     else state
                 }
                 return
@@ -680,6 +697,7 @@ class TerminalsPresenter(
                             pane.copy(
                                 open = pane.open && next != null,
                                 windows = pane.windows + intent.key,
+                                tiled = false,
                                 selected = if (pane.selected == intent.key) next ?: pane.selected else pane.selected,
                             )
                     )
@@ -694,7 +712,7 @@ class TerminalsPresenter(
                         pane =
                             // Asked for by the user, the emulator is shown in the pane, opened
                             // for it; otherwise only a pane that shows nothing takes it.
-                            if (intent.show) pane.copy(open = true, selected = intent.key)
+                            if (intent.show) pane.copy(open = true, selected = intent.key, tiled = false)
                             else if (pane.shown != null) pane
                             else pane.copy(selected = intent.key)
                     )
@@ -702,14 +720,15 @@ class TerminalsPresenter(
                 return
             }
             is TerminalsIntent.ScreenEvent -> {
-                // Without a key, only the emulator the pane shows can be touched, and only while
-                // the pane is open; with a key, only an emulator that is in a window. Either way
-                // another device's emulator only while that device allows it.
+                // Recheck the visible targets when handling queued input.
                 val pane = mutable.value.pane
-                val shown =
-                    (if (intent.key == null) pane.shown?.takeIf { pane.open }
-                    else pane.items.find { it.key == intent.key && it.key in pane.windows })
-                        ?.takeIf { it.control } ?: return
+                val tiles = pane.tiles
+                val shown = when {
+                    intent.key in pane.windows -> pane.items.find { it.key == intent.key }
+                    tiles.size == 2 -> tiles.find { it.key == intent.key }
+                    intent.key == null && pane.open -> pane.shown
+                    else -> null
+                }?.takeIf { it.control } ?: return
                 try {
                     io(shown.key)?.input(intent.event)
                 } catch (cancelled: CancellationException) {
@@ -724,7 +743,7 @@ class TerminalsPresenter(
         if (intent is TerminalsIntent.Select) {
             mutable.update {
                 if (it.sessions.any { s -> s.id == intent.id })
-                    it.copy(selected = intent.id, viewing = null)
+                    it.copy(pane = it.pane.copy(tiled = false), selected = intent.id, viewing = null)
                 else it
             }
             return
@@ -734,7 +753,8 @@ class TerminalsPresenter(
             return
         }
         if (intent is TerminalsIntent.ShareNew || intent is TerminalsIntent.TypeNew ||
-            intent is TerminalsIntent.StartNew || intent is TerminalsIntent.StartPassword || intent is TerminalsIntent.Zoom
+            intent is TerminalsIntent.StartNew || intent is TerminalsIntent.StartPassword ||
+            intent is TerminalsIntent.Zoom || intent is TerminalsIntent.DetachWorkspace
         ) {
             preferencesGate.withLock {
                 val now = mutable.value.preferences
@@ -743,6 +763,7 @@ class TerminalsPresenter(
                     is TerminalsIntent.TypeNew -> now.copy(typeNew = intent.enabled)
                     is TerminalsIntent.StartNew -> now.copy(startNew = intent.enabled)
                     is TerminalsIntent.StartPassword -> now.copy(startPassword = intent.password != null)
+                    is TerminalsIntent.DetachWorkspace -> now.copy(detached = intent.detached)
                     is TerminalsIntent.Zoom -> now.copy(
                         fontSize =
                             if (intent.step == 0) TERMINAL_FONT_DEFAULT
@@ -753,7 +774,7 @@ class TerminalsPresenter(
                     changed,
                     password = (intent as? TerminalsIntent.StartPassword)?.password,
                     reenable = intent is TerminalsIntent.StartNew && changed.startNew,
-                    zoom = intent is TerminalsIntent.Zoom,
+                    appearanceOnly = intent is TerminalsIntent.Zoom || intent is TerminalsIntent.DetachWorkspace,
                 )
             }
             return
@@ -764,8 +785,8 @@ class TerminalsPresenter(
                 val at = tabs.indexOf(state.viewing ?: state.sessions.find { it.id == state.selected })
                 if (tabs.size < 2 || at < 0) return@update state
                 when (val next = tabs[(at + (if (intent.forward) 1 else -1) + tabs.size) % tabs.size]) {
-                    is RemoteTerminal -> state.copy(viewing = next)
-                    is TerminalSession -> state.copy(selected = next.id, viewing = null)
+                    is RemoteTerminal -> state.copy(pane = state.pane.copy(tiled = false), viewing = next)
+                    is TerminalSession -> state.copy(pane = state.pane.copy(tiled = false), selected = next.id, viewing = null)
                     else -> state
                 }
             }
@@ -780,7 +801,7 @@ class TerminalsPresenter(
             mutable.update { state ->
                 state.sharing.remote
                     .find { it.sourceDeviceId == intent.sourceDeviceId && it.id == intent.id }
-                    ?.let { state.copy(viewing = it) } ?: state
+                    ?.let { state.copy(pane = state.pane.copy(tiled = false), viewing = it) } ?: state
             }
             return
         }
@@ -795,12 +816,12 @@ class TerminalsPresenter(
                         if (target.password && intent.password.isBlank())
                             throw SyncFailure("Enter the password set on that computer.")
                         val opened = relay.startRemote(target.deviceId, intent.password)
-                        mutable.update { it.copy(viewing = opened) }
+                        mutable.update { it.copy(pane = it.pane.copy(tiled = false), viewing = opened) }
                     }
                     TerminalsIntent.New -> {
                         if (!mutable.value.canStart) error("limit")
                         val id = host.start()
-                        mutable.update { it.copy(selected = id, viewing = null) }
+                        mutable.update { it.copy(pane = it.pane.copy(tiled = false), selected = id, viewing = null) }
                         val chosen = mutable.value.preferences
                         if (chosen.shareNew)
                             try {
@@ -850,10 +871,10 @@ class TerminalsPresenter(
         password: String? = null,
         reenable: Boolean = false,
         restore: Boolean = false,
-        zoom: Boolean = false,
+        appearanceOnly: Boolean = false,
     ) {
         try {
-            if (!zoom) sharing?.configureStarts(changed, password, reenable)
+            if (!appearanceOnly) sharing?.configureStarts(changed, password, reenable)
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (failure: Exception) {
@@ -869,7 +890,7 @@ class TerminalsPresenter(
             val locked = sharing?.status?.value?.startLocked == true
             state.copy(
                 preferences = if (locked) changed.copy(startNew = false) else changed,
-                error = if (zoom) state.error else null,
+                error = if (appearanceOnly) state.error else null,
             )
         }
         if (restore) return
@@ -878,7 +899,7 @@ class TerminalsPresenter(
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (_: Exception) {
-            if (!zoom) mutable.update {
+            if (!appearanceOnly) mutable.update {
                 it.copy(error = "Terminal settings could not be saved. Check them again after restarting.")
             }
         }

@@ -32,8 +32,9 @@ fun InboxScreen(
     chooseFile: (String) -> Unit = {},
     saveFile: (String, String) -> Unit = { _, _ -> },
     attachFile: () -> Unit = {},
+    startWithFiles: Boolean = false,
 ) {
-    var tab by rememberSaveable { mutableStateOf(InboxTab.MESSAGES) }
+    var tab by rememberSaveable { mutableStateOf(if (startWithFiles) InboxTab.FILES else InboxTab.MESSAGES) }
     var composing by rememberSaveable { mutableStateOf<InboxTab?>(null) }
     var fileRecipient by rememberSaveable { mutableStateOf<String?>(null) }
     val onMessages = tab == InboxTab.MESSAGES

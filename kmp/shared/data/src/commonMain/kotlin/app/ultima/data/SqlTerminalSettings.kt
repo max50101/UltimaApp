@@ -48,6 +48,7 @@ class SqlTerminalSettings(driver: SqlDriver, private val dispatcher: CoroutineDi
             // A hidden feature or invalid policy cannot silently re-arm on a later restart.
             if (requested && !start) q.put(START_NEW, "false")
             TerminalPreferences(
+                detached = stored[DETACHED] == "true",
                 shareNew = stored[SHARE_NEW] == "true",
                 typeNew = stored[TYPE_NEW] == "true",
                 startNew = start,
@@ -63,6 +64,7 @@ class SqlTerminalSettings(driver: SqlDriver, private val dispatcher: CoroutineDi
             q.transaction {
                 q.put(SHARE_NEW, preferences.shareNew.toString())
                 q.put(TYPE_NEW, preferences.typeNew.toString())
+                q.put(DETACHED, preferences.detached.toString())
                 q.put(FONT_SIZE, preferences.fontSize.toString())
                 val start = preferences.startNew && preferences.shareNew && preferences.typeNew &&
                     startsAllowed(q.all().executeAsList().associate { it.name to it.value_ })
@@ -78,6 +80,7 @@ class SqlTerminalSettings(driver: SqlDriver, private val dispatcher: CoroutineDi
         private const val START_PASSWORD = "terminal.start_password"
         private const val SHARE_NEW = "terminal.share_new"
         private const val TYPE_NEW = "terminal.type_new"
+        private const val DETACHED = "terminal.detached"
         private const val FONT_SIZE = "terminal.font_size"
     }
 }
