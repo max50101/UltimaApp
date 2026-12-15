@@ -736,7 +736,9 @@ class TerminalsPresenterTest {
 
         presenter.handle(TerminalsIntent.Pane(true))
         val open = withTimeout(5_000) { presenter.state.first { it.pane.screens.size == 2 } }.pane
-        assertEquals(listOf("emulator-5554", "emulator-5556"), open.tiles.map { it.key })
+        assertTrue(open.tiles.isEmpty())
+        presenter.handle(TerminalsIntent.TileScreens(true))
+        assertEquals(listOf("emulator-5554", "emulator-5556"), presenter.state.value.pane.tiles.map { it.key })
         assertEquals("emulator-5554", open.selected)
         assertEquals(true, open.tools?.available)
         assertEquals(1, screens.watchers)
@@ -747,6 +749,9 @@ class TerminalsPresenterTest {
         // The chosen emulator stops: the pane falls back to the one still running.
         screens.listed.value = listOf(emulator(5554))
         withTimeout(5_000) { presenter.state.first { it.pane.selected == "emulator-5554" } }
+        presenter.handle(TerminalsIntent.TileScreens(true))
+        assertEquals("emulator-5554", presenter.state.value.pane.tiles.single().key)
+        presenter.handle(TerminalsIntent.TileScreens(false))
         presenter.handle(TerminalsIntent.ArrangePane(PaneLayout.STACKED))
         assertEquals(PaneLayout.STACKED, presenter.state.value.pane.layout)
 
@@ -799,8 +804,7 @@ class TerminalsPresenterTest {
 
         presenter.handle(TerminalsIntent.Pane(true))
         withTimeout(5_000) { presenter.state.first { it.pane.shown != null } }
-        assertEquals(2, presenter.state.value.pane.tiles.size)
-        presenter.handle(TerminalsIntent.TileScreens(false))
+        assertTrue(presenter.state.value.pane.tiles.isEmpty())
         presenter.handle(TerminalsIntent.ScreenEvent(tap))
         presenter.handle(TerminalsIntent.ChooseScreen("emulator-5556"))
         presenter.handle(TerminalsIntent.ScreenEvent(ScreenInput.Text("hi")))

@@ -42,13 +42,13 @@ internal fun TerminalTheme(content: @Composable () -> Unit) {
 }
 
 @Composable
-private fun SideEntry(label: String, active: Boolean, action: () -> Unit, modifier: Modifier = Modifier) {
+private fun SideEntry(label: String, active: Boolean, action: () -> Unit, modifier: Modifier = Modifier, device: Boolean = false) {
     Row(
         modifier.fillMaxWidth().background(if (active) selection else Color.Transparent, RoundedCornerShape(9.dp))
             .clickable(onClick = action).semantics { selected = active }.padding(horizontal = 12.dp, vertical = 10.dp),
         verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp),
     ) {
-        WorkspaceIcon(WorkspaceDestination.TERMINALS, if (active) ShellAccent else ShellMuted)
+        if (device) DeviceGlyph() else WorkspaceIcon(WorkspaceDestination.TERMINALS, if (active) ShellAccent else ShellMuted)
         Text(label, maxLines = 1, overflow = TextOverflow.Ellipsis, fontSize = 14.sp)
     }
 }
@@ -95,9 +95,10 @@ internal fun TerminalSidebar(
             }
             val pane = state.pane
             val detached = pane.windows.mapNotNull { key -> pane.items.find { it.key == key } }
-            if (detached.isNotEmpty() || pane.tiles.size == 2) Section("Open windows")
+            if (detached.isNotEmpty() || pane.tiles.isNotEmpty()) Section("Open windows")
             pane.tiles.forEach { screen ->
-                SideEntry(screen.title, true, { onIntent(TerminalsIntent.ChooseScreen(screen.key)) })
+                SideEntry(screen.title, true, { onIntent(TerminalsIntent.ChooseScreen(screen.key)) },
+                    Modifier.padding(vertical = 2.dp), device = true)
             }
             detached.forEachIndexed { index, screen ->
                 val label = "${index + 1} · ${screen.title}" + (screen.owner?.let { " · $it" } ?: "")
@@ -112,9 +113,10 @@ internal fun TerminalSidebar(
 @Composable
 internal fun EmulatorTiles(pane: EmulatorPaneState, send: (TerminalsIntent) -> Unit, picture: EmulatorPicture, modifier: Modifier) {
     BoxWithConstraints(modifier.testTag("emulator-tiles")) {
-        val width = maxOf(260.dp, (maxWidth - 1.dp) / 2)
+        val tiles = pane.tiles
+        val width = if (tiles.size == 1) maxWidth else maxOf(292.dp, (maxWidth - 1.dp) / 2)
         Row(Modifier.fillMaxSize().horizontalScroll(rememberScrollState())) {
-            pane.tiles.forEachIndexed { index, screen ->
+            tiles.forEachIndexed { index, screen ->
                 if (index > 0) VerticalDivider()
                 key(screen.key) {
                     val input = { event: ScreenInput -> send(TerminalsIntent.ScreenEvent(event, screen.key)) }
@@ -126,11 +128,36 @@ internal fun EmulatorTiles(pane: EmulatorPaneState, send: (TerminalsIntent) -> U
                                 Text("${screen.owner ?: "This computer"} · ${screen.key.substringAfterLast(':')}",
                                     color = ShellMuted, fontSize = 13.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
                             }
-                            if (!screen.control) Text("View only", color = ShellMuted)
-                            TextButton(onClick = { send(TerminalsIntent.DetachScreen(screen.key)) }) { Text("Detach") }
+
+                            IconButton(
+                                onClick = { send(TerminalsIntent.DetachScreen(screen.key)) },
+                                modifier = Modifier.semantics { contentDescription = "Detach ${screen.title}" },
+                            ) { TerminalControlIcon(ControlIcon.SHARE, ShellMuted) }
+                            Box {
+                                var more by remember { mutableStateOf(false) }
+                                IconButton(onClick = { more = true }, modifier = Modifier.semantics {
+                                    contentDescription = "Options for ${screen.title}"
+                                }) { Text("•••", color = ShellMuted) }
+                                DropdownMenu(expanded = more, onDismissRequest = { more = false }) {
+                                    DropdownMenuItem(text = { Text("Show beside terminal") }, onClick = {
+                                        more = false
+                                        send(TerminalsIntent.ChooseScreen(screen.key))
+                                    })
+                                    if (screen.control) listOf("Power" to ScreenKey.POWER,
+                                        "Volume −" to ScreenKey.VOLUME_DOWN, "Volume +" to ScreenKey.VOLUME_UP
+                                    ).forEach { (label, button) ->
+                                        DropdownMenuItem(text = { Text(label) }, onClick = {
+                                            more = false
+                                            input(ScreenInput.Key(button))
+                                        })
+                                    }
+                                }
+                            }
                         }
-                        EmulatorScreen(screen, input, picture, Modifier.fillMaxWidth().weight(1f))
+                        if (!screen.control) Text("View only", color = ShellMuted, fontSize = 13.sp)
+                        EmulatorScreen(screen, input, picture, Modifier.fillMaxWidth().weight(1f).padding(vertical = 12.dp))
                         DeviceNavigation(screen, input)
+                        Spacer(Modifier.height(12.dp))
                     }
                 }
             }

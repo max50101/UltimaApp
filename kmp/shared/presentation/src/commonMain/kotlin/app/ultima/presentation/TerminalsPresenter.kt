@@ -111,7 +111,9 @@ data class EmulatorPaneState(
         get() {
             if (!open || !tiled) return emptyList()
             val devices = inPane.filterNot { it.application }
-            return if (devices.size < 2) emptyList() else devices.take(2)
+            val selectedDevice = devices.find { it.key == selected }
+            return if (selectedDevice == null || selectedDevice in devices.take(2)) devices.take(2)
+            else listOf(selectedDevice, devices.first())
         }
 
     /** [selected] holds the key of what the pane shows. */
@@ -213,7 +215,7 @@ sealed interface TerminalsIntent {
     /** Whether those devices may tap, swipe and type. Needs [OfferScreens]. */
     data class ControlScreens(val enabled: Boolean) : TerminalsIntent
 
-    /** Compare two emulator screens without detaching either one. */
+    /** Show one or two emulators in place of the shell until the user returns to split view. */
     data class TileScreens(val enabled: Boolean) : TerminalsIntent
 
     /** Shows another running emulator in the pane. */
@@ -559,7 +561,7 @@ class TerminalsPresenter(
         val opened = withTimeoutOrNull(45_000) { ready.await() }
         if (opened == null) job.cancelAndJoin()
         return if (opened == true) "Sharing ${app.label} ($access). Open it in Ultima → Terminals. Run ultima stop to end sharing."
-        else "Could not open ${app.label}. Check the host app and its screen recording and control permissions."
+        else "Could not open ${app.label}. Check the app and any messages on the host computer."
     }
 
     private suspend fun shareWindow(app: DesktopApp?, access: AppAccess, ready: CompletableDeferred<Boolean>? = null) {
@@ -581,7 +583,7 @@ class TerminalsPresenter(
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (_: Exception) {
-            mutable.update { it.copy(error = "Window sharing stopped. Check the app. Mac requires macOS 14+, Command Line Tools, Screen Recording and Accessibility for control. Linux requires X11 and GStreamer.") }
+            mutable.update { it.copy(error = "Window sharing stopped. Check that the window is still visible and try again.") }
         } finally {
             commandWindow.value = null
             pickerJob.value = null
@@ -610,8 +612,7 @@ class TerminalsPresenter(
             is TerminalsIntent.Pane -> {
                 if (screens != null)
                     mutable.update {
-                        // Listings can arrive after opening. Show the pair as soon as both are available.
-                        val pane = it.pane.copy(open = intent.open, tiled = intent.open)
+                        val pane = it.pane.copy(open = intent.open, tiled = false)
                         // While a window keeps the emulators listed, opening the pane starts no
                         // new look that would settle its choice: one that is gone or in a window
                         // gives way here to the first emulator the pane has.
@@ -653,7 +654,7 @@ class TerminalsPresenter(
             is TerminalsIntent.TileScreens -> {
                 mutable.update { state ->
                     val pane = state.pane
-                    val enabled = intent.enabled && pane.open && pane.inPane.count { !it.application } >= 2
+                    val enabled = intent.enabled && pane.open && pane.inPane.any { !it.application }
                     state.copy(pane = pane.copy(tiled = enabled))
                 }
                 return
@@ -702,7 +703,7 @@ class TerminalsPresenter(
                             pane.copy(
                                 open = pane.open && next != null,
                                 windows = pane.windows + intent.key,
-                                tiled = false,
+                                tiled = pane.tiled && listed.any { it.key != intent.key && !it.application },
                                 selected = if (pane.selected == intent.key) next ?: pane.selected else pane.selected,
                             )
                     )
@@ -730,7 +731,7 @@ class TerminalsPresenter(
                 val tiles = pane.tiles
                 val shown = when {
                     intent.key in pane.windows -> pane.items.find { it.key == intent.key }
-                    tiles.size == 2 -> tiles.find { it.key == intent.key }
+                    tiles.isNotEmpty() -> tiles.find { it.key == intent.key }
                     intent.key == null && pane.open -> pane.shown
                     else -> null
                 }?.takeIf { it.control } ?: return

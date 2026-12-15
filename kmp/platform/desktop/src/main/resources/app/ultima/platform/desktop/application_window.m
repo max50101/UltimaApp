@@ -223,6 +223,7 @@ static void start(void) {
 @property(nonatomic, strong) NSTableView *table;
 @property(nonatomic, strong) NSButton *accept;
 @property(nonatomic, strong) NSButton *allow;
+@property(nonatomic, strong) NSRunningApplication *toReveal;
 @end
 
 @implementation WindowList
@@ -241,13 +242,58 @@ static void start(void) {
 - (BOOL)tableView:(NSTableView *)tableView shouldSelectRow:(NSInteger)row {
     return ![self.rows[row] isKindOfClass:NSString.class];
 }
+- (void)finish:(NSButton *)sender {
+    [NSApp stopModalWithCode:sender.tag];
+}
+- (void)showApp:(NSButton *)sender {
+    NSInteger row = [self.table rowForView:sender];
+    if (row < 0 || row >= (NSInteger)self.rows.count) return;
+    id item = self.rows[row];
+    if (![item isKindOfClass:NSRunningApplication.class]) return;
+    self.toReveal = item;
+    [NSApp stopModalWithCode:NSModalResponseOK];
+}
+- (CGFloat)tableView:(NSTableView *)tableView heightOfRow:(NSInteger)row {
+    return [self.rows[row] isKindOfClass:NSString.class] ? 26 : 54;
+}
 - (NSView *)tableView:(NSTableView *)tableView viewForTableColumn:(NSTableColumn *)column row:(NSInteger)row {
     id item = self.rows[row];
-    NSTextField *label = [NSTextField labelWithString:[self label:item]];
-    label.lineBreakMode = NSLineBreakByTruncatingTail;
-    if ([item isKindOfClass:NSString.class]) label.textColor = NSColor.secondaryLabelColor;
-    else if ([item isKindOfClass:NSRunningApplication.class]) label.textColor = NSColor.linkColor;
-    return label;
+    if ([item isKindOfClass:NSString.class]) {
+        NSTextField *section = [NSTextField labelWithString:item];
+        section.textColor = NSColor.secondaryLabelColor;
+        section.font = [NSFont systemFontOfSize:12 weight:NSFontWeightSemibold];
+        return section;
+    }
+    SCWindow *candidate = [item isKindOfClass:SCWindow.class] ? item : nil;
+    NSRunningApplication *app = candidate ?
+        [NSRunningApplication runningApplicationWithProcessIdentifier:candidate.owningApplication.processID] : item;
+    NSTableCellView *cell = [[NSTableCellView alloc] initWithFrame:NSMakeRect(0,0,column.width,54)];
+    NSImageView *icon = [[NSImageView alloc] initWithFrame:NSMakeRect(10,11,32,32)];
+    icon.image = app.icon;
+    [cell addSubview:icon];
+    cell.imageView = icon;
+    NSString *name = candidate.owningApplication.applicationName ?: app.localizedName ?: @"Application";
+    NSTextField *title = [NSTextField labelWithString:name];
+    title.frame = NSMakeRect(54,27,column.width-144,20);
+    title.font = [NSFont systemFontOfSize:14 weight:NSFontWeightSemibold];
+    title.lineBreakMode = NSLineBreakByTruncatingTail;
+    [cell addSubview:title];
+    cell.textField = title;
+    NSString *detail = candidate ? (candidate.title.length ? candidate.title : @"Untitled window") :
+        @"No visible window on this desktop";
+    NSTextField *subtitle = [NSTextField labelWithString:detail];
+    subtitle.frame = NSMakeRect(54,7,column.width-144,18);
+    subtitle.font = [NSFont systemFontOfSize:12];
+    subtitle.textColor = NSColor.secondaryLabelColor;
+    subtitle.lineBreakMode = NSLineBreakByTruncatingTail;
+    [cell addSubview:subtitle];
+    if (!candidate) {
+        NSButton *show = [NSButton buttonWithTitle:@"Show" target:self action:@selector(showApp:)];
+        show.frame = NSMakeRect(column.width-76,12,70,30);
+        show.autoresizingMask = NSViewMinXMargin;
+        [cell addSubview:show];
+    }
+    return cell;
 }
 - (id)selection {
     NSInteger row = self.table.selectedRow;
@@ -257,7 +303,7 @@ static void start(void) {
     id item = [self selection];
     BOOL share = [item isKindOfClass:SCWindow.class];
     self.accept.enabled = share || [item isKindOfClass:NSRunningApplication.class];
-    self.accept.title = share ? @"Share window" : @"Show app";
+    self.accept.title = [item isKindOfClass:NSRunningApplication.class] ? @"Show app" : @"Share window";
     self.allow.enabled = share;
     self.allow.state = NSControlStateValueOff;
 }
@@ -303,7 +349,13 @@ static void selectWindow(int retries) {
     [SCShareableContent getShareableContentExcludingDesktopWindows:YES onScreenWindowsOnly:NO
         completionHandler:^(SCShareableContent *content, NSError *error) {
         dispatch_async(dispatch_get_main_queue(), ^{
-            if (error) fail(@"Allow Screen Recording for Ultima in Privacy & Security and reopen the app.");
+            if (error) {
+                if ([error.domain isEqualToString:SCStreamErrorDomain] && error.code == SCStreamErrorUserDeclined) {
+                    fail(@"macOS denied screen recording. In Privacy & Security → Screen & System Audio Recording, check the app named by macOS. Quit and reopen that app after granting access.");
+                }
+                fail([NSString stringWithFormat:@"Could not list windows. %@ (%@, %ld)",
+                      error.localizedDescription, error.domain, (long)error.code]);
+            }
             NSMutableDictionary<NSNumber *, SCWindow *> *candidates = [NSMutableDictionary dictionary];
             NSMutableArray<SCWindow *> *choices = [NSMutableArray array];
             for (SCWindow *item in content.windows) {
@@ -348,42 +400,69 @@ static void selectWindow(int retries) {
                     if (item.owningApplication.processID == app.processIdentifier) { visible = YES; break; }
                 if (!visible) [hidden addObject:app];
             }
-            NSAlert *picker = [NSAlert new];
-            picker.messageText = @"Share one Mac window";
-            picker.informativeText = @"Choose a window to share with all confirmed devices. A Show entry only brings the app forward and refreshes this list. Restore minimized windows first.";
+            NSPanel *picker = [[NSPanel alloc] initWithContentRect:NSMakeRect(0,0,580,510)
+                styleMask:NSWindowStyleMaskTitled backing:NSBackingStoreBuffered defer:NO];
+            picker.title = @"Share a Mac window";
+            picker.titleVisibility = NSWindowTitleHidden;
+            picker.titlebarAppearsTransparent = YES;
+            picker.releasedWhenClosed = NO;
+            NSView *box = picker.contentView;
+            NSTextField *heading = [NSTextField labelWithString:picker.title];
+            heading.font = [NSFont boldSystemFontOfSize:21];
+            heading.frame = NSMakeRect(24,464,400,32);
+            [box addSubview:heading];
             WindowList *list = [WindowList new];
             list.items = [choices arrayByAddingObjectsFromArray:hidden];
-            NSView *box = [[NSView alloc] initWithFrame:NSMakeRect(0,0,490,336)];
-            NSSearchField *search = [[NSSearchField alloc] initWithFrame:NSMakeRect(0,304,490,28)];
+            NSButton *refresh = [NSButton buttonWithTitle:@"Refresh" target:list action:@selector(finish:)];
+            const NSModalResponse refreshResponse = 2;
+            refresh.tag = refreshResponse;
+            refresh.frame = NSMakeRect(460,464,96,32);
+            [box addSubview:refresh];
+            NSSearchField *search = [[NSSearchField alloc] initWithFrame:NSMakeRect(24,421,532,32)];
             search.placeholderString = @"Search apps and windows";
             search.delegate = list;
             [box addSubview:search];
-            NSScrollView *scroll = [[NSScrollView alloc] initWithFrame:NSMakeRect(0,36,490,258)];
+            NSScrollView *scroll = [[NSScrollView alloc] initWithFrame:NSMakeRect(24,126,532,284)];
             scroll.hasVerticalScroller = YES;
             list.table = [[NSTableView alloc] initWithFrame:scroll.bounds];
             NSTableColumn *column = [[NSTableColumn alloc] initWithIdentifier:@"Window"];
-            column.width = 462;
+            column.width = 500;
             [list.table addTableColumn:column];
             list.table.headerView = nil;
-            list.table.rowHeight = 32;
+            list.table.style = NSTableViewStyleInset;
+            list.table.columnAutoresizingStyle = NSTableViewLastColumnOnlyAutoresizingStyle;
             list.table.delegate = list;
             list.table.dataSource = list;
             scroll.documentView = list.table;
             [box addSubview:scroll];
             NSButton *allow = [NSButton checkboxWithTitle:@"Allow clicks and typing while frontmost" target:nil action:nil];
-            [allow sizeToFit];
+            allow.frame = NSMakeRect(24,88,532,26);
             [box addSubview:allow];
-            picker.accessoryView = box;
             list.allow = allow;
-            list.accept = [picker addButtonWithTitle:@"Share window"];
+            NSTextField *notice = [NSTextField labelWithString:
+                @"All confirmed devices can see this window, including changes of tab."];
+            notice.textColor = NSColor.secondaryLabelColor;
+            notice.frame = NSMakeRect(26,65,530,21);
+            [box addSubview:notice];
+            NSButton *cancel = [NSButton buttonWithTitle:@"Cancel" target:list action:@selector(finish:)];
+            cancel.tag = NSModalResponseCancel;
+            cancel.keyEquivalent = @"\033";
+            cancel.frame = NSMakeRect(315,16,92,34);
+            [box addSubview:cancel];
+            list.accept = [NSButton buttonWithTitle:@"Share window" target:list action:@selector(finish:)];
+            list.accept.tag = NSModalResponseOK;
+            list.accept.keyEquivalent = @"\r";
+            list.accept.frame = NSMakeRect(412,16,144,34);
+            [box addSubview:list.accept];
             [list filter:@""];
-            [picker addButtonWithTitle:@"Refresh"];
-            [picker addButtonWithTitle:@"Cancel"];
+            picker.initialFirstResponder = search;
+            [picker center];
             [NSApp activateIgnoringOtherApps:YES];
-            NSModalResponse response = [picker runModal];
-            if (response == NSAlertSecondButtonReturn) { selectWindow(0); return; }
-            id selected = [list selection];
-            if (response != NSAlertFirstButtonReturn) exit(0);
+            NSModalResponse response = [NSApp runModalForWindow:picker];
+            [picker orderOut:nil];
+            if (response == refreshResponse) { selectWindow(0); return; }
+            if (response != NSModalResponseOK) exit(0);
+            id selected = list.toReveal ?: [list selection];
             if ([selected isKindOfClass:NSRunningApplication.class]) {
                 reveal(selected);
                 return;
@@ -402,9 +481,11 @@ int main(int argc, const char **argv) {
     @autoreleasepool {
         [NSApplication sharedApplication];
         [NSApp setActivationPolicy:NSApplicationActivationPolicyAccessory];
-        if (!CGPreflightScreenCaptureAccess() && !CGRequestScreenCaptureAccess())
-            fail(@"Enable Screen Recording in System Settings → Privacy & Security and reopen Ultima.");
+        // The interactive picker asks ScreenCaptureKit for the list directly. For a terminal
+        // launch, verify access before opening another app on the user's desktop.
         if (argc == 3) {
+            if (!CGPreflightScreenCaptureAccess() && !CGRequestScreenCaptureAccess())
+                fail(@"Screen recording was denied. Check the app named by macOS in Privacy & Security.");
             requested = [NSString stringWithUTF8String:argv[1]];
             bundleIDs = (@{@"telegram":@[@"ru.keepcoder.Telegram", @"org.telegram.desktop"],
                            @"chrome":@[@"com.google.Chrome"], @"chromium":@[@"org.chromium.Chromium"],

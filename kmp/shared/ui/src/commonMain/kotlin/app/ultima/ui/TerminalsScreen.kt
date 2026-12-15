@@ -153,20 +153,27 @@ fun TerminalsScreen(
                 mutableStateOf(!embedded && !compact && !terminalFullscreen)
             }
             val canExpand = maxWidth >= 760.dp
-            val sidebar = expanded && canExpand
-            val tiled = state.pane.tiles.size == 2
+            val tiled = state.pane.tiles.isNotEmpty()
+            var devicesExpanded by remember(terminalFullscreen) { mutableStateOf(!terminalFullscreen) }
+            val sidebar = canExpand && if (tiled) devicesExpanded else expanded
             Row(Modifier.fillMaxSize()) {
-                if (sidebar) TerminalSidebar(state, onIntent, start, showEmulatorWindow) { expanded = false }
+                if (sidebar) TerminalSidebar(state, onIntent, start, showEmulatorWindow) {
+                    if (tiled) devicesExpanded = false else expanded = false
+                }
                 Column(Modifier.weight(1f).fillMaxHeight()) {
                     Row(
                         Modifier.fillMaxWidth().background(ShellBar).padding(horizontal = 10.dp, vertical = 4.dp),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
                         if (!sidebar) {
-                            if (canExpand) TextButton(onClick = { expanded = true }) { Text("Sidebar") }
+                            if (canExpand) TextButton(onClick = {
+                                if (tiled) devicesExpanded = true else expanded = true
+                            }) { Text("Sidebar") }
                         }
                         WorkspaceIcon(WorkspaceDestination.SERVER, ShellAccent)
-                        Text(viewing?.sourceName ?: "This computer", Modifier.weight(1f).padding(horizontal = 10.dp),
+                        val host = if (tiled) state.pane.tiles.map { it.owner ?: "This computer" }.distinct()
+                            .singleOrNull() ?: "Multiple devices" else viewing?.sourceName ?: "This computer"
+                        Text(host, Modifier.weight(1f).padding(horizontal = 10.dp),
                             style = MaterialTheme.typography.titleMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
                         if (!compact) {
                             if (state.canShareWindow || state.pane.items.any { it.application })
@@ -179,21 +186,23 @@ fun TerminalsScreen(
                         if (state.pane.offered) TextButton(
                             onClick = { onIntent(TerminalsIntent.Pane(!state.pane.open)) },
                             modifier = Modifier.testTag("emulator-toggle"),
+                            shape = RoundedCornerShape(9.dp),
+                            colors = ButtonDefaults.textButtonColors(
+                                containerColor = if (tiled) MaterialTheme.colorScheme.primaryContainer else Color.Transparent,
+                                contentColor = if (tiled) Color.White else ShellAccent,
+                            ),
                         ) {
-                            if (!compact) {
-                                WorkspaceIcon(WorkspaceDestination.SERVER, ShellMuted)
-                                Spacer(Modifier.width(6.dp))
-                            }
-                            Text(if (state.pane.open) "Hide screens" else "Emulators")
+                            if (!compact) DeviceGlyph()
+                            Text(if (state.pane.open && !tiled) "Hide screens" else "Emulators")
                         }
                         if (!compact && state.filesAvailable) TextButton(onClick = { menu = "Files" }) {
                             WorkspaceIcon(WorkspaceDestination.INBOX, ShellMuted)
                             Spacer(Modifier.width(6.dp))
                             Text("Files")
                         }
-                        if (state.pane.open && state.pane.inPane.count { !it.application } >= 2)
+                        if (state.pane.open && state.pane.inPane.any { !it.application })
                             TextButton(onClick = { onIntent(TerminalsIntent.TileScreens(!tiled)) }) {
-                                Text(if (tiled) "Split" else "Tile")
+                                Text(if (tiled) "Split" else "Device view")
                             }
                         if (!compact && toggleWindow != null)
                             TextButton(onClick = toggleWindow) { Text(windowAction) }
@@ -272,7 +281,7 @@ fun TerminalsScreen(
                         TextButton(onClick = { onIntent(TerminalsIntent.StopWindow) }) {
                             Text(if (state.sharedWindow == null) "Cancel picker" else "Stop sharing ${state.sharedWindow}")
                         }
-                    Row(Modifier.fillMaxWidth().background(Color(0xFF1B202C)).padding(horizontal = 8.dp),
+                    if (!tiled || !sidebar) Row(Modifier.fillMaxWidth().background(Color(0xFF1B202C)).padding(horizontal = 8.dp),
                         verticalAlignment = Alignment.CenterVertically) {
                         Row(Modifier.weight(1f).horizontalScroll(rememberScrollState()),
                             verticalAlignment = Alignment.CenterVertically) {
@@ -523,7 +532,7 @@ fun TerminalsScreen(
                         Box(Modifier.weight(1f)) { TerminalStatusLine(state, current, onIntent) }
                         val cols = viewing?.cols ?: current?.cols
                         val rows = viewing?.rows ?: current?.rows
-                        if (cols != null && !compact) Text("$cols × $rows    ·    ${state.preferences.fontSize} pt", color = ShellMuted, fontSize = 13.sp)
+                        if (!tiled && cols != null && !compact) Text("$cols × $rows    ·    ${state.preferences.fontSize} pt", color = ShellMuted, fontSize = 13.sp)
                     }
                 }
             }
@@ -801,14 +810,14 @@ private fun SessionTab(selected: Boolean, onClick: () -> Unit, label: @Composabl
     }
 }
 
-private enum class ControlIcon { SHARE, KEYBOARD, CLOSE }
+internal enum class ControlIcon { SHARE, KEYBOARD, CLOSE }
 
 /**
  * Stroke icons: a screen sending out (share), a keyboard (allow typing) and a cross (close). Names
  * come from the button.
  */
 @Composable
-private fun TerminalControlIcon(icon: ControlIcon, color: Color) {
+internal fun TerminalControlIcon(icon: ControlIcon, color: Color) {
     Canvas(Modifier.size(18.dp).clearAndSetSemantics {}) {
         val unit = size.width / 18f
         fun line(x: Float, y: Float, x2: Float, y2: Float) =

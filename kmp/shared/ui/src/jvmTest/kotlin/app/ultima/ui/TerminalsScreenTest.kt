@@ -536,7 +536,12 @@ class TerminalsScreenTest {
                     if (it is TerminalsIntent.TileScreens) state = state.copy(pane = state.pane.copy(tiled = it.enabled))
                 }, { _, _ -> Text("Live shell") }, emulatorPicture = { screen, modifier, _ -> Text(screen.key, modifier) })
             }
-            onNodeWithText("Tile").performClick()
+            onNodeWithText("Device view").performClick()
+            onNodeWithText("Live shell").assertDoesNotExist()
+            onNodeWithContentDescription("Detach Tablet").assertExists()
+            onNodeWithContentDescription("Options for Tablet").performClick()
+            onNodeWithText("Volume +").performClick()
+            assertEquals(TerminalsIntent.ScreenEvent(ScreenInput.Key(ScreenKey.VOLUME_UP), "emulator-5556"), events.last())
             onNodeWithTag("emulator-tiles").assertIsDisplayed()
             java.io.File("build/reports/screens-terminals-tiles.png").apply {
                 parentFile.mkdirs()
