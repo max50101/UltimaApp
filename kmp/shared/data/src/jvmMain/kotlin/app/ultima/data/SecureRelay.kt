@@ -248,6 +248,7 @@ internal class SecureRelay(private val account: LinkedAccount, private val ident
             is Directory -> return frame.copy(
                 sources = frame.sources.filter { it.sourceDeviceId in identity.peers },
                 screens = frame.screens.filter { it.sourceDeviceId in identity.peers },
+                emulatorHosts = frame.emulatorHosts.filter { it.deviceId in identity.peers },
                 starters = frame.starters.filter { it.deviceId in identity.peers },
             )
             is Input -> {

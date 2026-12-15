@@ -220,7 +220,7 @@ class TerminalSharingTest {
             val (account, token) = requireNotNull(sync.terminalAccess.first())
             val secure = SecureRelay(account, assertNotNull(sync.streamIdentity(account, refresh = true)))
             transport.terminalStream(account.connection, token, TERMINAL_PROTOCOL_SECURE) { wire ->
-                assertEquals(Hello(TERMINAL_PROTOCOL_SECURE), withTimeout(15_000) { wire.incoming.receive() })
+                assertEquals(Hello(TERMINAL_PROTOCOL_SECURE, emulatorStarts = true), withTimeout(15_000) { wire.incoming.receive() })
                 coroutineScope {
                     val frames = Channel<TerminalFrame>(Channel.BUFFERED)
                     val read = launch {
@@ -420,6 +420,12 @@ class TerminalSharingTest {
 
     /** One emulator whose frames the test hands out; counts who records and what is typed. */
     private class Emulators : DeviceScreenHost {
+        @Volatile var started: Pair<String, Boolean>? = null
+        override suspend fun savedAvds() = listOf("Pixel_API_36", "Tablet")
+        override suspend fun startAvd(id: String, headless: Boolean, allowed: () -> Boolean) {
+            check(allowed())
+            started = id to headless
+        }
         val screen = DeviceScreen("emulator-5554", "Pixel_10_Pro", 1080, 2400, true)
         private val listed = MutableStateFlow(listOf(screen))
         override val screens = listed.asStateFlow()
@@ -587,7 +593,7 @@ class TerminalSharingTest {
                         }
                         val offering = DesktopScreenSharing(emulators, { first.sync.pairedDevices() }, log, devicesMillis = 200, applications = apps)
                         val watching = DesktopScreenSharing(Emulators(), { second.sync.pairedDevices() }, devicesMillis = 200)
-                        val sender = DesktopTerminalSharing(Host(), first.sync, line, null, listOf(offering)) { 20 }
+                        val sender = DesktopTerminalSharing(Host(), first.sync, line, null, listOf(offering), emulatorHost = emulators) { 20 }
                         val receiver = DesktopTerminalSharing(Host(), second.sync, transport, null, listOf(watching)) { 20 }
                         val running = listOf(launch { sender.run() }, launch { receiver.run() })
                         until("both ready") { offering.status.value.available && watching.status.value.available }
@@ -600,6 +606,16 @@ class TerminalSharingTest {
                         // Offered without control: listed on the other device as view-only, not recorded yet.
                         offering.allow(offer = true, control = false)
                         until("listed") { watching.status.value.remote.isNotEmpty() }
+                        assertTrue(receiver.status.value.emulatorHosts.isEmpty())
+                        sender.allowEmulatorStarts(true)
+                        until("emulator host") { source.deviceId in receiver.status.value.emulatorHosts }
+                        assertTrue(receiver.status.value.starters.isEmpty())
+                        assertEquals(listOf("Pixel_API_36", "Tablet"), receiver.remoteAvds(source.deviceId))
+                        receiver.startAvd(source.deviceId, "Tablet", true)
+                        assertEquals("Tablet" to true, emulators.started)
+                        sender.allowEmulatorStarts(false)
+                        until("emulator starts disabled") { receiver.status.value.emulatorHosts.isEmpty() }
+                        assertFailsWith<SyncFailure> { receiver.remoteAvds(source.deviceId) }
                         val seen = watching.status.value.remote.single()
                         assertEquals(
                             RemoteScreen(source.deviceId, "Desktop", "emulator-5554", "Pixel_10_Pro", 1080, 2400, control = false),

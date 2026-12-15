@@ -1,6 +1,10 @@
 package app.ultima.ui
 
 import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.runtime.LaunchedEffect
+import app.ultima.presentation.AvdCatalog
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.focusable
@@ -66,10 +70,22 @@ internal fun EmulatorPane(
     onIntent: (TerminalsIntent) -> Unit,
     picture: EmulatorPicture,
     modifier: Modifier = Modifier,
+    hosts: Map<String, String> = emptyMap(),
+    viewingHost: String? = null,
 ) {
+    val preferred = viewingHost?.takeIf { it in hosts }
+    val empty = pane.items.isEmpty() && !pane.looking && pane.tools != null
+    LaunchedEffect(empty, preferred) {
+        if (empty && pane.catalog == null) onIntent(TerminalsIntent.ListAvds(preferred))
+    }
     Surface(modifier.testTag("emulator-pane"), color = ShellSurface) {
         Column(Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
             val shown = pane.shown
+            val catalog = pane.catalog
+            if (catalog != null) {
+                SavedEmulators(catalog, hosts, shown != null, onIntent)
+                return@Column
+            }
             Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                 if (shown != null && !shown.application) DeviceGlyph()
                 Text(
@@ -78,6 +94,7 @@ internal fun EmulatorPane(
                     maxLines = 1, overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis,
                 )
                 if (shown != null && !shown.control) ScreenBadge("View only")
+                TextButton(onClick = { onIntent(TerminalsIntent.ListAvds(preferred)) }) { Text("Saved devices") }
             }
             HorizontalDivider()
             FlowRow(
@@ -153,8 +170,7 @@ internal fun EmulatorPane(
                     )
                 else ->
                     Text(
-                        "No Android emulator is running on this computer. Start one, for example " +
-                            "in a terminal: emulator -avd <name>. A phone attached to the computer is never shown.",
+                        "No Android emulator is running. Choose Saved devices to start one. A phone attached to the computer is never shown.",
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                         style = MaterialTheme.typography.bodySmall,
                     )
@@ -418,4 +434,76 @@ internal fun keyInput(key: Key, codePoint: Int, modified: Boolean): ScreenInput?
     if (named != null) return ScreenInput.Key(named)
     // Only what the emulator can type; anything else would be dropped on the way.
     return if (codePoint in 0x20..0x7E) ScreenInput.Text(codePoint.toChar().toString()) else null
+}
+
+@Composable
+private fun SavedEmulators(
+    catalog: AvdCatalog,
+    hosts: Map<String, String>,
+    canReturn: Boolean,
+    send: (TerminalsIntent) -> Unit,
+) {
+    val busy = catalog.loading || catalog.starting != null
+    var choose by remember { mutableStateOf(false) }
+    val host = catalog.hostId
+    Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Text("Saved devices", Modifier.weight(1f), style = MaterialTheme.typography.titleMedium)
+            if (canReturn && !busy) TextButton(onClick = { send(TerminalsIntent.CloseAvds) }) { Text("Back") }
+            TextButton(enabled = !busy, onClick = { send(TerminalsIntent.ListAvds(host)) }) { Text("Refresh") }
+        }
+        Box {
+            FilledTonalButton(enabled = !busy, onClick = { choose = true }, modifier = Modifier.fillMaxWidth()) {
+                Text("Run on ${hosts[host] ?: "This computer"}   ▾")
+            }
+            DropdownMenu(expanded = choose, onDismissRequest = { choose = false }) {
+                DropdownMenuItem(text = { Text("This computer") }, onClick = {
+                    choose = false
+                    send(TerminalsIntent.ListAvds(null))
+                })
+                hosts.forEach { (id, name) ->
+                    DropdownMenuItem(text = { Text(name) }, onClick = {
+                        choose = false
+                        send(TerminalsIntent.ListAvds(id))
+                    })
+                }
+            }
+        }
+        if (busy) LinearProgressIndicator(Modifier.fillMaxWidth())
+        val status = when {
+            catalog.loading -> "Looking for saved Android devices…"
+            catalog.starting != null -> "Starting ${catalog.starting}… The display opens when Android is ready."
+            catalog.message != null -> catalog.message.orEmpty()
+            catalog.ids.isEmpty() -> "No stopped virtual devices found on this computer."
+            else -> "Start opens a window on the host. Choose ••• for headless mode."
+        }
+        Text(status, Modifier.semantics { liveRegion = LiveRegionMode.Polite }, color = ShellMuted,
+            style = MaterialTheme.typography.bodySmall)
+        catalog.ids.forEach { id ->
+            HorizontalDivider()
+            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                DeviceGlyph()
+                Text(id, Modifier.weight(1f), style = MaterialTheme.typography.titleSmall)
+                TextButton(onClick = { send(TerminalsIntent.StartAvd(host, id, false)) }) { Text("Start") }
+                Box {
+                    var more by remember(id, host) { mutableStateOf(false) }
+                    IconButton(onClick = { more = true }, modifier = Modifier.semantics {
+                        contentDescription = "Start options for $id"
+                    }) { Text("•••") }
+                    DropdownMenu(expanded = more, onDismissRequest = { more = false }) {
+                        DropdownMenuItem(text = { Text("Start headless") }, onClick = {
+                            more = false
+                            send(TerminalsIntent.StartAvd(host, id, true))
+                        })
+                    }
+                }
+            }
+        }
+        if (!busy) Text("A phone attached to the computer is never shown.", color = ShellMuted,
+            style = MaterialTheme.typography.bodySmall)
+        if (hosts.isEmpty() && !busy) Text(
+            "For remote starts, enable emulator sharing and Allow remote emulator starts in Privacy on the other computer.",
+            color = ShellMuted, style = MaterialTheme.typography.bodySmall,
+        )
+    }
 }

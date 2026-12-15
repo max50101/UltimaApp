@@ -104,6 +104,7 @@ internal class DesktopSessionFactory : WorkspaceSessionFactory {
                 resources.transport,
                 terminalAudit,
                 listOf(screenSharing),
+                emulatorHost = screenHost,
                 startAccess = RemoteStartAccess(database, dispatcher, credentials, resources.directory.toString()),
             )
         commands.files = TerminalFiles(transfers, terminalSharing::fileRecipient)

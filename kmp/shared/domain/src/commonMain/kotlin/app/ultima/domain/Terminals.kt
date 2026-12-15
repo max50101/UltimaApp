@@ -178,6 +178,8 @@ data class TerminalSharingStatus(
     /** Why the last thing typed here into a remote terminal was not sent, until the next one is. */
     val typingNotice: String? = null,
     val starters: List<RemoteStarter> = emptyList(),
+    val emulatorHosts: Map<String, String> = emptyMap(),
+    val emulatorRelay: Boolean = false,
     /** Local session ID to the name of the device which requested it. */
     val startedFrom: Map<String, String> = emptyMap(),
     val startLocked: Boolean = false,
@@ -203,6 +205,11 @@ interface TerminalSharing {
         password: String? = null,
         reenable: Boolean = false,
     ) {}
+
+    suspend fun allowEmulatorStarts(enabled: Boolean) {}
+    suspend fun remoteAvds(deviceId: String): List<String> = throw SyncFailure("Emulator discovery unavailable.")
+    suspend fun startAvd(deviceId: String, id: String, headless: Boolean): Unit =
+        throw SyncFailure("Remote emulator start unavailable.")
 
     /** Opens the target's default shell. The caller must not store the password. */
     suspend fun startRemote(deviceId: String, password: String): RemoteTerminal =

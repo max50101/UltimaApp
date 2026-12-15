@@ -493,7 +493,10 @@ fun TerminalsScreen(
                         val width = constraints.maxWidth.coerceAtLeast(1)
                         val height = constraints.maxHeight.coerceAtLeast(1)
                         val emulator: @Composable (Modifier) -> Unit = { modifier ->
-                            EmulatorPane(state.pane, onIntent, emulatorPicture, modifier)
+                            EmulatorPane(
+                                state.pane, onIntent, emulatorPicture, modifier,
+                                state.sharing.emulatorHosts, viewing?.sourceDeviceId,
+                            )
                         }
                         Column(Modifier.fillMaxSize()) {
                             if (narrow) {

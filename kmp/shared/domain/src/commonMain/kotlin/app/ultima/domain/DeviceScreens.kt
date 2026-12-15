@@ -6,6 +6,9 @@ import kotlinx.coroutines.flow.StateFlow
 /** Most emulator screens one computer offers at once (ADR-039). */
 const val DEVICE_SCREEN_LIMIT = 2
 
+/** Safe command argument which also fits the ADB screen title used for display matching. */
+val AVD_ID = Regex("[A-Za-z0-9_][A-Za-z0-9_.-]{0,59}")
+
 /** How much of the split the terminal may take; the emulator pane gets the rest. */
 const val SCREEN_PANE_SHARE_MIN = 0.25f
 const val SCREEN_PANE_SHARE_MAX = 0.8f
@@ -152,6 +155,10 @@ data class ScreenToolStatus(val available: Boolean, val message: String)
 
 /** Emulator screens of the computer this application runs on; nothing here uses the network. */
 interface DeviceScreenHost {
+    /** Saved Android virtual devices, never physical devices or arbitrary command strings. */
+    suspend fun savedAvds(): List<String> = throw SyncFailure("Android CLI is unavailable.")
+    suspend fun startAvd(id: String, headless: Boolean, allowed: () -> Boolean = { true }): Unit = throw SyncFailure("Android CLI is unavailable.")
+
     /** A new value whenever an emulator starts, stops or changes its screen size. */
     val screens: StateFlow<List<DeviceScreen>>
 

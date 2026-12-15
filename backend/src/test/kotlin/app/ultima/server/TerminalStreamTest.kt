@@ -90,7 +90,7 @@ class TerminalStreamTest {
             client.webSocket(TERMINAL_STREAM_PATH, { bearerAuth(desktop.token) }) {
                 val source = this
                 source.say(ClientHello(TERMINAL_PROTOCOL_SECURE))
-                assertEquals(Hello(TERMINAL_PROTOCOL_SECURE), source.next())
+                assertEquals(Hello(TERMINAL_PROTOCOL_SECURE, emulatorStarts = true), source.next())
                 assertEquals(Directory(emptyList()), source.next())
                 client.webSocket(TERMINAL_STREAM_PATH, { bearerAuth(laptop.token) }) {
                     val viewer = this
@@ -151,14 +151,14 @@ class TerminalStreamTest {
             client.webSocket(TERMINAL_STREAM_PATH, { bearerAuth(desktop.token) }) {
                 val source = this
                 source.say(ClientHello(TERMINAL_PROTOCOL_SECURE))
-                assertEquals(Hello(TERMINAL_PROTOCOL_SECURE), source.next())
+                assertEquals(Hello(TERMINAL_PROTOCOL_SECURE, emulatorStarts = true), source.next())
                 source.next()
                 source.say(Publish("one", "Terminal 1", 80, 24, listOf(laptop.id), input = true))
                 source.next()
                 client.webSocket(TERMINAL_STREAM_PATH, { bearerAuth(laptop.token) }) {
                     val viewer = this
                     viewer.say(ClientHello(TERMINAL_PROTOCOL_SECURE))
-                    assertEquals(Hello(TERMINAL_PROTOCOL_SECURE), viewer.next())
+                    assertEquals(Hello(TERMINAL_PROTOCOL_SECURE, emulatorStarts = true), viewer.next())
                     assertEquals(
                         Directory(listOf(TerminalSource(desktop.id, "Desktop", "one", "Terminal 1", 80, 24, input = true))),
                         viewer.next(),
@@ -199,12 +199,12 @@ class TerminalStreamTest {
             client.webSocket(TERMINAL_STREAM_PATH, { bearerAuth(desktop.token) }) {
                 val source = this
                 source.say(ClientHello(TERMINAL_PROTOCOL_SECURE))
-                assertEquals(Hello(TERMINAL_PROTOCOL_SECURE), source.next())
+                assertEquals(Hello(TERMINAL_PROTOCOL_SECURE, emulatorStarts = true), source.next())
                 source.next()
                 client.webSocket(TERMINAL_STREAM_PATH, { bearerAuth(laptop.token) }) {
                     val viewer = this
                     viewer.say(ClientHello(TERMINAL_PROTOCOL_SECURE))
-                    assertEquals(Hello(TERMINAL_PROTOCOL_SECURE), viewer.next())
+                    assertEquals(Hello(TERMINAL_PROTOCOL_SECURE, emulatorStarts = true), viewer.next())
                     assertEquals(Directory(emptyList()), viewer.next())
                     source.say(ScreenPublish("emulator-5554", "Pixel", 1080, 2400, listOf(laptop.id), control = true))
                     assertEquals(

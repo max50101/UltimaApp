@@ -525,6 +525,23 @@ class TerminalsScreenTest {
         }
 
     @org.junit.Test(timeout = 30000)
+    fun savedDevicesUseTheSelectedComputerAndExplicitHeadlessOption() =
+        runDesktopComposeUiTest(width = 1400, height = 900) {
+            val events = mutableListOf<TerminalsIntent>()
+            val state = TerminalsState(
+                sharing = TerminalSharingStatus(emulatorHosts = mapOf("pc" to "Workstation")),
+                pane = pane().copy(catalog = AvdCatalog("pc", listOf("Pixel_9"))),
+            )
+            setContent { TerminalsScreen(state, { events += it }, { _, _ -> }) }
+            onNodeWithText("Run on Workstation", substring = true).assertExists()
+            onNodeWithText("Start").performClick()
+            assertEquals(TerminalsIntent.StartAvd("pc", "Pixel_9", false), events.last())
+            onNodeWithContentDescription("Start options for Pixel_9").performClick()
+            onNodeWithText("Start headless").performClick()
+            assertEquals(TerminalsIntent.StartAvd("pc", "Pixel_9", true), events.last())
+        }
+
+    @org.junit.Test(timeout = 30000)
     fun tiledEmulatorsUseIndependentInputAndReturnToSplit() =
         runDesktopComposeUiTest(width = 1400, height = 900) {
             var state by mutableStateOf(TerminalsState(sessions(1), "t1",

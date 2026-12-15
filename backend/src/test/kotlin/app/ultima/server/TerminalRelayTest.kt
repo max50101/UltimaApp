@@ -70,6 +70,25 @@ class TerminalRelayTest {
     }
 
     @Test
+    fun emulatorOffersDoNotGrantShellStarts() = runBlocking {
+        val account = UUID.randomUUID()
+        val host = relay.connect(device(account, "PC"), TERMINAL_PROTOCOL_SECURE)
+        val viewer = relay.connect(device(account, "Mac"), TERMINAL_PROTOCOL_SECURE)
+        host.frames()
+        viewer.frames()
+        relay.handle(host, StartOffer(true, emulator = true))
+        val directory = viewer.frames().filterIsInstance<Directory>().last()
+        assertTrue(directory.starters.isEmpty())
+        assertEquals(host.deviceId, directory.emulatorHosts.single().deviceId)
+        host.frames()
+        val offer = StartExchange(host.deviceId, viewer.deviceId, UUID.randomUUID().toString(), "offer", data(96))
+        relay.handle(viewer, offer)
+        assertEquals(Failure("start_unavailable"), viewer.frames().single())
+        relay.handle(viewer, offer.copy(emulator = true))
+        assertEquals(offer.copy(emulator = true), host.frames().single())
+    }
+
+    @Test
     fun aStartIsRateLimitedAcrossReconnectsAndOnlyTheOrderedExchangeIsRouted() = runBlocking {
         var clock = 0L
         val server = TerminalRelay({ clock }) { principal ->

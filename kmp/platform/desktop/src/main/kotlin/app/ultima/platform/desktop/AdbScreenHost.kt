@@ -1,7 +1,9 @@
 package app.ultima.platform.desktop
 
+import app.ultima.domain.AVD_ID
 import app.ultima.domain.DEVICE_SCREEN_LIMIT
 import app.ultima.domain.DeviceScreen
+import app.ultima.domain.SyncFailure
 import app.ultima.domain.DeviceScreenHost
 import app.ultima.domain.DeviceScreenIo
 import app.ultima.domain.ScreenInput
@@ -66,6 +68,7 @@ class AdbScreenHost(
     // Not named like the field below: inside this class's initializers the parameter would be
     // read instead of the field, and a later change of the tools folder would go unnoticed.
     found: Path? = findAdb(),
+    private val cli: Path? = null,
     /** Milliseconds of a clock that never jumps; only differences are used. */
     private val now: () -> Long = { System.nanoTime() / 1_000_000 },
 ) : DeviceScreenHost, AutoCloseable {
@@ -666,14 +669,48 @@ class AdbScreenHost(
         }
     }
 
-    /**
-     * Runs adb to its end and returns what it printed, or null when it is missing, fails, prints
-     * more than [limit] or takes longer than [RUN_MILLIS]. Cancelling the caller ends adb.
-     */
-    private suspend fun run(vararg arguments: String, limit: Int = TEXT_BYTES): ByteArray? {
+    private val launchGate = Mutex()
+
+    private fun androidCli(): Path {
+        cli?.let { return it }
+        val folders = listOf(System.getProperty("user.home") + "/.local/bin", "/opt/homebrew/bin", "/usr/local/bin") +
+            System.getenv("PATH").orEmpty().split(java.io.File.pathSeparator)
+        return folders.map { Path.of(it).resolve("android") }
+            .firstOrNull { it.isAbsolute && Files.isRegularFile(it) && Files.isExecutable(it) }
+            ?: throw SyncFailure("Install Android CLI on this computer to list saved devices.")
+    }
+
+    private suspend fun profiles(): Map<String, Boolean> {
+        val output = run("emulator", "list", "--long", toolPath = androidCli(), timeout = 10_000)
+            ?: throw SyncFailure("Android CLI could not list virtual devices.")
+        return parseAvds(output.decodeToString())
+    }
+
+    override suspend fun savedAvds() = profiles().filterValues { !it }.keys.toList()
+
+    override suspend fun startAvd(id: String, headless: Boolean, allowed: () -> Boolean) {
+        if (!launchGate.tryLock()) throw SyncFailure("An emulator is already starting.")
+        try {
+            val current = profiles()
+            if (current[id] != false) throw SyncFailure("Refresh the list. This emulator is no longer available to start.")
+            if (current.values.count { it } >= DEVICE_SCREEN_LIMIT)
+                throw SyncFailure("Two emulators are already running on this computer.")
+            if (!allowed()) throw SyncFailure("Emulator access was turned off.")
+            val args = if (headless) arrayOf("--headless", id) else arrayOf(id)
+            run("emulator", "start", *args, toolPath = androidCli(), timeout = 310_000, limit = 512 * 1024)
+                ?: throw SyncFailure("Android CLI could not confirm startup. Refresh before trying again.")
+        } finally {
+            launchGate.unlock()
+        }
+    }
+
+    /** Bound time and output for both adb and Android CLI. */
+    private suspend fun run(
+        vararg arguments: String, limit: Int = TEXT_BYTES, toolPath: Path? = adb, timeout: Long = RUN_MILLIS,
+    ): ByteArray? {
         val process =
             withContext(Dispatchers.IO) {
-                val tool = adb?.takeIf { Files.isExecutable(it) } ?: return@withContext null
+                val tool = toolPath?.takeIf { Files.isExecutable(it) } ?: return@withContext null
                 try {
                     ProcessBuilder(listOf(tool.toString()) + arguments)
                         .redirectError(ProcessBuilder.Redirect.DISCARD)
@@ -685,7 +722,7 @@ class AdbScreenHost(
         return try {
             coroutineScope {
                 val killer = launch {
-                    delay(RUN_MILLIS)
+                    delay(timeout)
                     process.destroyForcibly()
                 }
                 val reading =
@@ -852,4 +889,17 @@ internal fun findAdb(
         ?: inFolder("$home/Android/Sdk")
         ?: inFolder("$home/Library/Android/sdk")
         ?: environment["PATH"].orEmpty().split(java.io.File.pathSeparator).firstNotNullOfOrNull(::inFolder)
+}
+
+/** The display name column may contain spaces. Only an explicitly Offline AVD can start. */
+internal fun parseAvds(output: String): Map<String, Boolean> {
+    return buildMap {
+        for (row in output.lineSequence()) {
+            val fields = row.trim().split(Regex("\\s+"))
+            val id = fields.first()
+            if (!AVD_ID.matches(id) || fields.size < 4) continue
+            if (fields.last() == "Offline" && fields[fields.lastIndex - 1].startsWith("android-")) put(id, false)
+            else if (fields.last().matches(EMULATOR) && fields[fields.lastIndex - 1] == "Online") put(id, true)
+        }
+    }
 }

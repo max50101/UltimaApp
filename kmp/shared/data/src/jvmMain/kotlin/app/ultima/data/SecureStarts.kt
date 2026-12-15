@@ -18,6 +18,7 @@ import kotlinx.coroutines.withTimeoutOrNull
 internal class SecureStarts(
     private val account: LinkedAccount,
     private val identity: StreamIdentity,
+    private val emulator: Boolean = false,
     private val send: (StartExchange) -> Unit,
 ) {
     private val self = account.deviceId
@@ -34,13 +35,14 @@ internal class SecureStarts(
         if (!identity.active() || source == viewer) return null
         val host = if (self == source) identity.own else peer
         val client = if (self == viewer) identity.own else peer
-        val context = "Ultima/4/start/${account.accountId}/$source/$viewer/$id".encodeToByteArray() +
+        val purpose = if (emulator) "avd" else "start"
+        val context = "Ultima/4/$purpose/${account.accountId}/$source/$viewer/$id".encodeToByteArray() +
             host.signingKey + host.agreementKey + client.signingKey + client.agreementKey
         return SecureHandshake(crypto, context, peer.signingKey) { checkNotNull(identity.sign(it)) }
     }
 
     private fun transmit(source: String, viewer: String, id: String, kind: String, bytes: ByteArray) {
-        if (identity.active()) send(StartExchange(source, viewer, id, kind, Base64.getEncoder().encodeToString(bytes)))
+        if (identity.active()) send(StartExchange(source, viewer, id, kind, Base64.getEncoder().encodeToString(bytes), emulator))
     }
 
     private fun StartExchange.bytes(): ByteArray? = try {
@@ -50,6 +52,7 @@ internal class SecureStarts(
     }
 
     fun reply(frame: StartExchange) {
+        if (frame.emulator != emulator) return
         val request = pending.get() ?: return
         if (frame.viewerDeviceId == self && frame.sourceDeviceId == request.source && frame.requestId == request.id)
             request.replies.trySend(frame)
@@ -61,14 +64,15 @@ internal class SecureStarts(
 
     suspend fun request(source: String, password: String): String {
         if (password.length > 256) throw SyncFailure("The password is too long.")
+        val action = if (emulator) "emulator request" else "terminal start"
         val id = UUID.randomUUID().toString()
-        val session = session(source, self, id) ?: throw SyncFailure("Confirm this device before starting a terminal.")
+        val session = session(source, self, id) ?: throw SyncFailure("Confirm this device before requesting access.")
         val request = Pending(source, id)
-        if (!pending.compareAndSet(null, request)) throw SyncFailure("A terminal start is already in progress.")
+        if (!pending.compareAndSet(null, request)) throw SyncFailure("Another $action is already in progress.")
         try {
-            return withTimeoutOrNull(15_000) {
+            return withTimeoutOrNull(if (emulator && password != "list") 330_000L else 15_000L) {
                 transmit(source, self, id, "offer", session.offer())
-                val answer = request.replies.receiveCatching().getOrNull()
+                val answer = withTimeoutOrNull(10_000) { request.replies.receiveCatching().getOrNull() }
                 if (answer?.kind != "answer" || !session.finish(answer.bytes() ?: byteArrayOf()))
                     throw SyncFailure("Could not verify the computer. Check the connection and try again in five seconds.")
                 // Fixed length so the relay cannot infer the password length from the request.
@@ -86,13 +90,14 @@ internal class SecureStarts(
                     result.bytes()?.let { crypto.open(session.toViewer, 0, RESULT, it) } else null
                 val value = plain?.decodeToString()
                 when {
+                    emulator -> value ?: throw SyncFailure("Could not verify the emulator response.")
                     value == "limit" -> throw SyncFailure("Close a terminal on that computer first. Six are already open.")
                     value == "not_allowed" -> throw SyncFailure("Start refused. Check the password and the computer's settings.")
                     value == "busy" -> throw SyncFailure("That computer is busy. Try again in five seconds.")
                     value != null && value.startsWith("ok/") && value.length in 4..67 -> value.drop(3)
                     else -> throw SyncFailure("Could not verify the result. Check the terminal list before trying again.")
                 }
-            } ?: throw SyncFailure("No answer. Check the terminal list before trying again.")
+            } ?: throw SyncFailure("No answer to the $action. Refresh before trying again.")
         } finally {
             pending.compareAndSet(request, null)
             request.replies.close()
@@ -103,6 +108,7 @@ internal class SecureStarts(
     fun reset() = challenges.clear()
 
     suspend fun receive(frame: StartExchange, start: suspend (String, String, Long) -> String) {
+        if (frame.emulator != emulator) return
         val viewer = frame.viewerDeviceId
         val id = frame.requestId
         if (frame.sourceDeviceId != self || viewer !in identity.peers || !identity.active()) return

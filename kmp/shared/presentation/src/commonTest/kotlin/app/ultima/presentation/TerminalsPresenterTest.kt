@@ -448,6 +448,12 @@ class TerminalsPresenterTest {
     }
 
     private class Screens : DeviceScreenHost {
+        var launched: Pair<String, Boolean>? = null
+        override suspend fun savedAvds() = listOf("Pixel_9")
+        override suspend fun startAvd(id: String, headless: Boolean, allowed: () -> Boolean) {
+            launched = id to headless
+            listed.value = listOf(DeviceScreen("emulator-5554", id, 1080, 2400, true))
+        }
         val listed = MutableStateFlow(emptyList<DeviceScreen>())
         override val screens = listed.asStateFlow()
         val watchers
@@ -720,6 +726,22 @@ class TerminalsPresenterTest {
     }
 
     private fun emulator(port: Int) = DeviceScreen("emulator-$port", "Pixel $port", 1080, 2400, true)
+
+    @Test
+    fun onlyAListedAvdCanStartAndTheNewScreenIsSelected() = runBlocking {
+        val screens = Screens()
+        val presenter = TerminalsPresenter(Host(), screens = screens)
+        val running = launch { presenter.run() }
+        presenter.handle(TerminalsIntent.Pane(true))
+        presenter.handle(TerminalsIntent.ListAvds(null))
+        presenter.handle(TerminalsIntent.StartAvd(null, "--cold", false))
+        assertNull(screens.launched)
+        withTimeout(5000) { presenter.handle(TerminalsIntent.StartAvd(null, "Pixel_9", true)) }
+        assertEquals("Pixel_9" to true, screens.launched)
+        assertEquals("emulator-5554", presenter.state.value.pane.selected)
+        assertNull(presenter.state.value.pane.catalog)
+        running.cancelAndJoin()
+    }
 
     @Test
     fun emulatorsAreLookedForOnlyWhileThePaneIsOpen() = runBlocking {

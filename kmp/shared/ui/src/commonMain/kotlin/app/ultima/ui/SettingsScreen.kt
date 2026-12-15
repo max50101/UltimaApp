@@ -527,6 +527,20 @@ private fun EmulatorPermissions(terminals: TerminalsState, onTerminals: (Termina
                         )
                     }
                 },
+                {
+                    SettingsRow(
+                        "Allow remote emulator starts",
+                        "For this session, confirmed devices can list saved Android virtual devices and start them, including without a host window. Requires Android CLI and an updated server.",
+                        lead = { SettingsTile(WorkspaceDestination.TERMINALS, Color(0xFF71829D)) },
+                    ) {
+                        Switch(
+                            terminals.pane.allowStarts,
+                            { onTerminals(TerminalsIntent.AllowEmulatorStarts(it)) },
+                            enabled = terminals.pane.offer && (terminals.sharing.emulatorRelay || terminals.pane.allowStarts),
+                            modifier = Modifier.semantics { contentDescription = "Allow remote emulator starts" },
+                        )
+                    }
+                },
             )
         )
         GroupNote(

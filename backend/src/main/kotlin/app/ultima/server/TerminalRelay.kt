@@ -26,6 +26,7 @@ internal class TerminalConnection(val principal: Principal, val protocol: Int = 
     val deviceId = principal.deviceId.toString()
     val secure = protocol == TERMINAL_PROTOCOL_SECURE
     var starter: TerminalStarter? = null
+    var emulatorHost: TerminalStarter? = null
 
     /** Validate only the envelope. The endpoints authenticate and validate the content. */
     fun payloadBytes(data: String, counter: Long): Int {
@@ -115,11 +116,13 @@ internal class TerminalRelay(
     }
 
     /** Only routing metadata. A viewer can have at most one start in flight. */
-    private class Start(val source: String, val id: String, var expected: String = "answer")
+    private class Start(val source: String, val id: String, val emulator: Boolean, var expected: String = "answer")
 
     private val starts = mutableMapOf<String, Start>()
     // Retain a brief cooldown even if a viewer reconnects during the exchange.
     private val startTimes = mutableMapOf<String, Long>()
+    // Allow a list followed immediately by Start, then limit repeated CLI requests.
+    private val previousAvdOffers = mutableMapOf<String, Long>()
     private val gate = Mutex()
     private val connections = HashMap<String, TerminalConnection>()
     private val sessions = LinkedHashMap<Key, Shared>()
@@ -136,7 +139,7 @@ internal class TerminalRelay(
         gate.withLock {
             connections[connection.deviceId]?.let { remove(it, "source_offline") }
             connections[connection.deviceId] = connection
-            send(connection, Hello(protocol))
+            send(connection, Hello(protocol, emulatorStarts = connection.secure))
             send(connection, directory(connection))
         }
         return connection
@@ -169,8 +172,12 @@ internal class TerminalRelay(
     suspend fun revalidate() {
         val open = gate.withLock {
             val at = now()
-            startTimes.entries.removeAll { at - it.value !in 0 until START_TIMEOUT_MILLIS }
+            startTimes.entries.removeAll {
+                val timeout = if (starts[it.key]?.emulator == true) EMULATOR_TIMEOUT_MILLIS else START_TIMEOUT_MILLIS
+                at - it.value !in 0 until timeout
+            }
             starts.keys.retainAll(startTimes.keys)
+            previousAvdOffers.keys.retainAll(startTimes.keys)
             connections.values.toList()
         }
         for (connection in open) {
@@ -291,9 +298,14 @@ internal class TerminalRelay(
             TerminalStarter(connection.deviceId, name, frame.password)
         } else null
         active(connection) {
-            if (listing == connection.starter) return@active
-            connection.starter = listing
-            starts.values.removeAll { it.source == connection.deviceId }
+            if (frame.emulator) {
+                if (listing == connection.emulatorHost) return@active
+                connection.emulatorHost = listing
+            } else {
+                if (listing == connection.starter) return@active
+                connection.starter = listing
+            }
+            starts.values.removeAll { it.source == connection.deviceId && it.emulator == frame.emulator }
             pushDirectories(connection.principal.accountId)
         }
     }
@@ -312,24 +324,28 @@ internal class TerminalRelay(
         ) return send(connection, Failure("invalid_frame"))
         val source = connections[frame.sourceDeviceId]
         val viewer = connections[frame.viewerDeviceId]
-        if (source == null || viewer == null || source === viewer || !viewer.secure || source.starter == null ||
+        if (source == null || viewer == null || source === viewer || !viewer.secure ||
+            (if (frame.emulator) source.emulatorHost else source.starter) == null ||
             source.principal.accountId != viewer.principal.accountId ||
             connection !== (if (fromViewer) viewer else source)
-        ) return send(connection, Failure("start_unavailable"))
+        ) return send(connection, Failure(if (frame.emulator) "avd_unavailable" else "start_unavailable"))
 
-        val id = viewer.deviceId
+        val id = if (frame.emulator) "avd/${viewer.deviceId}" else viewer.deviceId
+        val timeout = if (frame.emulator) EMULATOR_TIMEOUT_MILLIS else START_TIMEOUT_MILLIS
         val at = now()
         val previous = startTimes[id]
         if (frame.kind == "offer") {
-            if (previous != null && at - previous in 0 until START_INTERVAL_MILLIS)
-                return send(connection, Failure("start_busy"))
+            val cooldown = if (frame.emulator) previousAvdOffers[id] else previous
+            if (cooldown != null && at - cooldown in 0 until (if (frame.emulator) 1_000L else START_INTERVAL_MILLIS))
+                return send(connection, Failure(if (frame.emulator) "avd_busy" else "start_busy"))
+            if (frame.emulator && previous != null) previousAvdOffers[id] = previous
             startTimes[id] = at
-            starts[id] = Start(source.deviceId, frame.requestId)
+            starts[id] = Start(source.deviceId, frame.requestId, frame.emulator)
         } else {
             val start = starts[id]
             if (start == null || start.source != source.deviceId || start.id != frame.requestId ||
-                start.expected != frame.kind || previous == null || at - previous !in 0 until START_TIMEOUT_MILLIS
-            ) return send(connection, Failure("start_unavailable"))
+                start.expected != frame.kind || previous == null || at - previous !in 0 until timeout
+            ) return send(connection, Failure(if (frame.emulator) "avd_unavailable" else "start_unavailable"))
             when (frame.kind) {
                 "answer" -> start.expected = "request"
                 "request" -> start.expected = "result"
@@ -730,6 +746,10 @@ internal class TerminalRelay(
                             screen.control,
                         )
                     },
+            emulatorHosts = if (!connection.secure) emptyList() else connections.values
+                .filter { it !== connection && it.principal.accountId == connection.principal.accountId }
+                .mapNotNull { it.emulatorHost }
+                .sortedBy { it.deviceId },
             starters = if (!connection.secure) emptyList() else connections.values
                 .filter { it !== connection && it.principal.accountId == connection.principal.accountId }
                 .mapNotNull { it.starter }
@@ -755,6 +775,7 @@ internal class TerminalRelay(
         if (connections[connection.deviceId] !== connection) return
         connections.remove(connection.deviceId)
         starts.remove(connection.deviceId)
+        starts.remove("avd/${connection.deviceId}")
         starts.values.removeAll { it.source == connection.deviceId }
         val published = sessions.filterKeys { it.sourceDeviceId == connection.deviceId }
         published.keys.forEach(sessions::remove)
@@ -762,7 +783,7 @@ internal class TerminalRelay(
         val offered = screens.filterKeys { it.sourceDeviceId == connection.deviceId }
         offered.keys.forEach(screens::remove)
         offered.forEach { (key, screen) -> closedScreen(key, screen, reason) }
-        if (published.isNotEmpty() || offered.isNotEmpty() || connection.starter != null)
+        if (published.isNotEmpty() || offered.isNotEmpty() || connection.starter != null || connection.emulatorHost != null)
             pushDirectories(connection.principal.accountId)
         stopViewing(connection)
         // Screens it watched: the source stops recording when nobody is left. A copy, because
@@ -790,6 +811,7 @@ internal class TerminalRelay(
 
     private companion object {
         const val START_INTERVAL_MILLIS = 5_000L
+        const val EMULATOR_TIMEOUT_MILLIS = 340_000L
         const val START_TIMEOUT_MILLIS = 30_000L
         const val START_MAX_BYTES = 2_048
         const val KEY_REQUEST_MILLIS = 1_000L

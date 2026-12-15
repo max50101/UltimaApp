@@ -64,6 +64,14 @@ data class PaneScreen(
     val application: Boolean get() = owner != null && key.substringAfterLast(':').startsWith("app-")
 }
 
+data class AvdCatalog(
+    val hostId: String?,
+    val ids: List<String> = emptyList(),
+    val loading: Boolean = false,
+    val starting: String? = null,
+    val message: String? = null,
+)
+
 /** The emulator pane beside the terminal (ADR-039). */
 data class EmulatorPaneState(
     /** False where this application cannot show emulators at all; the pane is then not offered. */
@@ -94,6 +102,8 @@ data class EmulatorPaneState(
     /** The keys of the screens that are in a window of their own (ADR-040), in the order they were opened. */
     val windows: List<String> = emptyList(),
     val tiled: Boolean = false,
+    val allowStarts: Boolean = false,
+    val catalog: AvdCatalog? = null,
     val windowBounds: Map<String, EmulatorWindowBounds> = emptyMap(),
 ) {
     /** Every emulator there is, in the pane or in a window, this computer's first. */
@@ -200,6 +210,10 @@ sealed interface TerminalsIntent {
 
     /** Opens or closes the emulator pane. Emulators are looked for only while it is open. */
     data class Pane(val open: Boolean) : TerminalsIntent
+    data class AllowEmulatorStarts(val enabled: Boolean) : TerminalsIntent
+    data class ListAvds(val hostId: String?) : TerminalsIntent
+    data class StartAvd(val hostId: String?, val id: String, val headless: Boolean) : TerminalsIntent
+    data object CloseAvds : TerminalsIntent
 
     data class ArrangePane(val layout: PaneLayout) : TerminalsIntent
 
@@ -592,8 +606,65 @@ class TerminalsPresenter(
         }
     }
 
+    private val catalogGate = Mutex()
+
+    private suspend fun catalog(hostId: String?, start: TerminalsIntent.StartAvd? = null) {
+        val host = screens ?: return
+        if (!catalogGate.tryLock()) return
+        try {
+            val state = mutable.value
+            if (!state.pane.open || (hostId != null && hostId !in state.sharing.emulatorHosts)) return
+            val previous = state.pane.catalog
+            if (start != null && (previous == null || previous.hostId != hostId || start.id !in previous.ids)) return
+            val request = AvdCatalog(hostId, loading = start == null, starting = start?.id)
+            mutable.update { it.copy(pane = it.pane.copy(catalog = request)) }
+            fun finish(result: AvdCatalog?, key: String? = null) {
+                mutable.update {
+                    if (it.pane.catalog !== request) it
+                    else it.copy(pane = it.pane.copy(catalog = result, selected = key ?: it.pane.selected))
+                }
+            }
+            try {
+                if (start == null) {
+                    val ids = if (hostId == null) host.savedAvds() else checkNotNull(sharing).remoteAvds(hostId)
+                    finish(AvdCatalog(hostId, ids))
+                } else {
+                    if (hostId == null) host.startAvd(start.id, start.headless)
+                    else checkNotNull(sharing).startAvd(hostId, start.id, start.headless)
+                    // The encrypted result and the screen listing can arrive in either order.
+                    val key = withTimeoutOrNull(20_000) {
+                        mutable.map { current ->
+                            val pane = current.pane
+                            if (hostId == null) pane.screens.find { it.title == start.id }?.id
+                            else pane.remote.find { it.sourceDeviceId == hostId && it.title == start.id &&
+                                !it.id.startsWith("app-") }?.let(::remoteKey)
+                        }.filterNotNull().first()
+                    } ?: throw SyncFailure("Started, but the display is not available yet. Check emulator sharing.")
+                    finish(null, key)
+                }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (failure: Exception) {
+                finish(AvdCatalog(hostId, message = (failure as? SyncFailure)?.message ?: "Android CLI did not respond."))
+            }
+        } finally {
+            catalogGate.unlock()
+        }
+    }
+
     suspend fun handle(intent: TerminalsIntent) {
         when (intent) {
+            is TerminalsIntent.AllowEmulatorStarts -> {
+                paneGate.withLock {
+                    val enabled = intent.enabled && mutable.value.pane.offer && sharing != null
+                    sharing?.allowEmulatorStarts(enabled)
+                    mutable.update { it.copy(pane = it.pane.copy(allowStarts = enabled)) }
+                }
+                return
+            }
+            is TerminalsIntent.ListAvds -> return catalog(intent.hostId)
+            is TerminalsIntent.StartAvd -> return catalog(intent.hostId, intent)
+            TerminalsIntent.CloseAvds -> return mutable.update { it.copy(pane = it.pane.copy(catalog = null)) }
             is TerminalsIntent.FileAccess -> return mutable.update { it.copy(folder = intent.folder) }
             is TerminalsIntent.TerminalAppAccess -> {
                 mutable.update { it.copy(appAccess = it.appAccess + (intent.app to intent.access)) }
@@ -612,7 +683,7 @@ class TerminalsPresenter(
             is TerminalsIntent.Pane -> {
                 if (screens != null)
                     mutable.update {
-                        val pane = it.pane.copy(open = intent.open, tiled = false)
+                        val pane = it.pane.copy(open = intent.open, tiled = false, catalog = null)
                         // While a window keeps the emulators listed, opening the pane starts no
                         // new look that would settle its choice: one that is gone or in a window
                         // gives way here to the first emulator the pane has.
@@ -675,7 +746,10 @@ class TerminalsPresenter(
                     // Control never without the offer; switching the offer off switches it off too.
                     val control =
                         offer && if (intent is TerminalsIntent.ControlScreens) intent.enabled else pane.control
-                    mutable.update { it.copy(pane = it.pane.copy(offer = offer, control = control)) }
+                    if (!offer) sharing?.allowEmulatorStarts(false)
+                    mutable.update {
+                        it.copy(pane = it.pane.copy(offer = offer, control = control, allowStarts = offer && pane.allowStarts))
+                    }
                     // Applied before it is remembered: switching off must take effect at once.
                     allow(offer, control)
                     remember { it.copy(offer = offer, control = control) }
@@ -946,6 +1020,8 @@ class TerminalsPresenter(
             state.copy(
                 sessions = sessions,
                 sharing = shared,
+                pane = if (state.pane.catalog?.hostId?.let { it !in shared.emulatorHosts } == true)
+                    state.pane.copy(catalog = null) else state.pane,
                 preferences = if (shared.startLocked || shared.startUnavailable) state.preferences.copy(startNew = false) else state.preferences,
                 // Follows size changes; falls back to the local terminal when sharing stops. The
                 // sharing side keeps the list through a lost connection, so this stays put then.

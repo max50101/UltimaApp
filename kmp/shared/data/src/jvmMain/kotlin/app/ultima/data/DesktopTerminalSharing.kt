@@ -44,6 +44,7 @@ class DesktopTerminalSharing(
     /** How long sessions listed before a reconnect are kept while their source may still return. */
     private val graceMillis: Long = 10_000,
     private val startAccess: RemoteStartAccess? = null,
+    private val emulatorHost: DeviceScreenHost? = null,
     private val retryMillis: (attempt: Int) -> Long = { attempt ->
         // 1, 2, 5, then 10 s, with a little jitter so several devices do not reconnect in step.
         listOf(1000L, 2000L, 5000L).getOrElse(attempt) { 10_000L }.let { it + Random.nextLong(it / 5) }
@@ -147,6 +148,10 @@ class DesktopTerminalSharing(
     @Volatile private var startPolicy: Any? = null
     private var startUnavailable = false
     private var starts: SecureStarts? = null
+    private var avdClient: SecureStarts? = null
+    private var emulatorHosts = emptyMap<String, String>()
+    @Volatile private var avdPolicy: Any? = null
+    private val avdGate = Mutex()
     private val startedFrom = mutableMapOf<String, String>()
     private var starters = emptyList<RemoteStarter>()
     private val lastStart = mutableMapOf<String, Long>()
@@ -185,6 +190,8 @@ class DesktopTerminalSharing(
                 protocol >= TERMINAL_PROTOCOL_INPUT,
                 typingNotice,
                 starters = starters,
+                emulatorHosts = emulatorHosts,
+                emulatorRelay = avdClient != null,
                 startedFrom = startedFrom.toMap(),
                 startLocked = startAccess?.locked == true,
                 startUnavailable = startUnavailable,
@@ -227,6 +234,65 @@ class DesktopTerminalSharing(
             }
             status.first { it.relay != RelayState.ONLINE || it.findSession() != null }.findSession()
         } ?: throw SyncFailure("The terminal started but is not available yet. Check the terminal list.")
+    }
+
+    override suspend fun allowEmulatorStarts(enabled: Boolean) {
+        gate.withLock {
+            avdPolicy = if (enabled && emulatorHost != null) Any() else null
+            if (avdClient != null) outbound?.control(StartOffer(avdPolicy != null, emulator = true))
+        }
+    }
+
+    private suspend fun avdRequest(deviceId: String, request: String): String {
+        val client = gate.withLock { avdClient?.takeIf { deviceId in emulatorHosts } }
+            ?: throw SyncFailure("This computer is no longer offering emulator starts.")
+        val result = client.request(deviceId, request)
+        if (!result.startsWith("ok/")) throw SyncFailure(
+            if (request == "list") "Could not list devices. Check Android CLI and emulator sharing on the host."
+            else "Check Android CLI, emulator access and available slots on the host. Refresh before retrying."
+        )
+        return result.drop(3)
+    }
+
+    override suspend fun remoteAvds(deviceId: String): List<String> =
+        avdRequest(deviceId, "list").lines().filter { it.isNotBlank() }.also { ids ->
+            if (ids.any { !AVD_ID.matches(it) }) throw SyncFailure("Invalid emulator list.")
+        }
+
+    override suspend fun startAvd(deviceId: String, id: String, headless: Boolean) {
+        if (!AVD_ID.matches(id)) throw SyncFailure("Invalid emulator name.")
+        avdRequest(deviceId, (if (headless) "headless/" else "start/") + id)
+    }
+
+    private suspend fun receiveAvd(channel: SecureStarts, frame: StartExchange, identity: StreamIdentity, policy: Any) {
+        val host = emulatorHost ?: return
+        if (!avdGate.tryLock()) return
+        try {
+            if (avdPolicy !== policy || gate.withLock { devices.none { it.id == frame.viewerDeviceId && !it.revoked } }) return
+            channel.receive(frame) { _, request, _ ->
+                val allowed = { avdPolicy === policy && identity.active() }
+                if (!allowed()) return@receive "denied"
+                try {
+                    when {
+                        request == "list" -> {
+                            val ids = host.savedAvds().joinToString("\n")
+                            if (allowed() && ids.length <= 1450) "ok/$ids" else "unavailable"
+                        }
+                        request.startsWith("start/") || request.startsWith("headless/") -> {
+                            host.startAvd(request.substringAfter('/'), request.startsWith("headless/"), allowed)
+                            "ok/ready"
+                        }
+                        else -> "denied"
+                    }
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (_: Exception) {
+                    "unavailable"
+                }
+            }
+        } finally {
+            avdGate.unlock()
+        }
     }
 
     private suspend fun receiveStart(channel: SecureStarts, frame: StartExchange, identity: StreamIdentity) {
@@ -588,7 +654,10 @@ class DesktopTerminalSharing(
         // a gap, asks for a fresh snapshot. Local terminals are never slowed by the network.
         val frames = Channel<Queued>(OUTBOUND_FRAMES)
         val line = Line(frames, secure)
-        val startChannel = SecureStarts(account, identity, line::control)
+        val startChannel = SecureStarts(account, identity, send = line::control)
+        val avds = if (hello.emulatorStarts) SecureStarts(account, identity, true, line::control) else null
+        var lastPolicy: Any? = null
+        var avdServer: SecureStarts? = null
         try {
             coroutineScope {
                 gate.withLock {
@@ -596,6 +665,8 @@ class DesktopTerminalSharing(
                     protocol = wanted
                     outbound = line
                     starts = startChannel
+                    avdClient = avds
+                    if (avds != null && avdPolicy != null) line.control(StartOffer(true, emulator = true))
                     if (startAccess?.enabled == true) line.control(StartOffer(true, startAccess.passwordRequired))
                     val running = host.sessions.value.associateBy { it.id }
                     shares.forEach { (id, share) -> running[id]?.let { publish(it, share) } }
@@ -692,6 +763,21 @@ class DesktopTerminalSharing(
                 for (wire in stream.incoming) {
                     // A refused event creates a counter gap. Never resume mid-paste.
                     if (wire is Failure && wire.code == "input_refused") throw java.io.IOException("Input interrupted")
+                    if (wire is StartExchange && wire.emulator) {
+                        if (avds == null) continue
+                        if (wire.kind == "answer" || wire.kind == "result") avds.reply(wire)
+                        else {
+                            val policy = avdPolicy ?: continue
+                            if (lastPolicy !== policy) {
+                                lastPolicy = policy
+                                avdServer = SecureStarts(account, identity, true, line::control)
+                            }
+                            val channel = checkNotNull(avdServer)
+                            launch(start = CoroutineStart.UNDISPATCHED) { receiveAvd(channel, wire, identity, policy) }
+                        }
+                        continue
+                    }
+                    if (wire is Failure && wire.code in setOf("avd_busy", "avd_unavailable")) avds?.interrupted()
                     if (wire is StartExchange) {
                         if (wire.kind == "answer" || wire.kind == "result") startChannel.reply(wire)
                         else receiveStart(startChannel, wire, identity)
@@ -755,6 +841,9 @@ class DesktopTerminalSharing(
             withContext(NonCancellable) {
                 gate.withLock {
                     startChannel.interrupted()
+                    avds?.interrupted()
+                    avdClient = null
+                    emulatorHosts = emptyMap()
                     starters = emptyList()
                     starts = null
                     outbound = null
@@ -868,6 +957,7 @@ class DesktopTerminalSharing(
 
     private suspend fun listed(frame: Directory) =
         gate.withLock {
+            emulatorHosts = frame.emulatorHosts.associate { it.deviceId to it.name }
             starters = frame.starters.map { RemoteStarter(it.deviceId, it.name, it.password) }
             val before = fresh
             val now =

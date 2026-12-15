@@ -2,6 +2,12 @@
 
 2026-11-30. Architect design for ADR-039. The owner said on 2026-12-01 to implement it; the local part of stage 1 is done, see Done at the end: the pane shows and drives an emulator of the same computer and remembers its layout. Nothing of the network part is implemented; the owner chose FFmpeg after the decoder spike, and the pane now shows the emulator's video locally (see "Local video" at the end). The network part is implemented (see "Network part" at the end); the server has to be rebuilt before it can be used, and acceptance between two computers is open. It extends the terminal sharing of ADR-026 and the remote typing of ADR-033 and reuses their stream, relay, permission and audit patterns.
 
+## Saved virtual devices (December 2026)
+
+This extends the original ADR-039 scope to include starting existing Android virtual devices. The Android CLI lists profiles and launches normal or headless instances. ADB remains responsible for live screens and input. Only IDs validated against a fresh offline listing may start. The host supplies the CLI arguments directly and accepts no user-supplied launch flags.
+
+Protocol 4 relays advertise `emulatorStarts` in Hello. Separate opt-in offers populate `emulatorHosts` for confirmed peers. The encrypted start exchange uses a distinct `avd` handshake context, a separate request slot and a longer boot timeout. Older relays receive no emulator start offers. The host authorizes discovery and launch for this session, independently of terminal start or screen control. Disabling emulator sharing removes the offer. No automatic retry of a launch occurs after a transport failure.
+
 ## What the user gets
 
 In **Terminals** a button splits the screen. One side keeps the terminal, the other shows a running Android emulator of the chosen computer, and the user can tap, swipe and type into it.

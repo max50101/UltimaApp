@@ -195,6 +195,32 @@ class SecureRelayTest {
     }
 
     @Test
+    fun emulatorRequestIsEncryptedAndCannotBecomeAShellStart() = runBlocking {
+        withTimeout(5000) {
+            val requests = Channel<StartExchange>(Channel.UNLIMITED)
+            val replies = Channel<StartExchange>(Channel.UNLIMITED)
+            val client = SecureStarts(one.account, one.identity(host), true) { requests.trySend(it) }
+            val server = SecureStarts(host.account, host.identity(one), true) { replies.trySend(it) }
+            val shell = SecureStarts(host.account, host.identity(one)) { error("Wrong purpose") }
+            val result = async { client.request(host.id, "headless/Pixel_9") }
+            val offer = requests.receive()
+            shell.receive(offer.copy(emulator = false)) { _, _, _ -> error("Wrong purpose") }
+            val accept: suspend (String, String, Long) -> String = { _, command, _ ->
+                assertEquals("headless/Pixel_9", command)
+                "ok/ready"
+            }
+            server.receive(offer, accept)
+            client.reply(replies.receive())
+            val request = requests.receive()
+            server.receive(request, accept)
+            client.reply(replies.receive())
+            assertEquals("ok/ready", result.await())
+            server.receive(request) { _, _, _ -> error("Replay") }
+            assertTrue(replies.tryReceive().isFailure)
+        }
+    }
+
+    @Test
     fun aStartIsBoundToOneTrustedPairOneChallengeAndOneRequest() = runBlocking<Unit> {
         withTimeout(5_000) {
             val requests = Channel<StartExchange>(Channel.UNLIMITED)

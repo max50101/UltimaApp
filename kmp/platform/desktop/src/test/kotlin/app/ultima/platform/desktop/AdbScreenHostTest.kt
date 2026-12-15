@@ -25,6 +25,43 @@ import kotlinx.coroutines.withTimeout
  * in for adb, so nothing here proves what a real emulator does.
  */
 class AdbScreenHostTest {
+    @Test fun cliListingsUseAvdIdsAndExcludeUnrecognizedOrUnsafeRows() {
+        val listing = """
+            AVD ID     AVD Name       API Level     Status     Serial
+            Pixel_9    Pixel 9        android-36    Offline
+            Test.a     Test a         android-37.0  Online     emulator-5554
+            --cold     Cold           android-36    Offline
+            bad/path   Bad            android-36    Offline
+            Unknown    Unknown        android-36    Starting
+        """.trimIndent()
+        assertEquals(mapOf("Pixel_9" to false, "Test.a" to true), parseAvds(listing))
+    }
+
+    @Test fun cliLaunchValidatesTheCurrentListAndNeverForwardsOtherArguments() = runBlocking {
+        val cli = directory.resolve("android")
+        val arguments = directory.resolve("launch")
+        cli.writeText(
+            """
+            #!/bin/sh
+            case "$*" in
+              "emulator list --long") echo "Pixel_9 Pixel 9 android-36 Offline";;
+              *) echo "$*" > "$arguments";;
+            esac
+            """.trimIndent()
+        )
+        Files.setPosixFilePermissions(cli, PosixFilePermissions.fromString("rwx------"))
+        AdbScreenHost(adb, cli = cli).use { host ->
+            assertEquals(listOf("Pixel_9"), host.savedAvds())
+            assertFailsWith<SyncFailure> { host.startAvd("--cold", true) }
+            assertFailsWith<SyncFailure> { host.startAvd("Pixel_9", false) { false } }
+            assertFalse(arguments.exists())
+            host.startAvd("Pixel_9", false)
+            assertEquals("emulator start Pixel_9", arguments.readText().trim())
+            host.startAvd("Pixel_9", true)
+            assertEquals("emulator start --headless Pixel_9", arguments.readText().trim())
+        }
+    }
+
     private val directory: Path = Files.createTempDirectory("ultima-adb-host")
     private val adb: Path = directory.resolve("adb")
     private val calls: Path = directory.resolve("calls")

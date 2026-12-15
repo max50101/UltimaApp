@@ -114,7 +114,7 @@ sealed interface TerminalFrame {
     /** Protocol 4 only. This advertisement lasts for this connection. */
     @Serializable
     @SerialName("start_offer")
-    data class StartOffer(val enabled: Boolean, val password: Boolean = false) : TerminalFrame
+    data class StartOffer(val enabled: Boolean, val password: Boolean = false, val emulator: Boolean = false) : TerminalFrame
 
     /** A fresh pairwise handshake followed by one opaque request and its opaque result. */
     @Serializable
@@ -125,6 +125,7 @@ sealed interface TerminalFrame {
         val requestId: String,
         val kind: String,
         val data: String,
+        val emulator: Boolean = false,
     ) : TerminalFrame
 
 
@@ -148,7 +149,7 @@ sealed interface TerminalFrame {
     /** Relay to client: accepted. */
     @Serializable
     @SerialName("hello")
-    data class Hello(val protocol: Int, val limits: TerminalLimits = TerminalLimits()) :
+    data class Hello(val protocol: Int, val limits: TerminalLimits = TerminalLimits(), val emulatorStarts: Boolean = false) :
         TerminalFrame
 
     /** Relay to client: every session this device may view; sent again on each change. */
@@ -159,6 +160,7 @@ sealed interface TerminalFrame {
         /** Protocol 3: the emulator screens this device may watch. */
         val screens: List<ScreenSource> = emptyList(),
         val starters: List<TerminalStarter> = emptyList(),
+        val emulatorHosts: List<TerminalStarter> = emptyList(),
     ) : TerminalFrame
 
     /** Source to relay: share or re-share a session with these devices of the same account. */
