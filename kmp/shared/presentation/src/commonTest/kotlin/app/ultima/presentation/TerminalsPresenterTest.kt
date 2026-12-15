@@ -261,6 +261,38 @@ class TerminalsPresenterTest {
     }
 
     @Test
+    fun disconnectAllStopsIncomingSharesAndDisarmsDefaultsWithoutClosingLocalShells() = runBlocking {
+        val sharing = Sharing(listOf(PairedDevice("mac", "Mac", false)))
+        val host = Host()
+        val store = Stored()
+        val screens = ScreenStore()
+        val shared = Shared()
+        val presenter = TerminalsPresenter(host, sharing, store, screens = Screens(), screenSharing = shared,
+            screenSettings = screens)
+        presenter.handle(TerminalsIntent.ShareNew(true))
+        presenter.handle(TerminalsIntent.TypeNew(true))
+        presenter.handle(TerminalsIntent.StartPassword("example"))
+        presenter.handle(TerminalsIntent.StartNew(true))
+        repeat(2) { presenter.handle(TerminalsIntent.New) }
+        presenter.handle(TerminalsIntent.OfferScreens(true))
+        presenter.handle(TerminalsIntent.AllowEmulatorStarts(true))
+        presenter.handle(TerminalsIntent.TerminalAppAccess(DesktopApp.TELEGRAM, AppAccess.CONTROL))
+        assertEquals(2, sharing.shared.size)
+        assertTrue(sharing.emulatorStarts && sharing.startsEnabled)
+        presenter.handle(TerminalsIntent.DisconnectAll)
+        assertTrue(sharing.shared.isEmpty())
+        assertFalse(sharing.startsEnabled || sharing.emulatorStarts)
+        assertFalse(store.saved.shareNew || store.saved.typeNew || store.saved.startNew)
+        assertTrue(store.saved.startPassword)
+        assertFalse(screens.stored.offer || screens.stored.allowStarts)
+        assertTrue(screens.stored.appAccess.isEmpty())
+        assertEquals(false to false, shared.allowed.last())
+        assertEquals(2, host.open.size)
+        presenter.handle(TerminalsIntent.New)
+        assertTrue(sharing.shared.isEmpty())
+    }
+
+    @Test
     fun startsNeedBothSwitchesAndLockoutNeedsAnExplicitLocalAction() = runBlocking {
         val sharing = Sharing(emptyList())
         val stored = Stored()

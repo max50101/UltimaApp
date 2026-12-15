@@ -7,3 +7,13 @@ DELETE FROM terminal_audit WHERE id NOT IN (SELECT id FROM terminal_audit ORDER 
 
 recent:
 SELECT * FROM terminal_audit ORDER BY id DESC LIMIT ?;
+
+connectionEvent:
+INSERT INTO remote_connection(device_id, device_name, resource, address, event_at, connected)
+VALUES (?, ?, ?, ?, ?, ?);
+
+trimConnections:
+DELETE FROM remote_connection WHERE id NOT IN (SELECT id FROM remote_connection ORDER BY id DESC LIMIT ?);
+
+connections:
+SELECT * FROM remote_connection ORDER BY id DESC LIMIT ?;

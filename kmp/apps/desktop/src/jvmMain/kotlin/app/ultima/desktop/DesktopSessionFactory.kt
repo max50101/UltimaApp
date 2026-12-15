@@ -96,7 +96,8 @@ internal class DesktopSessionFactory : WorkspaceSessionFactory {
         val terminalHost = PtyTerminalHost(appCommands = { commands.directory })
         val terminalAudit = SqlTerminalAudit(database, dispatcher)
         val screenHost = AdbScreenHost()
-        val screenSharing = DesktopScreenSharing(screenHost, sync, terminalAudit, applications)
+        val connections = SqlConnectionLog(database, dispatcher, desktopNotifications())
+        val screenSharing = DesktopScreenSharing(screenHost, sync, terminalAudit, applications, connections)
         val terminalSharing =
             DesktopTerminalSharing(
                 terminalHost,
@@ -105,6 +106,7 @@ internal class DesktopSessionFactory : WorkspaceSessionFactory {
                 terminalAudit,
                 listOf(screenSharing),
                 emulatorHost = screenHost,
+                connections = connections,
                 startAccess = RemoteStartAccess(database, dispatcher, credentials, resources.directory.toString()),
             )
         commands.files = TerminalFiles(transfers, terminalSharing::fileRecipient)
@@ -127,6 +129,7 @@ internal class DesktopSessionFactory : WorkspaceSessionFactory {
                 screenSharing,
                 applications,
                 commands,
+                connections,
                 calendar::display,
             ),
             terminalHost,

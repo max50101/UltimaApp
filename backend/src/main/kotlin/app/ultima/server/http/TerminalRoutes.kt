@@ -66,7 +66,7 @@ internal fun Route.terminalRoutes(context: RequestContext, relay: TerminalRelay)
                 return@webSocket refuse("unsupported_protocol")
             val connection =
                 try {
-                    relay.connect(call.attributes[terminalPrincipal], protocol)
+                    relay.connect(call.attributes[terminalPrincipal], protocol, call.request.local.remoteAddress)
                 } catch (_: ApiFailure) {
                     return@webSocket refuse("forbidden")
                 }

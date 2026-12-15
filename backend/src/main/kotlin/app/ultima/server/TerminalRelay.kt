@@ -22,7 +22,7 @@ internal fun interface TerminalAccess {
  * One device's stream. The route writes [outbound] to the socket and ends when it is closed.
  * [protocol] is the version agreed on the handshake; typing needs [TERMINAL_PROTOCOL_INPUT].
  */
-internal class TerminalConnection(val principal: Principal, val protocol: Int = TERMINAL_PROTOCOL) {
+internal class TerminalConnection(val principal: Principal, val protocol: Int = TERMINAL_PROTOCOL, val address: String? = null) {
     val deviceId = principal.deviceId.toString()
     val secure = protocol == TERMINAL_PROTOCOL_SECURE
     var starter: TerminalStarter? = null
@@ -132,10 +132,10 @@ internal class TerminalRelay(
         withContext(Dispatchers.IO) { access.activeDevices(principal) }
 
     /** A second stream from the same device replaces the first. */
-    suspend fun connect(principal: Principal, protocol: Int = TERMINAL_PROTOCOL): TerminalConnection {
+    suspend fun connect(principal: Principal, protocol: Int = TERMINAL_PROTOCOL, address: String? = null): TerminalConnection {
         require(protocol in TERMINAL_PROTOCOL..TERMINAL_PROTOCOL_SECURE)
         devices(principal)
-        val connection = TerminalConnection(principal, protocol)
+        val connection = TerminalConnection(principal, protocol, address)
         gate.withLock {
             connections[connection.deviceId]?.let { remove(it, "source_offline") }
             connections[connection.deviceId] = connection
@@ -379,7 +379,8 @@ internal class TerminalRelay(
                 connection !== (if (fromViewer) viewer else source) || attached != true
         )
             return send(connection, Failure("forbidden"))
-        send(if (fromViewer) source else viewer, frame)
+        val address = viewer.address.takeIf { frame.kind == "ready" }
+        send(if (fromViewer) source else viewer, frame.copy(viewerAddress = address))
     }
 
     /**

@@ -145,7 +145,7 @@ class TerminalRelayTest {
     fun keyExchangeIsBoundToTheAttachedViewerDirectionAndCurrentConnection() = runBlocking {
         val account = UUID.randomUUID()
         val s = relay.connect(device(account, "Desktop"), TERMINAL_PROTOCOL_SECURE)
-        val v = relay.connect(device(account, "Laptop"), TERMINAL_PROTOCOL_SECURE)
+        val v = relay.connect(device(account, "Laptop"), TERMINAL_PROTOCOL_SECURE, "192.0.2.1")
         val other = relay.connect(device(account, "Other"), TERMINAL_PROTOCOL_SECURE)
         relay.handle(s, Publish("one", "Terminal", 80, 24, listOf(v.deviceId, other.deviceId)))
         listOf(s, v, other).forEach { it.frames() }
@@ -162,9 +162,10 @@ class TerminalRelayTest {
         assertEquals(List<TerminalFrame>(3) { Failure("forbidden") }, v.frames())
         for (kind in listOf("offer", "answer", "ready", "key")) {
             val fromViewer = kind == "offer" || kind == "ready"
-            val message = offer.copy(kind = kind)
+            val message = offer.copy(kind = kind, viewerAddress = "192.0.2.77")
             relay.handle(if (fromViewer) v else s, message)
-            assertEquals(message, (if (fromViewer) s else v).frames().single())
+            val expected = message.copy(viewerAddress = if (kind == "ready") "192.0.2.1" else null)
+            assertEquals(expected, (if (fromViewer) s else v).frames().single())
         }
         relay.handle(s, Output("one", 0, data(32)))
         relay.handle(s, Snapshot("one", v.deviceId, 0, 80, 24, data(15), counter = 0))

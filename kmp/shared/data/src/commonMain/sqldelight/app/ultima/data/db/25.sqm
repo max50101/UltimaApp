@@ -1,0 +1,9 @@
+CREATE TABLE remote_connection (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    device_id TEXT NOT NULL,
+    device_name TEXT NOT NULL,
+    resource TEXT NOT NULL,
+    address TEXT,
+    event_at INTEGER NOT NULL,
+    connected INTEGER NOT NULL CHECK (connected IN (0, 1))
+);

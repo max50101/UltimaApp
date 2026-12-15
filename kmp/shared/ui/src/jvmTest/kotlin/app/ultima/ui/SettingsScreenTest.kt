@@ -9,6 +9,28 @@ import kotlin.test.*
 @OptIn(ExperimentalTestApi::class)
 class SettingsScreenTest {
     @org.junit.Test(timeout = 30000)
+    fun privacyShowsConnectionsAndRequiresConfirmationForDisconnect() =
+        runDesktopComposeUiTest(width = 1440, height = 1100) {
+            val events = mutableListOf<TerminalsIntent>()
+            setContent {
+                DesktopWorkspaceScreen(TaskBoardState(loading = false),
+                    ActivityState(loading = false, destination = WorkspaceDestination.SETTINGS), {}, {},
+                    terminals = TerminalsState(activeConnections = listOf("Mac · Terminal 1"),
+                        connectionHistory = listOf("Mac · Connected")), onTerminals = { events += it })
+            }
+            onNodeWithTag("settings-PRIVACY").performClick()
+            onNodeWithText("Mac · Terminal 1").assertIsDisplayed()
+            onNodeWithText("Connection history").performClick()
+            onNodeWithText("Mac · Connected").assertExists()
+            onNodeWithText("Disconnect all").performClick()
+            onNodeWithText("Cancel").performClick()
+            assertTrue(events.isEmpty())
+            onNodeWithText("Disconnect all").performClick()
+            onNodeWithText("Disconnect and turn off sharing").performClick()
+            assertEquals(TerminalsIntent.DisconnectAll, events.single())
+        }
+
+    @org.junit.Test(timeout = 30000)
     fun privacyUsesLivePermissionsAndRespectsHiddenTerminals() =
         runDesktopComposeUiTest(width = 1440, height = 1100) {
             var activity by mutableStateOf(ActivityState(loading = false, destination = WorkspaceDestination.SETTINGS))

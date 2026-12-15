@@ -141,6 +141,8 @@ sealed interface TerminalFrame {
         val data: String,
         /** Optional second authenticated proof on a screen ready message. Older relays omit it. */
         val qualityProof: String = "",
+        /** Informational only. The relay overwrites this field using the viewer socket. */
+        val viewerAddress: String? = null,
     ) : TerminalFrame
 
     /** Client to relay, always first. */
@@ -244,7 +246,10 @@ sealed interface TerminalFrame {
     /** Relay to source: send a [Snapshot], and start or stop sending [Output]. */
     @Serializable
     @SerialName("viewer_attached")
-    data class ViewerAttached(val sessionId: String, val viewerDeviceId: String) : TerminalFrame
+    data class ViewerAttached(
+        val sessionId: String, val viewerDeviceId: String,
+        @kotlinx.serialization.Transient val address: String? = null,
+    ) : TerminalFrame
 
     @Serializable
     @SerialName("viewer_detached")
@@ -294,6 +299,7 @@ sealed interface TerminalFrame {
     data class ScreenViewerAttached(
         val screenId: String, val viewerDeviceId: String,
         @kotlinx.serialization.Transient val hd: Boolean = false,
+        @kotlinx.serialization.Transient val address: String? = null,
     ) : TerminalFrame
 
     @Serializable

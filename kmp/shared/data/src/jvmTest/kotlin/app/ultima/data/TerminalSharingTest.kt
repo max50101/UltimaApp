@@ -19,6 +19,47 @@ import org.flywaydb.core.Flyway
 
 /** Source side against the real relay; a second paired device plays the viewer on a raw stream. */
 class TerminalSharingTest {
+    private class Alerts : DesktopNotifications {
+        val names = java.util.concurrent.CopyOnWriteArrayList<String>()
+        override suspend fun availability() = NotificationAvailability(true, "")
+        override suspend fun submit(reminder: Reminder) = error("not a reminder")
+        override suspend fun connection(device: String): NotificationSubmission {
+            names.add(device)
+            return NotificationSubmission(true, "")
+        }
+    }
+
+    @Test
+    fun connectionHistoryIsLocalDeduplicatedAndSurvivesReopening() = runBlocking {
+        val path = Files.createTempDirectory("ultima-connections").resolve("test.db")
+        val alerts = Alerts()
+        openDesktopDatabase(path).use { driver ->
+            val log = SqlConnectionLog(driver, Dispatchers.Unconfined, alerts) { 42L }
+            val job = launch(start = CoroutineStart.UNDISPATCHED) { log.run() }
+            try {
+                repeat(2) { log.connected("terminal:one", "mac", "Mac", "Terminal 1", "192.0.2.1") }
+                log.connected("screen:two", "mac", "Mac", "App window", null)
+                assertEquals(2, log.active.value.size)
+                log.disconnected("terminal:one", "mac")
+                assertEquals("App window", log.active.value.single().resource)
+                log.disconnected("screen:two", "mac")
+                assertTrue(log.active.value.isEmpty())
+                until("history recorded") { log.history.value.size == 4 && alerts.names.size == 2 }
+                assertEquals(0L, app.ultima.data.db.UltimaDatabase(driver).outboxQueries.changedRows().executeAsOne())
+            } finally { job.cancelAndJoin() }
+        }
+        openDesktopDatabase(path).use { driver ->
+            val log = SqlConnectionLog(driver, Dispatchers.Unconfined, alerts)
+            val job = launch(start = CoroutineStart.UNDISPATCHED) { log.run() }
+            try {
+                assertTrue(log.active.value.isEmpty())
+                assertEquals(listOf(false, false, true, true), log.history.value.map { it.connected })
+                assertEquals("192.0.2.1", log.history.value.last().address)
+                assertEquals(2, alerts.names.size)
+            } finally { job.cancelAndJoin() }
+        }
+    }
+
     private class Vault : CredentialStore {
         val values = mutableMapOf<String, String>()
 
@@ -591,7 +632,9 @@ class TerminalSharingTest {
                             override suspend fun choose() = Unit
                             override fun stop() { active.value = null }
                         }
-                        val offering = DesktopScreenSharing(emulators, { first.sync.pairedDevices() }, log, devicesMillis = 200, applications = apps)
+                        val connections = SqlConnectionLog(first.driver, Dispatchers.IO, Alerts())
+                        val offering = DesktopScreenSharing(emulators, { first.sync.pairedDevices() }, log,
+                            devicesMillis = 200, applications = apps, connections = connections)
                         val watching = DesktopScreenSharing(Emulators(), { second.sync.pairedDevices() }, devicesMillis = 200)
                         val sender = DesktopTerminalSharing(Host(), first.sync, line, null, listOf(offering), emulatorHost = emulators) { 20 }
                         val receiver = DesktopTerminalSharing(Host(), second.sync, transport, null, listOf(watching)) { 20 }
@@ -630,6 +673,7 @@ class TerminalSharingTest {
                         var viewing = launch { io.videoAt(true).collect { got += it } }
                         until("HD recording") { emulators.recording.get() == 1 && emulators.hd }
                         until("shown as watched") { offering.status.value.watched == mapOf("emulator-5554" to listOf("Laptop")) }
+                        assertEquals(laptop.deviceId, connections.active.value.single().deviceId)
                         // A frame before the first key frame is of no use and is not shown.
                         until("key frame arrives") {
                             emulators.send(1, key = true)
@@ -706,6 +750,7 @@ class TerminalSharingTest {
                         until("recording stopped") { emulators.recording.get() == 0 }
                         until("touch cancelled") { emulators.inputs.lastOrNull() == app.ultima.domain.ScreenInput.Touch(TouchPhase.CANCEL, 0f, 0f) }
                         until("logged") { log.lines.size == 2 }
+                        assertTrue(connections.active.value.isEmpty())
                         val controlled = log.lines.single { it.kind == TerminalAuditKind.SCREEN_CONTROLLED }
                         val watched = log.lines.single { it.kind == TerminalAuditKind.SCREEN_WATCHED }
                         // A key, a text, a touch and a turn of the wheel.
@@ -1169,7 +1214,8 @@ class TerminalSharingTest {
                                 override suspend fun closeAll() = Unit
                             }
                         val audit = SqlTerminalAudit(first.driver, Dispatchers.IO)
-                        val source = DesktopTerminalSharing(host, first.sync, line, audit) { 20 }
+                        val connections = SqlConnectionLog(first.driver, Dispatchers.IO, Alerts())
+                        val source = DesktopTerminalSharing(host, first.sync, line, audit, connections = connections) { 20 }
                         val viewer = DesktopTerminalSharing(nothing, second.sync, transport) { 20 }
                         val running = listOf(launch { source.run() }, launch { viewer.run() })
                         until("both online") {
@@ -1186,6 +1232,8 @@ class TerminalSharingTest {
                         val io = viewer.view(viewer.status.value.remote.single())
                         val watching = launch(Dispatchers.IO) { io.output.collect {} }
                         until("watching") { source.status.value.shares.getValue("t1").viewers == 1 }
+                        assertEquals(laptop, connections.active.value.single().deviceId)
+                        assertNotNull(connections.active.value.single().address)
                         io.input("rm -rf /\n".toByteArray())
                         delay(300)
                         assertEquals("", host.received)
@@ -1259,6 +1307,7 @@ class TerminalSharingTest {
                         assertEquals(before + "yz", host.received)
                         assertEquals(TerminalAuditEntry(TerminalAuditKind.TYPING, audit.recent()[0].startedAt, audit.recent()[0].endedAt, "Terminal 1", laptop, "Laptop", 1), audit.recent()[0])
 
+                        assertTrue(connections.active.value.isEmpty())
                         // The end of the stream ends typing; the next stream starts view-only.
                         line.cut()
                         until("reconnected view-only") {

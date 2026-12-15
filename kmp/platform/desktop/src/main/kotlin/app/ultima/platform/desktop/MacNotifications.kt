@@ -28,6 +28,12 @@ class MacNotifications(private val tool: Path = Path.of("/usr/bin/osascript")) :
             )
 
     override suspend fun submit(reminder: Reminder): NotificationSubmission =
+        submit(reminder.title, "Task reminder · ${reminder.localDateTime} (${reminder.zoneId})")
+
+    override suspend fun connection(device: String): NotificationSubmission =
+        submit("Remote access", "Connected · $device")
+
+    private suspend fun submit(title: String, message: String): NotificationSubmission =
         try {
             // The script is fixed text. The time line and the title are handed over as arguments of
             // the script, never as part of it, so nothing in a title can run as AppleScript. The
@@ -43,8 +49,8 @@ class MacNotifications(private val tool: Path = Path.of("/usr/bin/osascript")) :
                         "display notification (item 1 of argv) with title \"Ultima\" subtitle (item 2 of argv)",
                         "-e",
                         "end run",
-                        "Task reminder · ${reminder.localDateTime} (${reminder.zoneId})",
-                        reminder.title,
+                        message,
+                        title,
                     )
                 )
             NotificationSubmission(

@@ -248,6 +248,8 @@ interface ScreenSharing {
      */
     suspend fun allow(offer: Boolean, control: Boolean)
 
+    suspend fun disconnectAll() = allow(false, false)
+
     /**
      * Access to a remote screen. Collecting [DeviceScreenIo.video] starts watching and cancelling
      * it stops; the flow ends when the screen is withdrawn. Input reaches the source only while

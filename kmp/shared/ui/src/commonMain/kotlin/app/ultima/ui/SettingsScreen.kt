@@ -623,6 +623,49 @@ private fun AppearancePane() {
 }
 
 @Composable
+private fun ConnectionPrivacy(state: TerminalsState, send: (TerminalsIntent) -> Unit) {
+    var confirm by remember { mutableStateOf(false) }
+    var history by remember { mutableStateOf(false) }
+    GroupLabel("Active connections · ${state.activeConnections.size}")
+    SettingsGroup(listOf({
+        Column(Modifier.fillMaxWidth().padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            if (state.activeConnections.isEmpty()) Text("No one is viewing a terminal or screen on this computer.")
+            state.activeConnections.forEach { Text(it, style = MaterialTheme.typography.bodyMedium) }
+            Text("Ultima sends a desktop notification when a device connects to a terminal, app or emulator.",
+                style = MaterialTheme.typography.bodySmall)
+            state.connectionWarning?.let { Text(it, color = MaterialTheme.colorScheme.error) }
+            state.disconnectNotice?.let { Text(it, Modifier.semantics { liveRegion = LiveRegionMode.Polite }) }
+            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                TextButton(onClick = { history = !history }, modifier = Modifier.weight(1f)) {
+                    Text(if (history) "Hide history" else "Connection history")
+                }
+                TextButton(onClick = { confirm = true }, enabled = !state.busy) {
+                    Text("Disconnect all", color = MaterialTheme.colorScheme.error)
+                }
+            }
+        }
+    }))
+    if (history) {
+        GroupNote("Last 200 events on this computer. IP addresses are reported by the server and may belong to a proxy.")
+        if (state.connectionHistory.isEmpty()) GroupNote("No connections recorded yet.")
+        else SettingsGroup(state.connectionHistory.map { line ->
+            { Text(line, Modifier.fillMaxWidth().padding(12.dp), style = MaterialTheme.typography.bodySmall) }
+        })
+    }
+    if (confirm) AlertDialog(
+        onDismissRequest = { confirm = false },
+        title = { Text("Disconnect all viewers?") },
+        text = { Text("End incoming terminal and screen access. Auto-sharing, remote starts, app permissions and terminal folder access will turn off until you enable them again. Local programs keep running. Pairing and sync stay active.") },
+        confirmButton = {
+            TextButton(onClick = { confirm = false; send(TerminalsIntent.DisconnectAll) }) {
+                Text("Disconnect and turn off sharing", color = MaterialTheme.colorScheme.error)
+            }
+        },
+        dismissButton = { TextButton(onClick = { confirm = false }) { Text("Cancel") } },
+    )
+}
+
+@Composable
 private fun PrivacyPane(
     activity: ActivityState,
     terminals: TerminalsState,
@@ -632,6 +675,7 @@ private fun PrivacyPane(
     if (WorkspaceDestination.TERMINALS in activity.hidden) {
         GroupNote("Show Terminals in Features to manage terminal and emulator access.")
     } else {
+        ConnectionPrivacy(terminals, onTerminals)
         TerminalPermissions(terminals, onTerminals)
         EmulatorPermissions(terminals, onTerminals)
         TerminalAudit(terminals)

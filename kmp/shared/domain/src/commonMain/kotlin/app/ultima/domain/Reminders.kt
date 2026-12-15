@@ -17,6 +17,8 @@ interface ReminderCalendar {
 data class NotificationAvailability(val available: Boolean, val message: String)
 data class NotificationSubmission(val accepted: Boolean, val message: String)
 interface DesktopNotifications {
+    suspend fun connection(device: String): NotificationSubmission =
+        NotificationSubmission(false, "Connection notifications unavailable.")
     suspend fun availability(): NotificationAvailability
     suspend fun submit(reminder: Reminder): NotificationSubmission
 }

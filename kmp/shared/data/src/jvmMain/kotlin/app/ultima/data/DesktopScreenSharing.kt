@@ -69,10 +69,12 @@ class DesktopScreenSharing(
     private val now: () -> Long = System::currentTimeMillis,
     private val devicesMillis: Long = 10_000,
     private val applications: ApplicationWindows? = null,
+    private val connections: SqlConnectionLog? = null,
 ) : ScreenSharing, RelayPart {
     /** With the devices the account has paired, as the server stream of [sync] sees them. */
-    constructor(host: DeviceScreenHost, sync: SqlServerSync, audit: TerminalAudit? = null, applications: ApplicationWindows? = null) :
-        this(host, { sync.pairedDevices() }, audit, applications = applications)
+    constructor(host: DeviceScreenHost, sync: SqlServerSync, audit: TerminalAudit? = null, applications: ApplicationWindows? = null,
+        connections: SqlConnectionLog? = null) :
+        this(host, { sync.pairedDevices() }, audit, applications = applications, connections = connections)
 
     override val protocol = TERMINAL_PROTOCOL_SCREENS
 
@@ -161,6 +163,19 @@ class DesktopScreenSharing(
             this.offer = offer
             // Control without the offer has no meaning.
             this.control = offer && control
+        }
+        changed.trySend(Unit)
+    }
+
+    override suspend fun disconnectAll() {
+        change {
+            offer = false
+            control = false
+            offered.keys.toList().forEach { id ->
+                end(id)
+                line?.control(ScreenUnpublish(id))
+            }
+            announce()
         }
         changed.trySend(Unit)
     }
@@ -295,6 +310,7 @@ class DesktopScreenSharing(
     /** One viewer stopped watching, for whatever reason. Gate held. */
     private suspend fun left(id: String, entry: Offered, viewer: String) {
         val state = entry.viewers.remove(viewer) ?: return
+        connections?.disconnected("screen:$id", viewer)
         if (entry.viewers.isNotEmpty()) entry.hd.value = entry.viewers.values.any { it.hd }
         endControl(id, entry, viewer, state)
         unwritten += TerminalAuditEntry(TerminalAuditKind.SCREEN_WATCHED, state.since, now(), entry.screen.title, viewer, state.name)
@@ -397,8 +413,12 @@ class DesktopScreenSharing(
             val entry = offered[frame.screenId] ?: return@change
             // The server names only recipients; this side holds it to that.
             if (frame.viewerDeviceId !in entry.recipients) return@change
-            if (frame.viewerDeviceId !in entry.viewers)
-                entry.viewers[frame.viewerDeviceId] = Viewer(names[frame.viewerDeviceId] ?: "A paired device", now())
+            if (frame.viewerDeviceId !in entry.viewers) {
+                val name = names[frame.viewerDeviceId] ?: "A paired device"
+                entry.viewers[frame.viewerDeviceId] = Viewer(name, now())
+                val resource = if (frame.screenId.startsWith("app-")) "App window" else "Emulator · ${entry.screen.title}"
+                connections?.connected("screen:${frame.screenId}", frame.viewerDeviceId, name, resource, frame.address)
+            }
             entry.viewers.getValue(frame.viewerDeviceId).hd = frame.hd
             entry.hd.value = entry.viewers.values.any { it.hd }
             announce()

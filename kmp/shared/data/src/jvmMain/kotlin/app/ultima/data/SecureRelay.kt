@@ -114,8 +114,9 @@ internal class SecureRelay(private val account: LinkedAccount, private val ident
                     // increase capture cost or replay a request from a previous attachment.
                     val hd = stream.screen && frame.qualityProof.length == 24 &&
                         frame.qualityProof.decoded()?.let { pair.proof.open(1, HD, it) }?.isEmpty() == true
-                    return if (stream.screen) ScreenViewerAttached(stream.id, link.viewer, hd)
-                        else ViewerAttached(stream.id, link.viewer)
+                    val address = frame.viewerAddress?.takeIf { it.length in 2..45 && it.all { c -> c in "0123456789abcdefABCDEF:." } }
+                    return if (stream.screen) ScreenViewerAttached(stream.id, link.viewer, hd, address)
+                        else ViewerAttached(stream.id, link.viewer, address)
                 }
             }
         } else if (link.viewer == self) {

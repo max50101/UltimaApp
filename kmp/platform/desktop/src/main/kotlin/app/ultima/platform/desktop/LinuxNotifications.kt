@@ -70,15 +70,21 @@ class LinuxNotifications : DesktopNotifications {
     }
 
     override suspend fun submit(reminder: Reminder): NotificationSubmission =
+        submit(reminder.title, "Task reminder · ${reminder.localDateTime} (${reminder.zoneId})")
+
+    override suspend fun connection(device: String): NotificationSubmission =
+        submit("Remote access", "Connected · $device")
+
+    private suspend fun submit(title: String, message: String): NotificationSubmission =
         try {
             // Pass data as arguments, never through a shell. Escape notification body markup.
             val body =
-                "Task reminder · ${reminder.localDateTime} (${reminder.zoneId})"
+                message
                     .replace("&", "&amp;")
                     .replace("<", "&lt;")
                     .replace(">", "&gt;")
             val result =
-                run(listOf("/usr/bin/notify-send", "--app-name=Ultima", "--", reminder.title, body))
+                run(listOf("/usr/bin/notify-send", "--app-name=Ultima", "--", title, body))
             NotificationSubmission(
                 result.first == 0,
                 if (result.first == 0) "Submitted to the desktop notification service."

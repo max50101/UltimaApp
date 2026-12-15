@@ -45,6 +45,7 @@ class DesktopTerminalSharing(
     private val graceMillis: Long = 10_000,
     private val startAccess: RemoteStartAccess? = null,
     private val emulatorHost: DeviceScreenHost? = null,
+    private val connections: SqlConnectionLog? = null,
     private val retryMillis: (attempt: Int) -> Long = { attempt ->
         // 1, 2, 5, then 10 s, with a little jitter so several devices do not reconnect in step.
         listOf(1000L, 2000L, 5000L).getOrElse(attempt) { 10_000L }.let { it + Random.nextLong(it / 5) }
@@ -389,6 +390,7 @@ class DesktopTerminalSharing(
                     val kept = if (share.all) active else share.recipients.filter { it in active }
                     if (kept == share.recipients) return@forEach
                     if (kept.isEmpty()) {
+                        endViewers(id, share)
                         endTyping(id, share)
                         shares.remove(id)
                         share.pump?.cancel()
@@ -396,6 +398,7 @@ class DesktopTerminalSharing(
                         return@forEach
                     }
                     share.recipients = kept
+                    share.viewers.filter { it !in kept }.forEach { leave(id, share, it) }
                     share.typists.keys.filter { it !in kept }.forEach { endTypist(id, share, it) }
                     running[id]?.let { publish(it, share) }
                 }
@@ -420,6 +423,7 @@ class DesktopTerminalSharing(
         if (recipientDeviceIds.isEmpty()) throw SyncFailure("Pair another device first.")
         gate.withLock {
             shares.remove(id)?.let {
+                endViewers(id, it)
                 endTyping(id, it)
                 it.pump?.cancel()
             }
@@ -434,6 +438,7 @@ class DesktopTerminalSharing(
     override suspend fun stopSharing(id: String): Unit =
         gate.withLock {
             val share = shares[id] ?: return
+            endViewers(id, share)
             endTyping(id, share)
             shares.remove(id)
             share.pump?.cancel()
@@ -791,7 +796,7 @@ class DesktopTerminalSharing(
                         is ViewerDetached ->
                             gate.withLock {
                                 val share = shares[frame.sessionId] ?: return@withLock
-                                share.viewers -= frame.viewerDeviceId
+                                leave(frame.sessionId, share, frame.viewerDeviceId)
                                 endTypist(frame.sessionId, share, frame.viewerDeviceId)
                                 if (share.viewers.isEmpty()) stopPump(share)
                                 announce()
@@ -853,7 +858,7 @@ class DesktopTerminalSharing(
                     // connection. The next connection replaces them (see the grace job above).
                     fresh = emptySet()
                     shares.forEach { (id, share) ->
-                        share.viewers.clear()
+                        endViewers(id, share)
                         endTyping(id, share)
                         stopPump(share)
                     }
@@ -985,7 +990,7 @@ class DesktopTerminalSharing(
             shares.keys
                 .filter { it !in running }
                 .forEach { id ->
-                    shares.getValue(id).let { endTyping(id, it) }
+                    shares.getValue(id).let { endViewers(id, it); endTyping(id, it) }
                     shares.remove(id)?.pump?.cancel()
                     outbound?.control(Unpublish(id))
                 }
@@ -1005,13 +1010,26 @@ class DesktopTerminalSharing(
         gate.withLock {
             val share = shares[frame.sessionId] ?: return
             val out = outbound ?: return
-            share.viewers += frame.viewerDeviceId
+            val viewer = frame.viewerDeviceId
+            if (viewer !in share.recipients) return
+            if (share.viewers.add(viewer)) {
+                connections?.connected("terminal:${frame.sessionId}", viewer,
+                    devices.find { it.id == viewer }?.name ?: "Paired device", "Terminal · ${title(frame.sessionId, share)}", frame.address)
+            }
             announce()
             if (share.pump == null) {
                 val io = host.io(frame.sessionId) ?: return
                 share.pump = scope.launch { pump(frame.sessionId, share, io, out) }
             } else share.refresh.trySend(Unit)
         }
+
+    private fun leave(id: String, share: Share, viewer: String) {
+        if (share.viewers.remove(viewer)) connections?.disconnected("terminal:$id", viewer)
+    }
+
+    private fun endViewers(id: String, share: Share) {
+        share.viewers.toList().forEach { leave(id, share, it) }
+    }
 
     private fun stopPump(share: Share) {
         share.pump?.cancel()

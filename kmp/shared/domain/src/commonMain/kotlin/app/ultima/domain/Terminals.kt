@@ -34,6 +34,20 @@ interface TerminalSettings {
     suspend fun save(preferences: TerminalPreferences)
 }
 
+/** One authenticated inbound stream. No shell output, commands or window titles. */
+data class RemoteConnection(
+    val deviceId: String, val name: String, val resource: String, val address: String?, val at: Long,
+    val connected: Boolean = true,
+)
+
+interface ConnectionLog {
+    val active: StateFlow<List<RemoteConnection>>
+    val history: StateFlow<List<RemoteConnection>>
+    val warning: StateFlow<String?>
+    suspend fun run()
+    suspend fun flush()
+}
+
 enum class TerminalAuditKind {
     /** Typing from other devices was turned on for a session. */
     ALLOWED,

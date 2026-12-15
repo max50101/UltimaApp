@@ -24,6 +24,8 @@ import app.ultima.domain.TERMINAL_FONT_DEFAULT
 import app.ultima.domain.TERMINAL_FONT_MAX
 import app.ultima.domain.TERMINAL_FONT_MIN
 import app.ultima.domain.TERMINAL_SESSION_LIMIT
+import app.ultima.domain.ConnectionLog
+import app.ultima.domain.RemoteConnection
 import app.ultima.domain.TerminalAudit
 import app.ultima.domain.TerminalAuditEntry
 import app.ultima.domain.TerminalAuditKind
@@ -154,12 +156,17 @@ data class TerminalsState(
     val choosingWindow: Boolean = false,
     val sharedWindow: String? = null,
     val windowControl: Boolean = false,
+    val activeConnections: List<String> = emptyList(),
+    val connectionHistory: List<String> = emptyList(),
+    val connectionWarning: String? = null,
+    val disconnectNotice: String? = null,
 ) {
     val canStart
         get() = sessions.size < TERMINAL_SESSION_LIMIT
 }
 
 sealed interface TerminalsIntent {
+    data object DisconnectAll : TerminalsIntent
     data class FileAccess(val folder: TerminalFolder) : TerminalsIntent
     data class TerminalAppAccess(val app: DesktopApp, val access: AppAccess) : TerminalsIntent
     data object ShareWindow : TerminalsIntent
@@ -266,6 +273,7 @@ class TerminalsPresenter(
     private val screenSharing: ScreenSharing? = null,
     private val applications: ApplicationWindows? = null,
     private val commands: TerminalCommands? = null,
+    private val connections: ConnectionLog? = null,
     private val display: (Long) -> String = { it.toString() },
 ) {
     private val mutable =
@@ -281,12 +289,37 @@ class TerminalsPresenter(
     private val preferencesGate = Mutex()
 
     /** Follows the host and the sharing status as they change; never marks the screen busy. */
-    suspend fun run() = coroutineScope {
+    suspend fun run() {
+        try {
+            runSession()
+        } finally {
+            // The relay has now finished detaching its viewers, including on workspace close.
+            withContext(NonCancellable) { connections?.flush() }
+        }
+    }
+
+    private suspend fun runSession() = coroutineScope {
         settings?.let { stored ->
             preferencesGate.withLock {
                 val loaded = stored.load().withStartPrerequisites()
                 applyPreferences(loaded, restore = true)
             }
+        }
+        connections?.let { log ->
+            launch { log.run() }
+            launch {
+                log.active.collect { active ->
+                    val lines = active.map { connectionLine(it, true) }
+                    mutable.update { it.copy(activeConnections = lines, disconnectNotice = if (lines.isEmpty()) it.disconnectNotice else null) }
+                }
+            }
+            launch {
+                log.history.collect { history ->
+                    val lines = history.map { connectionLine(it, false) }
+                    mutable.update { it.copy(connectionHistory = lines) }
+                }
+            }
+            launch { log.warning.collect { message -> mutable.update { it.copy(connectionWarning = message) } } }
         }
         if (sharing != null) launch { sharing.run() }
         commands?.let {
@@ -905,6 +938,7 @@ class TerminalsPresenter(
             mutable.update { it.copy(busy = true, error = null) }
             try {
                 when (intent) {
+                    TerminalsIntent.DisconnectAll -> disconnectAll()
                     is TerminalsIntent.StartRemote -> {
                         val relay = sharing ?: throw SyncFailure("Connect to a server to start a remote terminal.")
                         val target = relay.status.value.starters.find { it.deviceId == intent.deviceId }
@@ -955,6 +989,52 @@ class TerminalsPresenter(
             } finally {
                 show(host.sessions.value, sharing?.status?.value ?: TerminalSharingStatus())
                 mutable.update { it.copy(busy = false) }
+            }
+        }
+    }
+
+    private fun connectionLine(event: RemoteConnection, active: Boolean): String {
+        val action = when {
+            active -> "Since"
+            event.connected -> "Connected"
+            else -> "Disconnected"
+        }
+        val address = event.address?.let { " · $it" }.orEmpty()
+        return "${event.name} · ${event.resource}$address · $action ${display(event.at)}"
+    }
+
+    /** Serialize with local share changes. A failed save must not skip the remaining cutoffs. */
+    private suspend fun disconnectAll() = preferencesGate.withLock {
+        paneGate.withLock {
+            var failed = false
+            suspend fun attempt(block: suspend () -> Unit) {
+                try {
+                    block()
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (_: Exception) {
+                    failed = true
+                }
+            }
+            val off = mutable.value.preferences.copy(shareNew = false, typeNew = false, startNew = false)
+            mutable.update {
+                it.copy(preferences = off, folder = TerminalFolder(), appAccess = emptyMap(),
+                    pane = it.pane.copy(offer = false, control = false, allowStarts = false),
+                    disconnectNotice = null)
+            }
+            attempt { sharing?.allowEmulatorStarts(false) }
+            attempt { handle(TerminalsIntent.StopWindow) }
+            attempt { screenSharing?.disconnectAll() }
+            // Disarm and wait out any in-flight start before taking the snapshot of shares.
+            attempt { sharing?.configureStarts(off) }
+            sharing?.status?.value?.shares?.keys?.forEach { id -> attempt { sharing.stopSharing(id) } }
+            attempt { settings?.save(off) }
+            if (screenSettings != null && !remember {
+                    it.copy(offer = false, control = false, allowStarts = false, appAccess = emptyMap())
+                }) failed = true
+            mutable.update {
+                it.copy(disconnectNotice = if (failed) "Some changes failed. Check access and saved permissions."
+                    else "Remote sharing turned off. Devices remain paired.")
             }
         }
     }
