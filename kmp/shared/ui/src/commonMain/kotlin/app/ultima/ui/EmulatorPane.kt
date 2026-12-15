@@ -203,8 +203,12 @@ fun EmulatorWindowContent(
     onEvent: (ScreenInput) -> Unit,
     onTop: (Boolean) -> Unit,
     onAttach: () -> Unit,
+    onStop: () -> Unit,
+    stopError: String? = null,
 ) {
     TerminalTheme {
+        var confirmStop by remember(screen.key, screen.title) { mutableStateOf(false) }
+        if (confirmStop && screen.control) StopEmulatorDialog(screen, { confirmStop = false }, onStop)
         Surface(Modifier.fillMaxSize().testTag("emulator-window"), color = MaterialTheme.colorScheme.surface) {
             Column(Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 FlowRow(
@@ -226,6 +230,7 @@ fun EmulatorWindowContent(
                     }
                     if (!screen.control) ScreenBadge("View only")
                 }
+                if (stopError != null) Text(stopError, color = MaterialTheme.colorScheme.error)
                 EmulatorScreen(screen, onEvent, picture, Modifier.weight(1f).fillMaxWidth())
                 if (!screen.application) FlowRow(
                     Modifier.fillMaxWidth(),
@@ -249,10 +254,26 @@ fun EmulatorWindowContent(
                                 Text(name)
                             }
                         }
+                    if (screen.control) TextButton(onClick = { confirmStop = true }) {
+                        Text("Stop emulator", color = MaterialTheme.colorScheme.error)
+                    }
                 }
             }
         }
     }
+}
+
+@Composable
+internal fun StopEmulatorDialog(screen: PaneScreen, dismiss: () -> Unit, stop: () -> Unit) {
+    AlertDialog(
+        onDismissRequest = dismiss,
+        title = { Text("Stop ${screen.title}?") },
+        text = { Text("This shuts down ${screen.key.substringAfterLast(':')} on ${screen.owner ?: "this computer"} for everyone. Unsaved work may be lost.") },
+        confirmButton = {
+            TextButton(onClick = { dismiss(); stop() }, modifier = Modifier.testTag("confirm-stop-emulator")) { Text("Stop emulator", color = MaterialTheme.colorScheme.error) }
+        },
+        dismissButton = { TextButton(onClick = dismiss) { Text("Cancel") } },
+    )
 }
 
 @Composable

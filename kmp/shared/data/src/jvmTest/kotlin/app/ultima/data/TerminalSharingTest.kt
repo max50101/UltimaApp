@@ -461,6 +461,11 @@ class TerminalSharingTest {
 
     /** One emulator whose frames the test hands out; counts who records and what is typed. */
     private class Emulators : DeviceScreenHost {
+        @Volatile var stopped: String? = null
+        override suspend fun stopAvd(serial: String, name: String, allowed: suspend () -> Boolean) {
+            check(allowed())
+            stopped = serial
+        }
         @Volatile var started: Pair<String, Boolean>? = null
         override suspend fun savedAvds() = listOf("Pixel_API_36", "Tablet")
         override suspend fun startAvd(id: String, headless: Boolean, allowed: () -> Boolean) {
@@ -713,6 +718,13 @@ class TerminalSharingTest {
                         // Control is allowed: the viewer is told, and its input arrives in order.
                         offering.allow(offer = true, control = true)
                         until("control shown") { watching.status.value.remote.singleOrNull()?.control == true }
+                        sender.allowEmulatorStarts(true)
+                        until("emulator management allowed") { source.deviceId in receiver.status.value.emulatorHosts }
+                        assertFailsWith<SyncFailure> { receiver.stopAvd(source.deviceId, "emulator-5554", "Other") }
+                        assertNull(emulators.stopped)
+                        receiver.stopAvd(source.deviceId, "emulator-5554", "Pixel_10_Pro")
+                        assertEquals("emulator-5554", emulators.stopped)
+                        sender.allowEmulatorStarts(false)
                         // A lift without a touch of this device's own is nothing.
                         line.inject(TerminalFrame.ScreenInput(source.deviceId, "emulator-5554", "touch", phase = "up", x = 0.1f, y = 0.1f, viewerDeviceId = laptop.deviceId))
                         delay(200)

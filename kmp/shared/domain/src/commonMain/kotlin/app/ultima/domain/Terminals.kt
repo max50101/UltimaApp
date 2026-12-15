@@ -222,6 +222,8 @@ interface TerminalSharing {
 
     suspend fun allowEmulatorStarts(enabled: Boolean) {}
     suspend fun remoteAvds(deviceId: String): List<String> = throw SyncFailure("Emulator discovery unavailable.")
+    suspend fun stopAvd(deviceId: String, serial: String, name: String): Unit =
+        throw SyncFailure("Remote emulator stop unavailable.")
     suspend fun startAvd(deviceId: String, id: String, headless: Boolean): Unit =
         throw SyncFailure("Remote emulator start unavailable.")
 

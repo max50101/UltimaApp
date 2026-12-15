@@ -54,7 +54,12 @@ class AdbScreenHostTest {
             assertEquals(listOf("Pixel_9"), host.savedAvds())
             assertFailsWith<SyncFailure> { host.startAvd("--cold", true) }
             assertFailsWith<SyncFailure> { host.startAvd("Pixel_9", false) { false } }
+            assertFailsWith<SyncFailure> { host.stopAvd(phone, "Pixel_Test") }
+            assertFailsWith<SyncFailure> { host.stopAvd("emulator-5554", "Other") }
+            assertFailsWith<SyncFailure> { host.stopAvd("emulator-5554", "Pixel_Test") { false } }
             assertFalse(arguments.exists())
+            host.stopAvd("emulator-5554", "Pixel_Test")
+            assertEquals("emulator stop emulator-5554", arguments.readText().trim())
             host.startAvd("Pixel_9", false)
             assertEquals("emulator start Pixel_9", arguments.readText().trim())
             host.startAvd("Pixel_9", true)

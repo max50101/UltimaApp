@@ -86,6 +86,30 @@ internal fun TerminalSidebar(
             }
         }
         Column(Modifier.weight(1f).verticalScroll(rememberScrollState())) {
+            val pane = state.pane
+            val apps = pane.items.filter { it.application }
+            if (pane.tiled && apps.isNotEmpty()) {
+                Section("Shared apps")
+                apps.forEach { app ->
+                    val open = app.key in pane.windows
+                    Row(
+                        Modifier.fillMaxWidth().testTag("show-window-${app.key}").clickable {
+                            if (open) raise(app.key) else onIntent(TerminalsIntent.DetachScreen(app.key))
+                        }.padding(horizontal = 12.dp, vertical = 7.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
+                        WorkspaceIcon(WorkspaceDestination.TASKS, ShellAccent)
+                        Column(Modifier.weight(1f)) {
+                            Text(app.title, maxLines = 1, overflow = TextOverflow.Ellipsis, fontWeight = FontWeight.SemiBold)
+                            Text(app.owner.orEmpty(), color = ShellMuted, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        }
+                        Text(if (open) "Show" else "Open", color = ShellAccent, fontSize = 13.sp)
+                    }
+                    if (open) TextButton(onClick = { onIntent(TerminalsIntent.AttachScreen(app.key)) },
+                        modifier = Modifier.testTag("return-window-${app.key}")) { Text("Back to pane") }
+                }
+            }
             Section("This computer")
             state.sessions.forEachIndexed { index, session ->
                 SideEntry("${index + 1}   ${session.title}", !state.pane.tiled && state.viewing == null && state.selected == session.id,
@@ -114,8 +138,8 @@ internal fun TerminalSidebar(
                     Text("New terminal on ${target.name.take(30)}")
                 }
             }
-            val pane = state.pane
             val detached = pane.windows.mapNotNull { key -> pane.items.find { it.key == key } }
+                .filterNot { pane.tiled && it.application }
             if (detached.isNotEmpty() || pane.tiles.isNotEmpty()) Section("Open windows")
             pane.tiles.forEach { screen ->
                 SideEntry(screen.title.replace('_', ' '), true, { onIntent(TerminalsIntent.ChooseScreen(screen.key)) },
@@ -155,6 +179,10 @@ internal fun EmulatorTiles(pane: EmulatorPaneState, send: (TerminalsIntent) -> U
                                 modifier = Modifier.semantics { contentDescription = "Detach ${screen.title}" },
                             ) { TerminalControlIcon(ControlIcon.SHARE, ShellMuted) }
                             Box {
+                                var confirmStop by remember(screen.title) { mutableStateOf(false) }
+                                if (confirmStop && screen.control) StopEmulatorDialog(screen, { confirmStop = false }) {
+                                    send(TerminalsIntent.StopAvd(screen.key, screen.title))
+                                }
                                 var more by remember { mutableStateOf(false) }
                                 IconButton(onClick = { more = true }, modifier = Modifier.semantics {
                                     contentDescription = "Options for ${screen.title}"
@@ -172,8 +200,16 @@ internal fun EmulatorTiles(pane: EmulatorPaneState, send: (TerminalsIntent) -> U
                                             input(ScreenInput.Key(button))
                                         })
                                     }
+                                    if (screen.control) {
+                                        HorizontalDivider()
+                                        DropdownMenuItem(text = { Text("Stop emulator", color = MaterialTheme.colorScheme.error) },
+                                            onClick = { more = false; confirmStop = true })
+                                    }
                                 }
                             }
+                        }
+                        pane.stopError?.takeIf { it.first == screen.key }?.let {
+                            Text(it.second, color = MaterialTheme.colorScheme.error)
                         }
                         if (!screen.control) Text("View only", color = ShellMuted, fontSize = 13.sp)
                         EmulatorScreen(screen, input, picture, Modifier.fillMaxWidth().weight(1f).padding(vertical = 18.dp), framed = true)

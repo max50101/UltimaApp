@@ -167,6 +167,11 @@ class DesktopScreenSharing(
         changed.trySend(Unit)
     }
 
+    internal suspend fun canStopEmulator(viewer: String, serial: String, name: String): Boolean = gate.withLock {
+        val entry = offered[serial] ?: return@withLock false
+        offer && control && entry.control && entry.screen.title == name && viewer in entry.viewers
+    }
+
     override suspend fun disconnectAll() {
         change {
             offer = false

@@ -250,6 +250,7 @@ class DesktopTerminalSharing(
         val result = client.request(deviceId, request)
         if (!result.startsWith("ok/")) throw SyncFailure(
             if (request == "list") "Could not list devices. Check Android CLI and emulator sharing on the host."
+            else if (request.startsWith("stop/")) "Could not stop the emulator. Check host permissions and Android CLI."
             else "Check Android CLI, emulator access and available slots on the host. Refresh before retrying."
         )
         return result.drop(3)
@@ -259,6 +260,11 @@ class DesktopTerminalSharing(
         avdRequest(deviceId, "list").lines().filter { it.isNotBlank() }.also { ids ->
             if (ids.any { !AVD_ID.matches(it) }) throw SyncFailure("Invalid emulator list.")
         }
+
+    override suspend fun stopAvd(deviceId: String, serial: String, name: String) {
+        if (!EMULATOR_SERIAL.matches(serial) || !AVD_ID.matches(name)) throw SyncFailure("Invalid emulator.")
+        avdRequest(deviceId, "stop/$serial/$name")
+    }
 
     override suspend fun startAvd(deviceId: String, id: String, headless: Boolean) {
         if (!AVD_ID.matches(id)) throw SyncFailure("Invalid emulator name.")
@@ -278,6 +284,17 @@ class DesktopTerminalSharing(
                         request == "list" -> {
                             val ids = host.savedAvds().joinToString("\n")
                             if (allowed() && ids.length <= 1450) "ok/$ids" else "unavailable"
+                        }
+                        request.startsWith("stop/") -> {
+                            val fields = request.split('/')
+                            if (fields.size != 3 || !EMULATOR_SERIAL.matches(fields[1]) ||
+                                !AVD_ID.matches(fields[2])) return@receive "denied"
+                            val (_, serial, name) = fields
+                            val screens = parts.filterIsInstance<DesktopScreenSharing>().singleOrNull() ?: return@receive "denied"
+                            suspend fun permitted() = screens.canStopEmulator(frame.viewerDeviceId, serial, name) && allowed()
+                            if (!permitted()) return@receive "denied"
+                            host.stopAvd(serial, name) { permitted() }
+                            "ok/stopped"
                         }
                         request.startsWith("start/") || request.startsWith("headless/") -> {
                             host.startAvd(request.substringAfter('/'), request.startsWith("headless/"), allowed)

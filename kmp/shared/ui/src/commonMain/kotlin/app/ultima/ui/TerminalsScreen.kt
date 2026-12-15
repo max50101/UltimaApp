@@ -180,13 +180,20 @@ fun TerminalsScreen(
                         }
                         Text(if (tiled && !compact) "$host   /   Emulators" else host, Modifier.weight(1f).padding(horizontal = 10.dp),
                             style = MaterialTheme.typography.titleMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                        if (!compact) {
-                            if (state.canShareWindow || state.pane.items.any { it.application })
-                                TextButton(onClick = { menu = "Apps" }) {
+                        val sharedApps = state.pane.items.filter { it.application }
+                        if ((!compact && state.canShareWindow) || sharedApps.isNotEmpty()) {
+                            TextButton(onClick = { menu = "Apps" }) {
+                                if (!compact) {
                                     WorkspaceIcon(WorkspaceDestination.TASKS, ShellMuted)
                                     Spacer(Modifier.width(6.dp))
-                                    Text("Apps")
                                 }
+                                Text("Apps")
+                                if (tiled && sharedApps.isNotEmpty()) {
+                                    Text(sharedApps.size.toString(), Modifier.padding(start = 4.dp)
+                                        .background(MaterialTheme.colorScheme.primaryContainer, RoundedCornerShape(8.dp))
+                                        .padding(horizontal = 5.dp), color = Color.White, fontSize = 12.sp)
+                                }
+                            }
                         }
                         if (state.pane.offered) TextButton(
                             onClick = {
@@ -247,14 +254,14 @@ fun TerminalsScreen(
                                             DropdownMenuItem(text = { Text("Terminal app access") }, onClick = { menu = null; appSettings = true })
                                         HorizontalDivider()
                                         Text("Shared with you", Modifier.padding(12.dp), color = ShellMuted)
-                                        state.pane.items.filter { it.application }.forEach { app ->
+                                        sharedApps.forEach { app ->
                                             DropdownMenuItem(text = { Text("Open ${app.title} · ${app.owner}") }, onClick = {
                                                 menu = null
                                                 if (app.key in state.pane.windows) showEmulatorWindow(app.key)
                                                 else onIntent(TerminalsIntent.DetachScreen(app.key))
                                             })
                                         }
-                                        if (state.pane.items.none { it.application })
+                                        if (sharedApps.isEmpty())
                                             Text("No app windows shared. Run ultima apps in the remote shell to check access.",
                                                 Modifier.width(275.dp).padding(12.dp))
                                     }

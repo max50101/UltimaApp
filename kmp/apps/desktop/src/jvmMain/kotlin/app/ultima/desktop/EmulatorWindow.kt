@@ -90,6 +90,8 @@ internal fun EmulatorWindow(
     onBounds: (EmulatorWindowBounds) -> Unit,
     picture: EmulatorPicture,
     onEvent: (ScreenInput) -> Unit,
+    onStop: () -> Unit,
+    stopError: String?,
     onAttach: () -> Unit,
     onClose: () -> Unit,
 ) {
@@ -120,7 +122,7 @@ internal fun EmulatorWindow(
         }
         SideEffect { window.minimumSize = Dimension(EMULATOR_WINDOW_MIN_WIDTH, EMULATOR_WINDOW_MIN_HEIGHT) }
         WorkspaceTheme {
-            EmulatorWindowContent(screen, picture, place.top, onEvent, { place.top = it }, onAttach)
+            EmulatorWindowContent(screen, picture, place.top, onEvent, { place.top = it }, onAttach, onStop, stopError)
         }
     }
 }

@@ -1,6 +1,7 @@
 package app.ultima.platform.desktop
 
 import app.ultima.domain.AVD_ID
+import app.ultima.domain.EMULATOR_SERIAL
 import app.ultima.domain.DEVICE_SCREEN_LIMIT
 import app.ultima.domain.DeviceScreen
 import app.ultima.domain.SyncFailure
@@ -688,6 +689,21 @@ class AdbScreenHost(
 
     override suspend fun savedAvds() = profiles().filterValues { !it }.keys.toList()
 
+    override suspend fun stopAvd(serial: String, name: String, allowed: suspend () -> Boolean) {
+        if (!EMULATOR_SERIAL.matches(serial) || !AVD_ID.matches(name)) throw SyncFailure("Invalid emulator.")
+        if (!launchGate.tryLock()) throw SyncFailure("Another emulator operation is in progress.")
+        try {
+            val cli = androidCli()
+            // Ports can be reused between the confirmation dialog and the command.
+            if (this.name(serial) != name) throw SyncFailure("This emulator is no longer available.")
+            if (!allowed()) throw SyncFailure("Emulator access was turned off.")
+            run("emulator", "stop", serial, toolPath = cli, timeout = 30_000)
+                ?: throw SyncFailure("Android CLI could not confirm the stop. Check the emulator list.")
+        } finally {
+            launchGate.unlock()
+        }
+    }
+
     override suspend fun startAvd(id: String, headless: Boolean, allowed: () -> Boolean) {
         if (!launchGate.tryLock()) throw SyncFailure("An emulator is already starting.")
         try {
@@ -792,10 +808,10 @@ class AdbScreenHost(
 internal fun emulatorSerials(devices: String): List<String> =
     devices.lineSequence().mapNotNull { line ->
         val parts = line.trim().split(Regex("\\s+"))
-        parts.firstOrNull()?.takeIf { parts.size == 2 && parts[1] == "device" && EMULATOR.matches(it) }
+        parts.firstOrNull()?.takeIf { parts.size == 2 && parts[1] == "device" && EMULATOR_SERIAL.matches(it) }
     }.distinct().sorted().toList()
 
-private val EMULATOR = Regex("emulator-[0-9]{4,5}")
+
 
 /** Width and height of the first display as it is turned now, from `dumpsys window displays`. */
 internal fun currentSize(output: String): Pair<Int, Int>? =
@@ -899,7 +915,7 @@ internal fun parseAvds(output: String): Map<String, Boolean> {
             val id = fields.first()
             if (!AVD_ID.matches(id) || fields.size < 4) continue
             if (fields.last() == "Offline" && fields[fields.lastIndex - 1].startsWith("android-")) put(id, false)
-            else if (fields.last().matches(EMULATOR) && fields[fields.lastIndex - 1] == "Online") put(id, true)
+            else if (fields.last().matches(EMULATOR_SERIAL) && fields[fields.lastIndex - 1] == "Online") put(id, true)
         }
     }
 }

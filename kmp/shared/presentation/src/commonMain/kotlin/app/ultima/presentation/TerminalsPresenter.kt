@@ -106,6 +106,7 @@ data class EmulatorPaneState(
     val tiled: Boolean = false,
     val allowStarts: Boolean = false,
     val catalog: AvdCatalog? = null,
+    val stopError: Pair<String, String>? = null,
     val windowBounds: Map<String, EmulatorWindowBounds> = emptyMap(),
 ) {
     /** Every emulator there is, in the pane or in a window, this computer's first. */
@@ -219,6 +220,7 @@ sealed interface TerminalsIntent {
     data class Pane(val open: Boolean) : TerminalsIntent
     data class AllowEmulatorStarts(val enabled: Boolean) : TerminalsIntent
     data class ListAvds(val hostId: String?) : TerminalsIntent
+    data class StopAvd(val key: String, val name: String) : TerminalsIntent
     data class StartAvd(val hostId: String?, val id: String, val headless: Boolean) : TerminalsIntent
     data object CloseAvds : TerminalsIntent
 
@@ -649,6 +651,32 @@ class TerminalsPresenter(
         }
     }
 
+    private val stopGate = Mutex()
+
+    private suspend fun stopEmulator(intent: TerminalsIntent.StopAvd) {
+        if (!stopGate.tryLock()) return
+        try {
+            mutable.update { it.copy(pane = it.pane.copy(stopError = null)) }
+            val pane = mutable.value.pane
+            val target = pane.items.find { it.key == intent.key && it.title == intent.name && it.control && !it.application }
+                ?: throw SyncFailure("This emulator is no longer available.")
+            val remote = pane.remote.find { remoteKey(it) == target.key }
+            if (remote == null) checkNotNull(screens).stopAvd(target.key, target.title)
+            else {
+                if (sharing == null || remote.sourceDeviceId !in sharing.status.value.emulatorHosts)
+                    throw SyncFailure("Enable remote emulator starts and control in Privacy on the host.")
+                sharing.stopAvd(remote.sourceDeviceId, remote.id, remote.title)
+            }
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (failure: Exception) {
+            val message = (failure as? SyncFailure)?.message ?: "Unable to stop this emulator."
+            mutable.update { it.copy(pane = it.pane.copy(stopError = intent.key to message)) }
+        } finally {
+            stopGate.unlock()
+        }
+    }
+
     private val catalogGate = Mutex()
 
     private suspend fun catalog(hostId: String?, start: TerminalsIntent.StartAvd? = null) {
@@ -707,6 +735,7 @@ class TerminalsPresenter(
                 return
             }
             is TerminalsIntent.ListAvds -> return catalog(intent.hostId)
+            is TerminalsIntent.StopAvd -> return stopEmulator(intent)
             is TerminalsIntent.StartAvd -> return catalog(intent.hostId, intent)
             TerminalsIntent.CloseAvds -> return mutable.update { it.copy(pane = it.pane.copy(catalog = null)) }
             is TerminalsIntent.FileAccess -> return mutable.update { it.copy(folder = intent.folder) }

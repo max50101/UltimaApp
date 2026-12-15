@@ -542,6 +542,28 @@ class TerminalsScreenTest {
         }
 
     @org.junit.Test(timeout = 30000)
+    fun sharedAppOpensAndRaisesWithoutReplacingEitherEmulator() =
+        runDesktopComposeUiTest(width = 1400, height = 900) {
+            val app = RemoteScreen("pc", "PC", "app-1", "Telegram", 1024, 768, false)
+            val key = remoteKey(app)
+            var devices by mutableStateOf(pane(pixel, DeviceScreen("emulator-5556", "Tablet", 1080, 2400, true))
+                .copy(tiled = true, remote = listOf(app)))
+            val events = mutableListOf<TerminalsIntent>()
+            val raised = mutableListOf<String>()
+            setContent {
+                TerminalsScreen(TerminalsState(pane = devices), events::add, { _, _ -> },
+                    showEmulatorWindow = { raised += it })
+            }
+            onNodeWithText("Telegram").assertIsDisplayed()
+            onNodeWithTag("show-window-$key").performClick()
+            assertEquals(TerminalsIntent.DetachScreen(key), events.single())
+            devices = devices.copy(windows = listOf(key))
+            onNodeWithTag("show-window-$key").performClick()
+            assertEquals(key, raised.single())
+            onAllNodesWithTag("emulator-screen").assertCountEquals(2)
+        }
+
+    @org.junit.Test(timeout = 30000)
     fun tiledEmulatorsUseIndependentInputAndReturnToSplit() =
         runDesktopComposeUiTest(width = 1400, height = 900) {
             var state by mutableStateOf(TerminalsState(sessions(1), "t1",
@@ -575,6 +597,14 @@ class TerminalsScreenTest {
             assertTrue(first.right <= second.left)
             onAllNodesWithText("Home")[1].performClick()
             assertEquals(TerminalsIntent.ScreenEvent(ScreenInput.Key(ScreenKey.HOME), "emulator-5556"), events.last())
+            onNodeWithContentDescription("Options for Tablet").performClick()
+            onNodeWithText("Stop emulator").performClick()
+            onNodeWithText("Cancel").performClick()
+            assertTrue(events.none { it is TerminalsIntent.StopAvd })
+            onNodeWithContentDescription("Options for Tablet").performClick()
+            onNodeWithText("Stop emulator").performClick()
+            onNodeWithTag("confirm-stop-emulator").performClick()
+            assertEquals(TerminalsIntent.StopAvd("emulator-5556", "Tablet"), events.last())
             onNodeWithContentDescription("Saved devices").performClick()
             assertEquals(TerminalsIntent.ListAvds(null), events.last())
             onNodeWithText("Split").performClick()
@@ -773,6 +803,7 @@ class TerminalsScreenTest {
             onNodeWithText("View only: Mac does not let other devices control this emulator.").assertExists()
             // Nothing done here is sent: not a click on the picture, not a key button.
             onNodeWithTag("emulator-screen").performMouseInput { click(center) }
+            onNodeWithText("Stop emulator").assertDoesNotExist()
             onNodeWithText("Home").assertIsNotEnabled()
             assertTrue(events.none { it is TerminalsIntent.ScreenEvent }, events.toString())
 
@@ -883,6 +914,7 @@ class TerminalsScreenTest {
             var screen by mutableStateOf(PaneScreen("emulator-5554", "Pixel_10_Pro", 1000, 2000))
             var top by mutableStateOf(false)
             val events = mutableListOf<ScreenInput>()
+            var stopped = 0
             var attached = 0
             setContent {
                 WorkspaceTheme {
@@ -893,6 +925,7 @@ class TerminalsScreenTest {
                         onEvent = { events += it },
                         onTop = { top = it },
                         onAttach = { attached++ },
+                        onStop = { stopped++ },
                     )
                 }
             }
@@ -912,6 +945,9 @@ class TerminalsScreenTest {
                 events.toList(),
             )
 
+            onNodeWithText("Stop emulator").performClick()
+            onNodeWithTag("confirm-stop-emulator").performClick()
+            assertEquals(1, stopped)
             onNodeWithText("Keep on top").performClick()
             assertTrue(top)
             onNodeWithText("Kept on top: stop").performClick()

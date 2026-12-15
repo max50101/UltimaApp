@@ -399,6 +399,8 @@ internal fun DesktopApplication(controller: DesktopController, exit: () -> Unit)
                         },
                         onBounds = { send(TerminalsIntent.WindowBounds(screenKey, it)) },
                         onEvent = { send(TerminalsIntent.ScreenEvent(it, screenKey)) },
+                        stopError = pane.stopError?.takeIf { it.first == screenKey }?.second,
+                        onStop = { send(TerminalsIntent.StopAvd(screenKey, screen.title)) },
                         onAttach = { send(TerminalsIntent.AttachScreen(screenKey)) },
                         onClose = { send(TerminalsIntent.AttachScreen(screenKey, show = false)) },
                     )
