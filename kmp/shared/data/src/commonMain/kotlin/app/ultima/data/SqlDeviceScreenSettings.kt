@@ -3,6 +3,8 @@ package app.ultima.data
 import app.cash.sqldelight.db.SqlDriver
 import app.ultima.data.db.UltimaDatabase
 import app.ultima.domain.EmulatorWindowBounds
+import app.ultima.domain.AppAccess
+import app.ultima.domain.DesktopApp
 import app.ultima.domain.DeviceScreenPreferences
 import app.ultima.domain.DeviceScreenSettings
 import app.ultima.domain.SCREEN_PANE_SHARE_MAX
@@ -37,12 +39,17 @@ class SqlDeviceScreenSettings(driver: SqlDriver, private val dispatcher: Corouti
             val defaults = DeviceScreenPreferences()
             val offer = stored[OFFER] == "true"
             val windows = read<List<String>>(stored[OPEN]).orEmpty().filter { it.isNotBlank() }.distinct()
-            val hidden = windows.isNotEmpty() && "TERMINALS" in database.featuresQueries.hidden().executeAsList()
-            if (hidden) q.put(OPEN, "[]")
+            val hidden = "TERMINALS" in database.featuresQueries.hidden().executeAsList()
+            if (hidden && windows.isNotEmpty()) q.put(OPEN, "[]")
+            val access = read<Map<String, String>>(stored[APPS]).orEmpty()
             DeviceScreenPreferences(
                 windows = if (hidden) emptyList() else windows,
                 windowBounds = bounds(stored[BOUNDS]),
                 offer = offer,
+                allowStarts = !hidden && offer && stored[STARTS] == "true",
+                appAccess = if (hidden) emptyMap() else DesktopApp.entries.mapNotNull { app ->
+                    AppAccess.entries.firstOrNull { it != AppAccess.OFF && it.name == access[app.name] }?.let { app to it }
+                }.toMap(),
                 // Control without the offer has no meaning and is never read as on.
                 control = offer && stored[CONTROL] == "true",
                 toolsPath = stored[TOOLS_PATH]?.ifBlank { null },
@@ -62,7 +69,11 @@ class SqlDeviceScreenSettings(driver: SqlDriver, private val dispatcher: Corouti
                 q.put(TOOLS_PATH, preferences.toolsPath.orEmpty())
                 q.put(STACKED, preferences.paneStacked.toString())
                 q.put(SHARE, preferences.paneShare.toString())
-                val open = preferences.windows.takeUnless { "TERMINALS" in database.featuresQueries.hidden().executeAsList() }
+                val hidden = "TERMINALS" in database.featuresQueries.hidden().executeAsList()
+                q.put(STARTS, (!hidden && preferences.offer && preferences.allowStarts).toString())
+                val access = if (hidden) emptyMap() else preferences.appAccess.filterValues { it != AppAccess.OFF }
+                q.put(APPS, Json.encodeToString(access.entries.associate { it.key.name to it.value.name }))
+                val open = preferences.windows.takeUnless { hidden }
                 q.put(OPEN, Json.encodeToString(open.orEmpty()))
                 q.put(BOUNDS, Json.encodeToString(preferences.windowBounds.mapValues { (_, b) ->
                     listOf(b.x, b.y, b.width, b.height, if (b.onTop) 1 else 0)
@@ -70,7 +81,9 @@ class SqlDeviceScreenSettings(driver: SqlDriver, private val dispatcher: Corouti
             }
         }
 
-    private companion object {
+    internal companion object {
+        const val STARTS = "emulator.starts"
+        const val APPS = "terminal.app_access"
         const val OPEN = "emulator.window.open"
         const val BOUNDS = "emulator.window.bounds"
         const val OFFER = "emulator.offer"

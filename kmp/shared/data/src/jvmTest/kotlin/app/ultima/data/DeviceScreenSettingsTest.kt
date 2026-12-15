@@ -1,6 +1,8 @@
 package app.ultima.data
 
 import app.ultima.data.db.UltimaDatabase
+import app.ultima.domain.AppAccess
+import app.ultima.domain.DesktopApp
 import app.ultima.domain.DeviceScreenPreferences
 import app.ultima.domain.EmulatorWindowBounds
 import app.ultima.domain.SCREEN_PANE_SHARE_MAX
@@ -17,6 +19,8 @@ class DeviceScreenSettingsTest {
         val chosen =
             DeviceScreenPreferences(
                 offer = true,
+                allowStarts = true,
+                appAccess = mapOf(DesktopApp.TELEGRAM to AppAccess.CONTROL, DesktopApp.CHROME to AppAccess.VIEW),
                 control = true,
                 toolsPath = "/opt/android sdk",
                 paneStacked = true,
@@ -36,6 +40,13 @@ class DeviceScreenSettingsTest {
             // Control never reads as on without the offer, however it was stored.
             settings.save(chosen.copy(offer = false, control = true))
             assertFalse(settings.load().control)
+            assertFalse(settings.load().allowStarts)
+            settings.save(chosen)
+            val visibility = SqlFeatureVisibility(driver, Dispatchers.Unconfined)
+            visibility.setHidden("TERMINALS", true)
+            visibility.showAll()
+            assertFalse(settings.load().allowStarts)
+            assertTrue(settings.load().appAccess.isEmpty())
             stored.put("emulator.offer", "false")
             stored.put("emulator.control", "true")
             assertEquals(false to false, settings.load().let { it.offer to it.control })

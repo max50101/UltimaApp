@@ -552,7 +552,7 @@ private fun AppAccessDialog(state: TerminalsState, onIntent: (TerminalsIntent) -
         text = {
             Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 Text(
-                    "For this session, any shell in this workspace can open the frontmost window of allowed apps. " +
+                    "This computer remembers your choices after restart. Any shell in this workspace can open the frontmost window of allowed apps. " +
                         "All confirmed devices on this account can see it, including other chats and tabs. Control also allows clicks and typing.",
                     style = MaterialTheme.typography.bodyMedium,
                 )
@@ -579,7 +579,7 @@ private fun AppAccessDialog(state: TerminalsState, onIntent: (TerminalsIntent) -
                     if (state.appAccess[app] != access) onIntent(TerminalsIntent.TerminalAppAccess(app, access))
                 }
                 close()
-            }) { Text("Apply for this session") }
+            }) { Text("Save access") }
         },
         dismissButton = { TextButton(onClick = close) { Text("Cancel") } },
     )

@@ -406,8 +406,10 @@ class TerminalsPresenter(
                     } catch (_: Exception) {
                         null // Not readable: the defaults apply for this run.
                     } ?: DeviceScreenPreferences()
+                val starts = stored.offer && stored.allowStarts && sharing != null && screenSharing != null
                 mutable.update {
                     it.copy(
+                        appAccess = stored.appAccess,
                         pane =
                             it.pane.copy(
                                 windows = stored.windows.filter { screenSharing != null || !it.startsWith("remote:") },
@@ -416,11 +418,13 @@ class TerminalsPresenter(
                                 share = stored.paneShare,
                                 toolsPath = stored.toolsPath.orEmpty(),
                                 offer = stored.offer,
+                                allowStarts = starts,
                                 control = stored.offer && stored.control,
                             )
                     )
                 }
                 allow(stored.offer, stored.control)
+                sharing?.allowEmulatorStarts(starts)
                 stored
             }
         if (screenSettings != null) launch(start = CoroutineStart.UNDISPATCHED) { rememberWindows(stored) }
@@ -478,6 +482,12 @@ class TerminalsPresenter(
      * must not be written back from an old copy. When the record cannot be read, nothing is
      * written, so a failure never replaces it with defaults.
      */
+    private suspend fun rememberAccess(change: (DeviceScreenPreferences) -> DeviceScreenPreferences) {
+        if (screenSettings != null && !remember(change)) {
+            mutable.update { it.copy(error = "Access changed for this session only. Previous permissions may return after restart.") }
+        }
+    }
+
     private suspend fun remember(change: (DeviceScreenPreferences) -> DeviceScreenPreferences): Boolean {
         val store = screenSettings ?: return false
         return try {
@@ -659,6 +669,7 @@ class TerminalsPresenter(
                     val enabled = intent.enabled && mutable.value.pane.offer && sharing != null
                     sharing?.allowEmulatorStarts(enabled)
                     mutable.update { it.copy(pane = it.pane.copy(allowStarts = enabled)) }
+                    rememberAccess { it.copy(allowStarts = enabled) }
                 }
                 return
             }
@@ -667,8 +678,13 @@ class TerminalsPresenter(
             TerminalsIntent.CloseAvds -> return mutable.update { it.copy(pane = it.pane.copy(catalog = null)) }
             is TerminalsIntent.FileAccess -> return mutable.update { it.copy(folder = intent.folder) }
             is TerminalsIntent.TerminalAppAccess -> {
-                mutable.update { it.copy(appAccess = it.appAccess + (intent.app to intent.access)) }
-                if (commandWindow.value == intent.app) handle(TerminalsIntent.StopWindow)
+                paneGate.withLock {
+                    val current = mutable.value.appAccess
+                    val access = if (intent.access == AppAccess.OFF) current - intent.app else current + (intent.app to intent.access)
+                    mutable.update { it.copy(appAccess = access) }
+                    if (commandWindow.value == intent.app) handle(TerminalsIntent.StopWindow)
+                    rememberAccess { it.copy(appAccess = access) }
+                }
                 return
             }
             TerminalsIntent.ShareWindow -> {
@@ -752,7 +768,7 @@ class TerminalsPresenter(
                     }
                     // Applied before it is remembered: switching off must take effect at once.
                     allow(offer, control)
-                    remember { it.copy(offer = offer, control = control) }
+                    rememberAccess { it.copy(offer = offer, control = control, allowStarts = offer && pane.allowStarts) }
                 }
                 return
             }

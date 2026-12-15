@@ -81,6 +81,8 @@ class TerminalsPresenterTest {
         private val state =
             MutableStateFlow(TerminalSharingStatus(true, RelayState.ONLINE, devices = devices))
         override val status = state.asStateFlow()
+        var emulatorStarts = false
+        override suspend fun allowEmulatorStarts(enabled: Boolean) { emulatorStarts = enabled }
         var reconnects = 0
         val shared
             get() = state.value.shares
@@ -505,7 +507,7 @@ class TerminalsPresenterTest {
     }
 
     @Test
-    fun terminalAppCommandsRequireSpecificSessionConsentAndStopOnRevocation() = runBlocking {
+    fun terminalAppCommandsRequireSpecificConsentAndStopOnRevocation() = runBlocking {
         val handler = kotlinx.coroutines.CompletableDeferred<suspend (String) -> String>()
         val shared = Shared()
         val windows = object : ApplicationWindows {
@@ -637,6 +639,35 @@ class TerminalsPresenterTest {
         presenter.handle(TerminalsIntent.Pane(true))
         withTimeout(10_000) { presenter.state.first { it.pane.open && it.pane.selected == remoteKey(mac) } }
         running.cancelAndJoin()
+    }
+
+    @Test
+    fun appAndEmulatorPermissionsSurviveRestartUntilRevoked() = runBlocking {
+        val store = ScreenStore()
+        repeat(3) { run ->
+            val relay = Sharing(emptyList())
+            val presenter = TerminalsPresenter(Host(), sharing = relay, screens = Screens(),
+                screenSettings = store, screenSharing = Shared())
+            val job = launch { presenter.run() }
+            try {
+                val state = withTimeout(5000) { presenter.state.first { it.pane.tools != null } }
+                assertEquals(run == 1, relay.emulatorStarts)
+                assertEquals(run == 1, state.pane.allowStarts)
+                assertEquals(if (run == 1) AppAccess.CONTROL else null, state.appAccess[DesktopApp.TELEGRAM])
+                if (run == 0) {
+                    presenter.handle(TerminalsIntent.OfferScreens(true))
+                    presenter.handle(TerminalsIntent.AllowEmulatorStarts(true))
+                    presenter.handle(TerminalsIntent.TerminalAppAccess(DesktopApp.TELEGRAM, AppAccess.CONTROL))
+                } else if (run == 1) {
+                    presenter.handle(TerminalsIntent.OfferScreens(false))
+                    presenter.handle(TerminalsIntent.OfferScreens(true))
+                    presenter.handle(TerminalsIntent.TerminalAppAccess(DesktopApp.TELEGRAM, AppAccess.OFF))
+                    assertFalse(relay.emulatorStarts)
+                }
+            } finally {
+                job.cancelAndJoin()
+            }
+        }
     }
 
     @Test

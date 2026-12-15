@@ -27,7 +27,7 @@ class TerminalsScreenTest {
             onNodeWithText("Terminal app access").performClick()
             onNodeWithContentDescription("Telegram Control").performClick()
             assertTrue(events.isEmpty())
-            onNodeWithText("Apply for this session").performClick()
+            onNodeWithText("Save access").performClick()
             assertEquals(TerminalsIntent.TerminalAppAccess(DesktopApp.TELEGRAM, AppAccess.CONTROL), events.last())
             onNodeWithText("Apps").performClick()
             onNodeWithText("Share app window…").performClick()

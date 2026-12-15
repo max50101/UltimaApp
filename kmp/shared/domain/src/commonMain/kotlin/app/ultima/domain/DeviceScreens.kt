@@ -196,6 +196,8 @@ data class DeviceScreenPreferences(
     val paneShare: Float = 0.6f,
     val windows: List<String> = emptyList(),
     val windowBounds: Map<String, EmulatorWindowBounds> = emptyMap(),
+    val allowStarts: Boolean = false,
+    val appAccess: Map<DesktopApp, AppAccess> = emptyMap(),
 )
 
 /** Kept in the workspace's local database only: never synchronized, never in the outbox. */
