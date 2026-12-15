@@ -503,6 +503,28 @@ class TerminalsScreenTest {
         }
 
     @org.junit.Test(timeout = 30000)
+    fun openingAnotherAppKeepsTheRemoteTerminalAtItsOriginalSize() =
+        runDesktopComposeUiTest(width = 1320, height = 840) {
+            val remote = RemoteTerminal("pc", "PC", "r1", "Shell", 120, 40)
+            val app = RemoteScreen("pc", "PC", "app-1", "Telegram", 1024, 768, false)
+            var pane by mutableStateOf(EmulatorPaneState(remote = listOf(app)))
+            setContent {
+                TerminalsScreen(
+                    TerminalsState(viewing = remote, pane = pane), {}, { _, _ -> },
+                    remoteSurface = { _, modifier -> Text("Remote shell", modifier) },
+                    embedded = true,
+                )
+            }
+            fun bounds() = onNodeWithText("Remote shell").fetchSemanticsNode().boundsInRoot
+            val original = bounds()
+            pane = pane.copy(windows = listOf(remoteKey(app)))
+            onNodeWithTag("show-window-${remoteKey(app)}").assertExists()
+            assertEquals(original, bounds())
+            pane = pane.copy(windows = emptyList())
+            assertEquals(original, bounds())
+        }
+
+    @org.junit.Test(timeout = 30000)
     fun tiledEmulatorsUseIndependentInputAndReturnToSplit() =
         runDesktopComposeUiTest(width = 1400, height = 900) {
             var state by mutableStateOf(TerminalsState(sessions(1), "t1",
@@ -516,6 +538,13 @@ class TerminalsScreenTest {
             }
             onNodeWithText("Tile").performClick()
             onNodeWithTag("emulator-tiles").assertIsDisplayed()
+            java.io.File("build/reports/screens-terminals-tiles.png").apply {
+                parentFile.mkdirs()
+                writeBytes(
+                    org.jetbrains.skia.Image.makeFromBitmap(onRoot().captureToImage().asSkiaBitmap())
+                        .encodeToData()!!.bytes
+                )
+            }
             val first = onNodeWithText("emulator-5554").fetchSemanticsNode().boundsInRoot
             val second = onNodeWithText("emulator-5556").fetchSemanticsNode().boundsInRoot
             assertTrue(first.right <= second.left)

@@ -112,27 +112,25 @@ internal fun TerminalSidebar(
 @Composable
 internal fun EmulatorTiles(pane: EmulatorPaneState, send: (TerminalsIntent) -> Unit, picture: EmulatorPicture, modifier: Modifier) {
     BoxWithConstraints(modifier.testTag("emulator-tiles")) {
-        val width = maxOf(310.dp, maxWidth / 2)
+        val width = maxOf(260.dp, (maxWidth - 1.dp) / 2)
         Row(Modifier.fillMaxSize().horizontalScroll(rememberScrollState())) {
-            pane.tiles.forEach { screen ->
+            pane.tiles.forEachIndexed { index, screen ->
+                if (index > 0) VerticalDivider()
                 key(screen.key) {
                     val input = { event: ScreenInput -> send(TerminalsIntent.ScreenEvent(event, screen.key)) }
                     Column(Modifier.width(width).fillMaxHeight().padding(12.dp)) {
                         Row(verticalAlignment = Alignment.CenterVertically) {
+                            DeviceGlyph()
                             Column(Modifier.weight(1f)) {
                                 Text(screen.title, fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                                Text(screen.owner ?: "This computer", color = ShellMuted, fontSize = 13.sp)
+                                Text("${screen.owner ?: "This computer"} · ${screen.key.substringAfterLast(':')}",
+                                    color = ShellMuted, fontSize = 13.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
                             }
                             if (!screen.control) Text("View only", color = ShellMuted)
                             TextButton(onClick = { send(TerminalsIntent.DetachScreen(screen.key)) }) { Text("Detach") }
                         }
                         EmulatorScreen(screen, input, picture, Modifier.fillMaxWidth().weight(1f))
-                        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.Center) {
-                            listOf("Back" to ScreenKey.BACK, "Home" to ScreenKey.HOME, "Recents" to ScreenKey.RECENTS)
-                                .forEach { (title, button) ->
-                                    TextButton(enabled = screen.control, onClick = { input(ScreenInput.Key(button)) }) { Text(title) }
-                                }
-                        }
+                        DeviceNavigation(screen, input)
                     }
                 }
             }

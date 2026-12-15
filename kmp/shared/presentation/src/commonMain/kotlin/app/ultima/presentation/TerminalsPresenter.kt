@@ -108,7 +108,11 @@ data class EmulatorPaneState(
 
     /** At most two live emulator streams. App windows stay separate. */
     val tiles: List<PaneScreen>
-        get() = if (open && tiled) inPane.filterNot { it.application }.take(2) else emptyList()
+        get() {
+            if (!open || !tiled) return emptyList()
+            val devices = inPane.filterNot { it.application }
+            return if (devices.size < 2) emptyList() else devices.take(2)
+        }
 
     /** [selected] holds the key of what the pane shows. */
     val shown: PaneScreen?
@@ -606,7 +610,8 @@ class TerminalsPresenter(
             is TerminalsIntent.Pane -> {
                 if (screens != null)
                     mutable.update {
-                        val pane = it.pane.copy(open = intent.open, tiled = false)
+                        // Listings can arrive after opening. Show the pair as soon as both are available.
+                        val pane = it.pane.copy(open = intent.open, tiled = intent.open)
                         // While a window keeps the emulators listed, opening the pane starts no
                         // new look that would settle its choice: one that is gone or in a window
                         // gives way here to the first emulator the pane has.

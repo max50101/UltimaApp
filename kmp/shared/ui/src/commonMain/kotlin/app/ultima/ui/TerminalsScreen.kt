@@ -319,6 +319,24 @@ fun TerminalsScreen(
                                     modifier = Modifier.semantics { role = Role.Tab },
                                 )
                             }
+                            // Keep the terminal viewport unchanged when a separate app window opens.
+                            if (!sidebar) {
+                                val screens = state.pane.items.associateBy { it.key }
+                                state.pane.windows.mapNotNull { screens[it] }.forEachIndexed { index, screen ->
+                                    val label = "${index + 1} · ${screen.title.shortened()}" +
+                                        (screen.owner?.let { " · ${it.shortened()}" } ?: "")
+                                    TextButton(
+                                        onClick = { showEmulatorWindow(screen.key) },
+                                        modifier = Modifier.testTag("show-window-${screen.key}"),
+                                    ) { Text("Show $label") }
+                                    TextButton(
+                                        onClick = { onIntent(TerminalsIntent.AttachScreen(screen.key)) },
+                                        modifier = Modifier.testTag("return-window-${screen.key}").semantics {
+                                            contentDescription = "Return $label to the pane"
+                                        },
+                                    ) { Text("Back to pane") }
+                                }
+                            }
                         }
                         if (!sidebar) TextButton(onClick = { onIntent(TerminalsIntent.New) }, enabled = !state.busy && state.canStart) {
                             Text("New terminal")
@@ -395,34 +413,6 @@ fun TerminalsScreen(
                         )
                     }
 
-                    // Keep detached emulators reachable even after the last one closes the split.
-                    // A disconnected screen has no native window until the source lists it again.
-                    val screens = state.pane.items.associateBy { it.key }
-                    val windows = state.pane.windows.mapNotNull { screens[it] }
-                    if (!sidebar && windows.isNotEmpty()) {
-                        Row(
-                            Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        ) {
-                            Text("Open windows", style = MaterialTheme.typography.labelLarge)
-                            windows.forEachIndexed { index, screen ->
-                                val label = "${index + 1} · ${screen.title.shortened()}" +
-                                    (screen.owner?.let { " · ${it.shortened()}" } ?: "")
-                                AppOutlinedButton(
-                                    onClick = { showEmulatorWindow(screen.key) },
-                                    modifier = Modifier.testTag("show-window-${screen.key}"),
-                                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
-                                ) { Text("Show $label") }
-                                TextButton(
-                                    onClick = { onIntent(TerminalsIntent.AttachScreen(screen.key)) },
-                                    modifier = Modifier.testTag("return-window-${screen.key}").semantics {
-                                        contentDescription = "Return $label to the pane"
-                                    },
-                                ) { Text("Back to pane") }
-                            }
-                        }
-                    }
                     // Shown whichever terminal is open and whether or not the pane is: somebody else
                     // looking at this computer's emulator is never something to find out later.
                     state.sharedWindow?.let { name ->

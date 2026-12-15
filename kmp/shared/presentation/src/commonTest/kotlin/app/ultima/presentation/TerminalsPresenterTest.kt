@@ -598,6 +598,7 @@ class TerminalsPresenterTest {
         presenter.handle(TerminalsIntent.Pane(true))
         withTimeout(5_000) { presenter.state.first { it.pane.items.size == 2 && !it.pane.looking } }
         assertEquals(remoteKey(mac), presenter.state.value.pane.selected, "the choice is kept")
+        presenter.handle(TerminalsIntent.TileScreens(false))
         val tap = ScreenInput.Key(ScreenKey.HOME)
         // View-only: nothing is sent, neither there nor to this computer's emulator of the same id.
         presenter.handle(TerminalsIntent.ScreenEvent(tap))
@@ -735,6 +736,7 @@ class TerminalsPresenterTest {
 
         presenter.handle(TerminalsIntent.Pane(true))
         val open = withTimeout(5_000) { presenter.state.first { it.pane.screens.size == 2 } }.pane
+        assertEquals(listOf("emulator-5554", "emulator-5556"), open.tiles.map { it.key })
         assertEquals("emulator-5554", open.selected)
         assertEquals(true, open.tools?.available)
         assertEquals(1, screens.watchers)
@@ -797,6 +799,8 @@ class TerminalsPresenterTest {
 
         presenter.handle(TerminalsIntent.Pane(true))
         withTimeout(5_000) { presenter.state.first { it.pane.shown != null } }
+        assertEquals(2, presenter.state.value.pane.tiles.size)
+        presenter.handle(TerminalsIntent.TileScreens(false))
         presenter.handle(TerminalsIntent.ScreenEvent(tap))
         presenter.handle(TerminalsIntent.ChooseScreen("emulator-5556"))
         presenter.handle(TerminalsIntent.ScreenEvent(ScreenInput.Text("hi")))
@@ -883,6 +887,7 @@ class TerminalsPresenterTest {
         assertTrue(pane().windows.isEmpty())
         presenter.handle(TerminalsIntent.Pane(true))
         withTimeout(5_000) { presenter.state.first { it.pane.items.size == 3 && it.pane.shown != null } }
+        presenter.handle(TerminalsIntent.TileScreens(false))
         presenter.handle(TerminalsIntent.ScreenEvent(tap, "emulator-5554"))
         assertTrue(screens.inputs.isEmpty())
 

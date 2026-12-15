@@ -29,7 +29,11 @@ class TerminalComponentTest {
         Assume.assumeFalse("Needs a display", GraphicsEnvironment.isHeadless())
         val io = object : TerminalIo {
             override val output = kotlinx.coroutines.flow.flowOf(
-                "\u001bcMacBook % ".toByteArray()
+                "\u001bc".toByteArray() + ScreenMirror(80, 24).apply {
+                    // zsh marks a partial line in reverse video before redrawing its first prompt.
+                    feed(("\u001b[1m\u001b[7m%\u001b[27m\u001b[0m" + " ".repeat(79) +
+                        "\r \r\u001b[KMacBook % ").toByteArray())
+                }.render(100_000)
             )
             override fun screenThenOutput(maxBytes: Int) = output
             override fun input(bytes: ByteArray) = Unit

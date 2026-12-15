@@ -135,6 +135,19 @@ class TerminalComponent(
             textBuffer: TerminalTextBuffer,
         ): TerminalPanel =
             object : TerminalPanel(settingsProvider, textBuffer, styleState), Refit {
+                override fun addNotify() {
+                    super.addNotify()
+                    // SwingPanel may mount after the first PTY output, or remount at the same
+                    // bounds after a menu closes. Neither guarantees a componentResized event.
+                    SwingUtilities.invokeLater {
+                        if (isShowing) {
+                            if (fixed != null) fit() else refit()
+                            revalidate()
+                            repaint()
+                        }
+                    }
+                }
+
                 override fun getTerminalSizeFromComponent(): TermSize? =
                     fixed ?: super.getTerminalSizeFromComponent()
 
@@ -160,6 +173,7 @@ class TerminalComponent(
     private fun fit() {
         val size = fixed ?: return
         val pane = scroller ?: return
+        if (pane.width <= 0 || pane.height <= 0) return
         val panel = widget.terminalPanel as Refit
         val bar = pane.verticalScrollBar.preferredSize.width
         fun measure(font: Int): Dimension {

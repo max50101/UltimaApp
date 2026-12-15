@@ -1,6 +1,6 @@
 package app.ultima.ui
 
-import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.focusable
@@ -21,6 +21,9 @@ import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.input.key.Key
 import androidx.compose.ui.input.key.KeyEventType
 import androidx.compose.ui.input.key.isAltPressed
@@ -64,16 +67,11 @@ internal fun EmulatorPane(
     picture: EmulatorPicture,
     modifier: Modifier = Modifier,
 ) {
-    val shape = RoundedCornerShape(14.dp)
-    Surface(
-        modifier.softShadow(shape).testTag("emulator-pane"),
-        color = MaterialTheme.colorScheme.surface,
-        shape = shape,
-        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
-    ) {
+    Surface(modifier.testTag("emulator-pane"), color = ShellSurface) {
         Column(Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
             val shown = pane.shown
             Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                if (shown != null && !shown.application) DeviceGlyph()
                 Text(
                     if (shown == null) "Android emulator" else "${shown.owner ?: "This computer"} · ${shown.title}",
                     Modifier.weight(1f), style = MaterialTheme.typography.titleSmall,
@@ -81,6 +79,7 @@ internal fun EmulatorPane(
                 )
                 if (shown != null && !shown.control) ScreenBadge("View only")
             }
+            HorizontalDivider()
             FlowRow(
                 Modifier.fillMaxWidth(),
                 itemVerticalAlignment = Alignment.CenterVertically,
@@ -162,30 +161,13 @@ internal fun EmulatorPane(
             }
             if (shown?.application == true) {
                 if (shown.control) Text("Click to type. Basic input depends on the application.", style = MaterialTheme.typography.bodySmall)
-            } else if (shown != null)
-                Row(
-                    Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                ) {
-                    // Says once what the keyboard can do, since nothing else on the screen does.
-                    Text(
-                        if (shown.control) "Drag and scroll as on a phone. Click the screen to type: Latin letters, digits and signs only."
-                        else "View only: ${shown.owner ?: "its computer"} does not let other devices control this emulator.",
-                        Modifier.weight(1f).align(Alignment.CenterVertically),
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        style = MaterialTheme.typography.bodySmall,
-                    )
-                    listOf("Back" to ScreenKey.BACK, "Home" to ScreenKey.HOME, "Recents" to ScreenKey.RECENTS)
-                        .forEach { (name, key) ->
-                            AppOutlinedButton(
-                                onClick = { onIntent(TerminalsIntent.ScreenEvent(ScreenInput.Key(key))) },
-                                enabled = shown.control,
-                                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
-                            ) {
-                                Text(name)
-                            }
-                        }
-                }
+            } else if (shown != null) {
+                DeviceNavigation(shown) { onIntent(TerminalsIntent.ScreenEvent(it)) }
+                if (!shown.control) Text(
+                    "View only: ${shown.owner ?: "its computer"} does not let other devices control this emulator.",
+                    color = ShellMuted, style = MaterialTheme.typography.bodySmall,
+                )
+            }
         }
     }
 }
@@ -257,6 +239,24 @@ fun EmulatorWindowContent(
     }
 }
 
+@Composable
+internal fun DeviceNavigation(screen: PaneScreen, input: (ScreenInput) -> Unit) {
+    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.Center) {
+        listOf("Back" to ScreenKey.BACK, "Home" to ScreenKey.HOME, "Recents" to ScreenKey.RECENTS)
+            .forEach { (title, button) ->
+                TextButton(enabled = screen.control, onClick = { input(ScreenInput.Key(button)) }) { Text(title) }
+            }
+    }
+}
+
+@Composable
+internal fun DeviceGlyph() {
+    Canvas(Modifier.padding(horizontal = 10.dp).size(12.dp, 20.dp)) {
+        drawRoundRect(ShellAccent, cornerRadius = CornerRadius(3.dp.toPx()), style = Stroke(1.5.dp.toPx()))
+        drawCircle(ShellAccent, 1.dp.toPx(), center.copy(y = size.height - 3.dp.toPx()))
+    }
+}
+
 /**
  * The picture, kept at the emulator's shape, with the pointer and the keyboard turned into input.
  * Keys are taken only while the picture has the focus, which a ring shows, so typing never lands
@@ -276,14 +276,16 @@ internal fun EmulatorScreen(
     val send by rememberUpdatedState(onEvent)
     val focus = remember { FocusRequester() }
     var focused by remember { mutableStateOf(false) }
+    val frame = RoundedCornerShape(if (screen.application) 5.dp else 18.dp)
     Box(modifier, contentAlignment = Alignment.Center) {
         Box(
             Modifier.aspectRatio(shape.first.coerceAtLeast(1).toFloat() / shape.second.coerceAtLeast(1))
                 .border(
                     2.dp,
-                    if (focused) MaterialTheme.colorScheme.primary else Color.Transparent,
-                    RoundedCornerShape(6.dp),
+                    if (focused) ShellAccent else MaterialTheme.colorScheme.outlineVariant,
+                    frame,
                 )
+                .clip(frame)
                 .padding(2.dp)
                 .background(Color.Black)
                 .testTag("emulator-screen")
