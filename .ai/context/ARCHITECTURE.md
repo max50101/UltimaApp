@@ -6,7 +6,7 @@ Repository update: M1 Gradle boundaries and foundation code now exist. The :serv
 M4 implementation update: desktop task sync now uses separate server revision metadata and frozen durable operation envelopes. Existing local outbox payloads are preserved during guest linking. Linux keyring storage has an explicit session-only fallback; persistent reconnect control keeps disconnect effective even when keyring deletion fails. Active timer handoff and whole-interval overlap review now exist; paused-session browsing/resume/finish are now implemented; resumable, explicitly confirmed snapshot recovery now retains local drafts, raw evidence and delivery receipts. Raw source intervals remain separate from authoritative timer boundaries and native clocks.
 
 ## Summary
-Use offline-first clients and a modular Ktor monolith. Share domain rules and data synchronization through KMP; share Compose UI on Linux/Android. Complete desktop/backend readiness before mobile work; then add SwiftUI iOS, and Android last (ADR-028), retaining native capability adapters. Keep backend deployment independent from the desktop application's lifecycle. A native platform boundary owns reminders, clipboard, files, credentials and enforcement.
+Use offline-first clients and a modular Ktor monolith. Share desktop and Android domain rules and data synchronization through KMP; share Compose UI on Linux/Android. Complete desktop/backend readiness before mobile work; then add SwiftUI iOS, and Android last (ADR-028), retaining native capability adapters. Keep backend deployment independent from the desktop application's lifecycle. A native platform boundary owns reminders, clipboard, files, credentials and enforcement.
 
 ## Complete module inventory
 Arrows mean compile-time dependency. `domain` has no project dependency. Feature separation within domain/data/server uses packages initially; avoid four copies of every layer.
@@ -22,9 +22,9 @@ Arrows mean compile-time dependency. `domain` has no project dependency. Feature
 | `:platform:android` | Alarm scheduling, permissions, share intents, credential storage and supported enforcement adapter. | domain |
 | `:apps:desktop` | Linux executable, window/tray lifecycle, dependency wiring and navigation host. | ui, presentation, data, domain, platform:desktop |
 | `:apps:android` | Android executable, lifecycle, permissions entry points and dependency wiring. | ui, presentation, data, domain, platform:android |
-| `:shared:ios` | KMP framework facade exporting domain operations and observable presentation states to Swift; hides persistence/network internals. | domain, presentation, data |
+| `:shared:ios` | Legacy scaffold, unused by the proposed native client (ADR-043). | domain, presentation, data |
 | `:server` | Ktor composition plus accounts/tasks/time/focus/sync/transfers packages, SQL persistence and durable job runner. One deployment and transaction boundary. | protocol, domain |
-| `iosApp` (Xcode app, not Gradle module) | SwiftUI UI, platform-port implementations and shared framework wiring. | shared:ios framework |
+| `ios/` (planned Xcode app) | SwiftUI, Swift services and platform adapters. | Apple SDKs and existing wire contracts |
 | iOS extension targets | Device Activity Monitor, Shield Configuration/Action and Share Extension. Separate sandbox/lifecycle mandated by OS; minimal app-group snapshot exchange. | native shared utilities; no whole KMP runtime required |
 | `desktop-enforcer` (conditional native executable) | Narrow authenticated local IPC helper if Linux spike proves separate process/privilege necessary. Not accepted as mandatory until feasibility result. | versioned IPC schema; no server or UI dependency |
 
@@ -36,7 +36,7 @@ Desktop / Android composition -> Compose UI -> presentation -> domain
                      |                                  repository ports
                      +-> data ------------------------------^ 
                      +-> platform adapters -----------------^ 
-iOS SwiftUI -> shared:ios -> presentation/domain/data
+iOS SwiftUI -> Swift feature models -> Swift services -> HTTPS / WSS
                    + native adapters -> domain ports
 
 data -> protocol <- Ktor server -> domain

@@ -304,3 +304,9 @@ Not protected: a stolen or infected device of the account, which is a full membe
 Building blocks: X25519, Ed25519, HMAC-SHA-256 and ChaCha20-Poly1305 from the platform, no new dependency expected; a published handshake pattern, and an outside review before a public server relies on it.
 Rejected: trusting the server's key directory as it is (encryption in name only); a password protocol per feature instead of device keys (covers one feature, leaves typing and the emulator open); a private network between the devices as the only answer (it remains the cheapest way to work from elsewhere with the server at home, but the owner wants a hosted server).
 Plan: docs/implementation/device-encryption.md.
+
+## ADR-043 — Independent native iPhone client
+
+Accepted by the owner on 2026-12-15. Keep the platform order in ADR-028. Supersede the iOS framework facade in earlier plans. Build the client under `ios/` in Swift and SwiftUI, including networking, persistence, cryptography and presentation. No Kotlin runtime, Gradle build step or embedded web prototype. Leave the existing KMP scaffold untouched for now. Desktop, Android and backend boundaries stay unchanged.
+
+The interoperability boundary is the existing server and peer protocols. Separate implementations can drift, so require shared test vectors and desktop interoperability tests before enabling live input. Start with the approved Home → Remote → Terminal design. See the [Mac handoff and delivery plan](../../docs/implementation/ios-native.md). Approval covers design and architecture. It does not certify desktop readiness, security or release eligibility.

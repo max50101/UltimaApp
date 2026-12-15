@@ -1,6 +1,6 @@
 # Ultima
 
-Offline-first personal productivity app. M4 provides a Linux desktop task board, persisted timers/history, targeted reminders, and authenticated desktop/server synchronization. Desktop and backend readiness take priority; Android implementation resumes afterwards, followed by iOS. Blocking and sharing are later milestones.
+Offline-first personal productivity app. M4 provides a Linux desktop task board, persisted timers/history, targeted reminders, and authenticated desktop/server synchronization. Desktop and backend readiness take priority; Native iOS is the next client, followed by Android.
 
 ## Layout
 
@@ -15,7 +15,7 @@ The server imports only shared domain/protocol contracts. Physical co-location d
 
 JDK 21 and a Linux x86-64 graphical session. First build needs internet. Default builds use `desktopOnly=true` and require no Android SDK. Linux reminders use installed `notify-send` and `gdbus` plus a desktop notification service; absent or muted notifications do not prevent task/time use. Android remains deferred; its retained scaffold is explicitly opt-in with `-PdesktopOnly=false` and requires SDK 36 when mobile work resumes.
 
-The Linux target is an Ubuntu 24.04-based x86-64 desktop; see [Supported configurations](#supported-configurations) for what is tested and what reports unavailable. iOS is a reserved framework boundary, not a runnable app; native targets are opt-in with `-PenableIos=true` on macOS and require further M8 driver/framework wiring.
+The Linux target is an Ubuntu 24.04-based x86-64 desktop; see [Supported configurations](#supported-configurations) for what is tested and what reports unavailable. The [native iPhone plan and Mac setup](docs/implementation/ios-native.md) cover the approved design. The Xcode app is planned. The legacy Kotlin iOS scaffold is outside its build.
 
 ## Supported configurations
 
