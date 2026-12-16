@@ -418,6 +418,27 @@ final class TerminalTests: XCTestCase {
         channel.permission(true)
         let grant = try XCTUnwrap(channel.inputEpoch)
         XCTAssertThrowsError(try channel.control(.key(.enter), epoch: grant))
+        let resize = try channel.resize(cols: 300, rows: 20, epoch: grant)
+        let resizeKey = HKDF<SHA256>.deriveKey(inputKeyMaterial: SymmetricKey(data: keys.prefix(32)), salt: group,
+                                               info: Data("Ultima-v4-resize".utf8), outputByteCount: 32)
+        var resizeReader = RecordReader(key: resizeKey)
+        XCTAssertEqual(resize.counter, 0)
+        XCTAssertEqual(try resizeReader.open(XCTUnwrap(resize.data), counter: 0, aad: Data("resize".utf8)), Data([1, 44, 0, 20]))
+        XCTAssertThrowsError(try channel.resize(cols: 0, rows: 24, epoch: grant))
+        XCTAssertThrowsError(try channel.resize(cols: 80, rows: 24, epoch: UUID()))
+        let size = try seal(Data(), group, Data("size/300/20".utf8), counter: 1)
+        try channel.apply(RelayFrame(type: "resized", sourceDeviceId: computer, sessionId: "t1",
+                                     data: size, counter: 1, cols: 300, rows: 20))
+        let interim = try seal(Data("y".utf8), group, Data("output/2".utf8), counter: 2)
+        try channel.apply(RelayFrame(type: "output", sourceDeviceId: computer, sessionId: "t1",
+                                     data: interim, counter: 2, seq: 2))
+        XCTAssertTrue(channel.awaitingSnapshot)
+        let fresh = try seal(Data("xy".utf8), group, Data("snapshot/\(viewer)/1/300/20".utf8), counter: 3)
+        try channel.apply(RelayFrame(type: "snapshot", sourceDeviceId: computer, sessionId: "t1",
+                                     viewerDeviceId: viewer, data: fresh, counter: 3, seq: 1, cols: 300, rows: 20))
+        XCTAssertFalse(channel.awaitingSnapshot)
+        XCTAssertEqual(channel.screen?.width, 300)
+        XCTAssertEqual(channel.screen?.plainText, "xy")
         let enter = Data([13])
         XCTAssertThrowsError(try channel.input(Data(count: 4097), epoch: grant))
         let frame = try channel.input(enter, epoch: grant)
@@ -473,6 +494,38 @@ final class TerminalTests: XCTestCase {
         history.viewed(original, verifiedID: host)
         history.withdrawn(original)
         XCTAssertNil(history.last)
+    }
+
+    func testScrollback() throws {
+        var grid = try TerminalScreen(cols: 20, rows: 2)
+        var seq: Int64 = 0
+        func apply(_ value: String) throws {
+            let bytes = Data(value.utf8)
+            try grid.apply(bytes, seq: seq, snapshot: seq == 0)
+            seq += Int64(bytes.count)
+        }
+        try apply("Привет\r\nsecond\r\nthird")
+        XCTAssertEqual(grid.transcript, "Привет\nsecond\nthird")
+        XCTAssertEqual(grid.plainText, "second\nthird")
+        try apply("\u{1B}[?1049ha\r\nb\r\nc\u{1B}[?1049l")
+        XCTAssertEqual(grid.history, ["Привет"])
+        try apply(String(repeating: "row\r\n", count: 1100))
+        XCTAssertLessThanOrEqual(grid.history.count, 1000)
+        XCTAssertGreaterThan(grid.discarded, 0)
+        try apply("\u{1B}[3J")
+        XCTAssertTrue(grid.history.isEmpty)
+    }
+
+    func testTrackpad() throws {
+        let app = SharedApp(sourceDeviceId: "host", screenId: "app-test", title: "Test", width: 100, height: 200)
+        let point = SharedAppViewport.moved(CGPoint(x: 0.5, y: 0.5), by: CGPoint(x: 200, y: -300),
+            frame: CGRect(x: -50, y: -50, width: 200, height: 200), bounds: CGRect(x: 0, y: 0, width: 100, height: 100))
+        XCTAssertEqual(point, CGPoint(x: 0.75, y: 0.25))
+        let click = try ScreenInput.rightClick(point).encode(for: app)
+        XCTAssertEqual((try JSONSerialization.jsonObject(with: click) as? [String: Any])?["kind"] as? String, "right_click")
+        XCTAssertThrowsError(try ScreenInput.rightClick(CGPoint(x: 2, y: 0)).encode(for: app))
+        XCTAssertThrowsError(try ScreenInput.scroll(point, .zero).encode(for: app))
+        XCTAssertNoThrow(try ScreenInput.scroll(point, CGSize(width: 0, height: -2)).encode(for: app))
     }
 
     func testOutput() throws {

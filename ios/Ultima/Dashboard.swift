@@ -147,7 +147,7 @@ struct Remote: View {
                         .font(.headline).frame(maxWidth: .infinity).padding(.vertical, 6)
                 }
                 .buttonStyle(.borderedProminent)
-                .sheet(isPresented: $live) { LiveTerminals() }
+                .fullScreenCover(isPresented: $live) { LiveTerminals() }
                 Text("Demo workspace").font(.caption.bold()).foregroundStyle(.secondary)
                 if demo.empty {
                     ContentUnavailableView("No devices", systemImage: "desktopcomputer")

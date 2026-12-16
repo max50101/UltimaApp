@@ -211,6 +211,12 @@ class Window:
                     for _ in range(min(10, max(1, round(abs(delta))) if delta else 0)):
                         self.send(4, button, 0, x, y)
                         self.send(5, button, 0, x, y)
+            elif kind == "right" and not self.down:
+                if not self.window.is_active():
+                    self.window.activate(timestamp())
+                self.send(6, 0, 0, x, y)
+                self.send(4, 3, 0, x, y)
+                self.send(5, 3, 1024, x, y)
             elif kind == "down":
                 if not self.window.is_active():
                     self.window.activate(timestamp())

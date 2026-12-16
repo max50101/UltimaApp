@@ -108,6 +108,7 @@ private class WindowIo(private val control: Boolean) : DeviceScreenIo {
         if (!control || !event.acceptable || packets.subscriptionCount.value == 0) return
         val command = when (event) {
             is ScreenInput.Touch -> "${event.phase.name.lowercase()} ${event.x} ${event.y}"
+            is ScreenInput.RightClick -> "right ${event.x} ${event.y}"
             is ScreenInput.Scroll -> "scroll ${event.x} ${event.y} ${event.right} ${event.down}"
             is ScreenInput.Text -> windowTextKeys(event.text)
             is ScreenInput.Key -> "key " + when (event.key) {

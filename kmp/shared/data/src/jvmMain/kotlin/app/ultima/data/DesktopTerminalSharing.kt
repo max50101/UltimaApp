@@ -51,7 +51,8 @@ class DesktopTerminalSharing(
         listOf(1000L, 2000L, 5000L).getOrElse(attempt) { 10_000L }.let { it + Random.nextLong(it / 5) }
     },
 ) : TerminalSharing {
-    private class Share(var recipients: List<String>, val all: Boolean) {
+    private class Share(var recipients: List<String>, val all: Boolean, val creator: String? = null) {
+        var lastResize: Long? = null
         val viewers = mutableSetOf<String>()
         /** Recipients may type. Cleared when the stream ends; a new stream starts view-only. */
         var typing = false
@@ -376,7 +377,7 @@ class DesktopTerminalSharing(
                     val at = now()
                     audit?.record(TerminalAuditEntry(TerminalAuditKind.STARTED_REMOTELY, at, at, session.label, viewer, name))
                     if (!current() || !job.isActive || !identity.active()) return@withLock "not_allowed"
-                    val share = Share(listOf(viewer), false)
+                    val share = Share(listOf(viewer), false, creator = viewer)
                     share.typing = true
                     startedFrom[id] = name
                     shares[id] = share
@@ -817,6 +818,13 @@ class DesktopTerminalSharing(
                     }
                     if (wire is Failure && wire.code in setOf("start_busy", "start_unavailable"))
                         startChannel.interrupted()
+                    if (wire is Input) {
+                        val size = secure.incomingResize(wire)
+                        if (size != null) {
+                            resize(wire, size)
+                            continue
+                        }
+                    }
                     val frame = secure.incoming(wire, line::control) ?: continue
                     when (frame) {
                         is ViewerAttached -> attached(this, frame)
@@ -899,6 +907,19 @@ class DesktopTerminalSharing(
             while (keysOut.tryReceive().isSuccess) Unit
             queued.set(0)
         }
+    }
+
+    private suspend fun resize(frame: Input, size: SecureRelay.Size) = gate.withLock {
+        val share = shares[frame.sessionId] ?: return@withLock
+        val viewer = frame.viewerDeviceId
+        if (!share.typing || share.creator != viewer || share.recipients.singleOrNull() != viewer ||
+            share.viewers.singleOrNull() != viewer || devices.none { it.id == viewer && !it.revoked } ||
+            host.sessions.value.none { it.id == frame.sessionId && it.running }
+        ) return@withLock
+        val now = System.nanoTime()
+        if (share.lastResize?.let { now - it < 200_000_000L } == true) return@withLock
+        share.lastResize = now
+        host.io(frame.sessionId)?.resize(size.cols, size.rows)
     }
 
     /**
@@ -1028,6 +1049,7 @@ class DesktopTerminalSharing(
                 else if (before.cols != now.cols || before.rows != now.rows) {
                     share.published = now
                     outbound?.offer(Resized(id, now.cols, now.rows))
+                    share.refresh.trySend(Unit)
                 }
             }
             announce()

@@ -10,7 +10,24 @@ struct TerminalDisplay: View {
     @Binding var frozen: TerminalScreen?
     @Binding var keyboardOpen: Bool
     @Binding var following: Bool
-    @State private var fit = false
+    let fullScreen: Bool
+    let original: SharedTerminal?
+    let resize: (Int, Int) async throws -> Void
+    private enum Mode { case mobile, original, fit }
+    @State private var mode: Mode = .mobile
+    @State private var resizeFailed = false
+    @State private var viewport = CGSize.zero
+    private var fit: Bool { mode == .fit }
+
+    private var target: CGSize? {
+        guard let original, writable, frozen == nil, scale == 1, viewport.width > 40, viewport.height > 40 else { return nil }
+        guard mode == .mobile else { return CGSize(width: original.cols, height: original.rows) }
+        let font = UIFont.monospacedSystemFont(ofSize: points, weight: .regular)
+        let cell = ("M" as NSString).size(withAttributes: [.font: font]).width
+        return CGSize(width: min(1000, max(10, floor((viewport.width - 20) / cell) - 1)),
+                      height: min(500, max(3, floor((viewport.height - 20) / ceil(font.lineHeight)))))
+    }
+
     @State private var available: CGFloat = 0
 
     private var points: CGFloat {
@@ -21,7 +38,7 @@ struct TerminalDisplay: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            if !keyboardOpen {
+            if !keyboardOpen && !fullScreen {
                 HStack(spacing: 12) {
                     Label(frozen != nil ? "Paused" : writable ? "Typing allowed" : "View only", systemImage: "lock.fill")
                         .foregroundStyle(.mint)
@@ -29,17 +46,18 @@ struct TerminalDisplay: View {
                     if frozen != nil {
                         Button("Resume live") { frozen = nil }.foregroundStyle(.mint)
                     } else {
-                        Button("Select text", systemImage: "text.cursor") { frozen = screen }.labelStyle(.iconOnly)
+                        Button("Search and copy history", systemImage: "magnifyingglass") { frozen = screen }.labelStyle(.iconOnly)
                     }
                     Menu {
-                        Button(fit ? "Original size" : "Fit width", systemImage: "arrow.left.and.right") {
-                            fit.toggle()
-                            following = true
+                        if original != nil {
+                            Button("Mobile", systemImage: "iphone") { mode = .mobile; following = true }
                         }
-                        Button("Larger text", systemImage: "plus") { fit = false; size = min(28, size + 2) }
-                        Button("Smaller text", systemImage: "minus") { fit = false; size = max(8, size - 2) }
-                        Button("Reset zoom") { fit = false; size = 14 }
-                    } label: { Text(fit ? "Fit" : "\(Int(points)) pt").monospacedDigit() }
+                        Button("Original size", systemImage: "rectangle") { mode = .original; following = true }
+                        Button("Fit width", systemImage: "arrow.left.and.right") { mode = .fit; following = true }
+                        Button("Larger text", systemImage: "plus") { if fit { mode = .original }; size = min(28, size + 2) }
+                        Button("Smaller text", systemImage: "minus") { if fit { mode = .original }; size = max(8, size - 2) }
+                        Button("Reset zoom") { if fit { mode = .original }; size = 14 }
+                    } label: { Text(fit ? "Fit" : mode == .mobile && original != nil ? "Mobile" : "\(Int(points)) pt").monospacedDigit() }
                 }
                 .font(.footnote.weight(.medium)).padding(.horizontal, 12)
                 .frame(height: vertical == .compact ? 30 : 40)
@@ -47,7 +65,7 @@ struct TerminalDisplay: View {
             }
 
             if let frozen {
-                SelectableOutput(text: frozen.plainText, points: points)
+                SelectableOutput(text: frozen.transcript, points: max(12, points))
             } else {
                 TerminalGrid(screen: screen, points: points, following: $following) {
                     guard writable else { return }
@@ -55,6 +73,24 @@ struct TerminalDisplay: View {
                     keyboardOpen = true
                 } select: {
                     frozen = screen
+                }
+                .onGeometryChange(for: CGSize.self) { $0.size } action: { viewport = $0 }
+                .task(id: target) { [target] in
+                    guard let target else { return }
+                    resizeFailed = false
+                    do {
+                        try await Task.sleep(for: .milliseconds(400))
+                        let cols = Int(target.width), rows = Int(target.height)
+                        if screen.width != cols || screen.lines.count != rows { try await resize(cols, rows) }
+                    } catch {
+                        if !Task.isCancelled { resizeFailed = true }
+                    }
+                }
+                .overlay(alignment: .top) {
+                    if resizeFailed {
+                        Button("Resize unavailable · Fit locally") { mode = .fit; resizeFailed = false }
+                            .font(.caption).buttonStyle(.borderedProminent)
+                    }
                 }
                 .overlay(alignment: .bottomTrailing) {
                     if !following && screen.cursor {
@@ -69,7 +105,7 @@ struct TerminalDisplay: View {
             .updating($scale) { value, state, _ in state = value.magnification }
             .onEnded { value in
                 size = min(28, max(8, (fit ? points : size) * value.magnification))
-                fit = false
+                if fit { mode = .original }
             })
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .foregroundStyle(.white)
@@ -143,11 +179,18 @@ private struct TerminalGrid: UIViewRepresentable {
             if following && !trackingCursor { stopScrollingAndZooming() }
             trackingCursor = following
             let extent = CGSize(width: cellWidth * CGFloat(next.width + 1) + 20,
-                                height: rowHeight * CGFloat(next.lines.count) + 20)
+                                height: rowHeight * CGFloat(next.history.count + next.lines.count) + 20)
             if contentSize != extent { contentSize = extent }
-            for (row, label) in labels where next.lines.indices.contains(row) {
-                if !resized, let previous, previous.width == next.width, previous.y != row, next.y != row,
-                   previous.lines.indices.contains(row), previous.lines[row] == next.lines[row] { continue }
+            if !following, let previous, next.discarded > previous.discarded {
+                contentOffset.y = max(0, contentOffset.y - CGFloat(next.discarded - previous.discarded) * rowHeight)
+            }
+            for (row, label) in labels where row < next.history.count + next.lines.count {
+                let current = row - next.history.count
+                if !resized, let previous, previous.width == next.width,
+                   previous.history.count == next.history.count, previous.discarded == next.discarded,
+                   previous.y != current, next.y != current,
+                   current < 0 ? previous.history[row] == next.history[row] :
+                    (previous.lines.indices.contains(current) && previous.lines[current] == next.lines[current]) { continue }
                 configure(label, row, next)
             }
             revealCursor()
@@ -156,7 +199,7 @@ private struct TerminalGrid: UIViewRepresentable {
 
         private func revealCursor() {
             guard trackingCursor, let screen, screen.cursor, bounds.width > 0, bounds.height > 0 else { return }
-            let cursor = CGRect(x: 10 + CGFloat(screen.x) * cellWidth, y: 10 + CGFloat(screen.y) * rowHeight,
+            let cursor = CGRect(x: 10 + CGFloat(screen.x) * cellWidth, y: 10 + CGFloat(screen.history.count + screen.y) * rowHeight,
                                 width: cellWidth, height: rowHeight)
             scrollRectToVisible(cursor.insetBy(dx: -min(32, bounds.width / 8), dy: -6), animated: false)
         }
@@ -169,7 +212,7 @@ private struct TerminalGrid: UIViewRepresentable {
                 revealCursor()
             }
             let first = max(0, Int((bounds.minY - 10) / rowHeight))
-            let end = max(first, min(screen.lines.count, Int(bounds.maxY / rowHeight) + 1))
+            let end = max(first, min(screen.history.count + screen.lines.count, Int(bounds.maxY / rowHeight) + 1))
             for (row, label) in labels where !(first..<end).contains(row) {
                 label.removeFromSuperview()
                 labels[row] = nil
@@ -186,7 +229,12 @@ private struct TerminalGrid: UIViewRepresentable {
             label.frame = CGRect(x: 10, y: 10 + CGFloat(index) * rowHeight,
                                  width: contentSize.width - 20, height: rowHeight)
             label.lineBreakMode = .byClipping
-            let cells = screen.lines[index]
+            if index < screen.history.count {
+                label.attributedText = NSAttributedString(string: screen.history[index],
+                    attributes: [.font: font, .foregroundColor: UIColor.white])
+                return
+            }
+            let cells = screen.lines[index - screen.history.count]
             let result = NSMutableAttributedString()
             var start = 0
             while start < cells.count {
@@ -199,7 +247,7 @@ private struct TerminalGrid: UIViewRepresentable {
                 ]))
                 start = end
             }
-            if screen.cursor && screen.y == index {
+            if screen.cursor && screen.history.count + screen.y == index {
                 if screen.x >= cells.count {
                     result.append(NSAttributedString(string: String(repeating: " ", count: screen.x - cells.count + 1),
                                                      attributes: [.font: font]))
@@ -229,7 +277,7 @@ private struct TerminalGrid: UIViewRepresentable {
     }
 }
 
-// A stable, selectable copy of the visible grid. No escape sequences or clipboard reads.
+// A stable, searchable copy of the transcript. No escape sequences or clipboard reads.
 private struct SelectableOutput: UIViewRepresentable {
     let text: String
     let points: CGFloat
@@ -238,11 +286,17 @@ private struct SelectableOutput: UIViewRepresentable {
         let view = UITextView()
         view.isEditable = false
         view.isSelectable = true
+        view.isFindInteractionEnabled = true
         view.backgroundColor = .clear
         view.textColor = .white
         view.tintColor = .systemMint
         view.text = text
-        view.accessibilityLabel = "Terminal output, paused for selection"
+        view.accessibilityLabel = "Terminal history, paused for selection"
+        DispatchQueue.main.async { [weak view] in
+            guard let view, view.window != nil else { return }
+            view.scrollRangeToVisible(NSRange(location: (view.text as NSString).length, length: 0))
+            view.findInteraction?.presentFindNavigator(showingReplace: false)
+        }
         return view
     }
 

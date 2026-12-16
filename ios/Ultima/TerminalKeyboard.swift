@@ -5,6 +5,7 @@ struct TerminalKeyboard: View {
     let epoch: UUID
     @Binding var expanded: Bool
     @Binding var following: Bool
+    let fullScreen: Bool
     @State private var composing = false
     @State private var draft = ""
     @State private var queue: [Data] = []
@@ -38,7 +39,7 @@ struct TerminalKeyboard: View {
                     }
                     .frame(width: 1, height: 1)
                 }
-            } else {
+            } else if !fullScreen {
                 Button(draft.isEmpty ? "Show keyboard" : "Resume draft", systemImage: "keyboard") {
                     expanded = true
                     following = true
@@ -156,7 +157,7 @@ struct TerminalKeyboard: View {
     }
 }
 
-private struct TerminalKeyStyle: ButtonStyle {
+struct TerminalKeyStyle: ButtonStyle {
     func makeBody(configuration: Configuration) -> some View {
         configuration.label.frame(maxWidth: .infinity, minHeight: 40)
             .contentShape(Rectangle())

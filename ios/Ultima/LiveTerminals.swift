@@ -23,8 +23,11 @@ struct LiveTerminals: View {
     @State private var pictureSize = CGSize.zero
     @State private var controls: SharedAppControls?
     @State private var sources: [SharedTerminal]?
+    @State private var launched: [String: SharedTerminal] = [:]
     @State private var frozen: TerminalScreen?
     @State private var keyboardOpen = false
+    @State private var fullScreen = false
+    @State private var showZoom = false
     @State private var appTyping = false
     @State private var following = true
     @State private var screen: TerminalScreen?
@@ -78,7 +81,7 @@ struct LiveTerminals: View {
                     }
                 } else if let player, phase == .active {
                     VStack(spacing: 0) {
-                        if !appTyping {
+                        if !appTyping && !fullScreen {
                             HStack {
                                 Label(controls == nil ? "Encrypted · View only" : "Encrypted · Controlling",
                                       systemImage: "lock.fill").font(.footnote)
@@ -93,7 +96,9 @@ struct LiveTerminals: View {
                             }.padding(.horizontal)
                         }
                         SharedAppViewer(player: player, picture: pictureSize,
-                                        controls: operation == nil ? controls : nil, typing: appTyping)
+                                        controls: operation == nil ? controls : nil, typing: appTyping,
+                                        showTools: !fullScreen || showZoom,
+                                        desktop: selected?.streamID.hasPrefix("app-") == true)
                             .privacySensitive()
                         if operation != nil { ProgressView("Stopping emulator…") }
                         if let emulatorMessage { Text(emulatorMessage).font(.footnote) }
@@ -102,7 +107,8 @@ struct LiveTerminals: View {
                                 Text("Control interrupted. Check the app before trying again.").font(.caption)
                             } else {
                                 SharedAppToolbar(controls: controls, typing: $appTyping,
-                                                 desktop: selected?.streamID.hasPrefix("app-") == true)
+                                                 desktop: selected?.streamID.hasPrefix("app-") == true,
+                                                 fullScreen: fullScreen)
                                     .id(controls.epoch).disabled(operation != nil)
                             }
                         }
@@ -111,10 +117,14 @@ struct LiveTerminals: View {
                     VStack(spacing: 0) {
                         if management != nil { ProgressView("Updating terminal…") }
                         TerminalDisplay(screen: screen, writable: inputEpoch != nil && management == nil,
-                                        frozen: $frozen, keyboardOpen: $keyboardOpen, following: $following)
+                                        frozen: $frozen, keyboardOpen: $keyboardOpen,
+                                        following: $following, fullScreen: fullScreen,
+                                        original: activeTerminal.flatMap { launched[$0.id] },
+                                        resize: resizeTerminal)
+                            .id(selected?.streamID)
                         if management == nil, let stream, let inputEpoch {
                             TerminalKeyboard(stream: stream, epoch: inputEpoch, expanded: $keyboardOpen,
-                                             following: $following).id(inputEpoch)
+                                             following: $following, fullScreen: fullScreen).id(inputEpoch)
                                 .disabled(frozen != nil)
                         }
                     }
@@ -124,14 +134,29 @@ struct LiveTerminals: View {
                     ProgressView(selected == nil ? "Checking paired computer…" : "Verifying stream…")
                 }
             }
+            .overlay {
+                if fullScreen {
+                    FullScreenControls(isApp: player != nil, canType: controls?.failed == false,
+                                       typing: $appTyping, showZoom: $showZoom) {
+                        fullScreen = false
+                        keyboardOpen = false
+                        appTyping = false
+                    }
+                }
+            }
             .alert("Terminal update", isPresented: Binding(get: { editError != nil }, set: { if !$0 { editError = nil } })) {
                 Button("OK", role: .cancel) {}
             } message: { Text(editError ?? "") }
             .navigationTitle(heading)
-            .toolbar(keyboardOpen || appTyping ? .hidden : .automatic, for: .navigationBar)
+            .toolbar(fullScreen || keyboardOpen || appTyping ? .hidden : .automatic, for: .navigationBar)
             .onChange(of: controls?.failed) { if controls?.failed == true { appTyping = false } }
             .onChange(of: inputEpoch) { keyboardOpen = false }
-            .onChange(of: frozen != nil) { if frozen != nil { keyboardOpen = false } }
+            .onChange(of: frozen != nil) {
+                if frozen != nil {
+                    keyboardOpen = false
+                    fullScreen = false
+                }
+            }
             .toolbar(screen == nil && player == nil ? .automatic : .hidden, for: .tabBar)
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
@@ -141,6 +166,15 @@ struct LiveTerminals: View {
                             selected = nil
                             restart()
                         }
+                    }
+                }
+                if (screen != nil && frozen == nil) || player != nil {
+                    ToolbarItem(placement: .topBarTrailing) {
+                        Button("Full screen", systemImage: "arrow.up.left.and.arrow.down.right") {
+                            showZoom = false
+                            fullScreen = true
+                        }
+                        .disabled(controls?.touching == true || operation != nil || management != nil)
                     }
                 }
                 if let terminal = activeTerminal, screen != nil {
@@ -167,6 +201,8 @@ struct LiveTerminals: View {
                 }
             }
         }
+        .statusBarHidden(fullScreen)
+        .persistentSystemOverlays(fullScreen ? .hidden : .automatic)
         .onDisappear { restart() }
         .onChange(of: phase) { connectionChanged() }
         .onChange(of: workspace.route) { connectionChanged() }
@@ -292,6 +328,12 @@ struct LiveTerminals: View {
         startMessage = nil
     }
 
+    private func resizeTerminal(_ cols: Int, _ rows: Int) async throws {
+        guard let stream, let inputEpoch, management == nil,
+              let item = activeTerminal, launched[item.id] != nil else { throw StartError.unavailable }
+        try await stream.resize(cols: cols, rows: rows, epoch: inputEpoch)
+    }
+
     private func startTerminal(_ grant: TerminalStartGrant) {
         defer { password = "" }
         guard let stream, starter == grant, startTask == nil, operation == nil else { return }
@@ -305,6 +347,7 @@ struct LiveTerminals: View {
                 for _ in 0..<50 {
                     guard !Task.isCancelled, starter == grant else { return }
                     if let terminal = sources?.first(where: { $0.sessionId == id }) {
+                        launched[terminal.id] = terminal
                         selected = .terminal(terminal)
                         restart()
                         return
@@ -334,6 +377,7 @@ struct LiveTerminals: View {
     }
 
     private func restart() {
+        fullScreen = false
         interrupted = false
         editingTitle = false
         tabName = ""
@@ -590,6 +634,7 @@ struct LiveTerminals: View {
                 return
             } catch {
                 guard generation == attempt, !Task.isCancelled else { return }
+                fullScreen = false
                 let wasStopping = operation != nil && selected?.isVideo == true
                 let pending = management != nil || startTask != nil || operation != nil || controls?.busy == true
                 resetStart()
@@ -637,11 +682,51 @@ struct LiveTerminals: View {
     }
 }
 
+// Keep the viewer mounted so toggling full screen preserves the live stream and drafts.
+private struct FullScreenControls: View {
+    let isApp: Bool
+    let canType: Bool
+    @Binding var typing: Bool
+    @Binding var showZoom: Bool
+    let exit: () -> Void
+    @State private var leading = false
+
+    var body: some View {
+        HStack(spacing: 0) {
+            if isApp && !typing {
+                if canType {
+                    Button("Show keyboard", systemImage: "keyboard") { typing = true }
+                }
+                Button(showZoom ? "Hide zoom controls" : "Show zoom controls",
+                       systemImage: showZoom ? "minus.circle" : "plus.magnifyingglass") {
+                    showZoom.toggle()
+                }
+            }
+            Button("Exit full screen", systemImage: "arrow.down.right.and.arrow.up.left", action: exit)
+        }
+        .labelStyle(.iconOnly)
+        .buttonStyle(TerminalKeyStyle())
+        .font(.body.weight(.medium))
+        .foregroundStyle(.white)
+        .frame(width: isApp && !typing ? (canType ? 132 : 88) : 44, height: 44)
+        .background(.black.opacity(0.65), in: Capsule())
+        .simultaneousGesture(DragGesture(minimumDistance: 16).onEnded {
+            leading = $0.translation.width < 0
+        })
+        .padding(6)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: leading ? .topLeading : .topTrailing)
+    }
+}
+
 private struct SharedAppViewer: View {
     let player: VideoPlayerView
     let picture: CGSize
     let controls: SharedAppControls?
     let typing: Bool
+    let showTools: Bool
+    let desktop: Bool
+    @State private var trackpad = false
+    @State private var pointer = CGPoint(x: 0.5, y: 0.5)
     @State private var moving = false
     @State private var holding = false
     @State private var size = CGSize.zero
@@ -655,11 +740,20 @@ private struct SharedAppViewer: View {
             let viewport = gestureRegion ?? region(size)
             ZStack {
                 Color.black
-                SharedAppDisplay(player: player, controls: local ? nil : controls,
+                SharedAppDisplay(player: player, controls: local || trackpad ? nil : controls,
                                  viewport: viewport, size: size, pan: $pan, holding: $holding)
                     .frame(width: viewport.frame.width, height: viewport.frame.height)
                     .position(x: viewport.frame.midX, y: viewport.frame.midY)
-                    .allowsHitTesting(!local)
+                    .allowsHitTesting(!local && !trackpad)
+                if trackpad, !local, let controls {
+                    RemoteTrackpad(controls: controls, frame: viewport.frame, pointer: $pointer)
+                        .id(controls.epoch)
+                    Image(systemName: "plus.circle.fill")
+                        .font(.title2).foregroundStyle(.white, .black)
+                        .position(x: viewport.frame.minX + viewport.frame.width * pointer.x,
+                                  y: viewport.frame.minY + viewport.frame.height * pointer.y)
+                        .allowsHitTesting(false)
+                }
                 if local {
                     Color.clear.contentShape(Rectangle())
                         .gesture(navigation)
@@ -671,8 +765,8 @@ private struct SharedAppViewer: View {
                 size = newSize
                 apply(region(newSize))
             }
-            if !typing {
-                HStack(spacing: 12) {
+            if showTools && !typing {
+                HStack(spacing: 6) {
                     Button("Zoom out", systemImage: "minus.magnifyingglass") {
                         apply(region(size, factor: 1 / 1.5))
                     }.disabled(zoom <= 1)
@@ -684,6 +778,15 @@ private struct SharedAppViewer: View {
                     Button("Fit") { apply(SharedAppViewport(picture: picture, size: size)) }
                         .disabled(zoom <= 1)
                     if controls != nil {
+                        if desktop {
+                            Button(trackpad ? "Direct touch" : "Trackpad", systemImage: trackpad ? "hand.tap.fill" : "hand.tap") {
+                                trackpad.toggle()
+                                moving = false
+                                pointer = centeredPointer
+                            }
+                            .tint(trackpad ? .mint : .accentColor)
+                            .accessibilityHint("Slide to move, tap to click, use two fingers to scroll or tap for right-click.")
+                        }
                         Button(holding ? "Panning" : moving ? "Done" : "Pan") { moving.toggle() }
                             .accessibilityHint("When zoomed in, you can also hold and drag the image.")
                     }
@@ -694,8 +797,10 @@ private struct SharedAppViewer: View {
             }
         }
         .sensoryFeedback(.impact(weight: .light), trigger: holding) { _, active in active }
-        .onChange(of: controls?.epoch) { moving = false; holding = false }
+        .onChange(of: controls?.epoch) { moving = false; holding = false; trackpad = false }
+        .onChange(of: region(size).frame) { pointer = centeredPointer }
         .onChange(of: typing) { moving = false }
+        .onChange(of: showTools) { moving = false }
         .onChange(of: picture) { pan = .zero }
     }
 
@@ -705,6 +810,13 @@ private struct SharedAppViewer: View {
                 state = navigationRegion(value.first, value.second)
             }
             .onEnded { apply(navigationRegion($0.first, $0.second)) }
+    }
+
+    private var centeredPointer: CGPoint {
+        let frame = region(size).frame
+        guard !frame.isEmpty else { return CGPoint(x: 0.5, y: 0.5) }
+        return CGPoint(x: (size.width / 2 - frame.minX) / frame.width,
+                       y: (size.height / 2 - frame.minY) / frame.height)
     }
 
     private func navigationRegion(_ pinch: MagnifyGesture.Value?, _ drag: DragGesture.Value?) -> SharedAppViewport {

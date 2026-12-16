@@ -585,6 +585,7 @@ internal fun ScreenEvent.toFrame(sourceDeviceId: String, screenId: String): Scre
         is ScreenEvent.Touch -> ScreenInput(sourceDeviceId, screenId, "touch", phase = phase.name.lowercase(), x = x, y = y)
         is ScreenEvent.Key -> ScreenInput(sourceDeviceId, screenId, "key", key = KEY_NAMES.getValue(key))
         is ScreenEvent.Text -> ScreenInput(sourceDeviceId, screenId, "text", text = text)
+        is ScreenEvent.RightClick -> ScreenInput(sourceDeviceId, screenId, "right_click", x = x, y = y)
         is ScreenEvent.Scroll -> ScreenInput(sourceDeviceId, screenId, "scroll", x = x, y = y, dx = right, dy = down)
     }
 
@@ -594,6 +595,7 @@ internal fun ScreenInput.toEvent(): ScreenEvent? =
         "touch" -> TouchPhase.entries.find { it.name.lowercase() == phase }?.let { ScreenEvent.Touch(it, x, y) }
         "key" -> KEY_NAMES.entries.find { it.value == key }?.let { ScreenEvent.Key(it.key) }
         "text" -> ScreenEvent.Text(text)
+        "right_click" -> ScreenEvent.RightClick(x, y)
         "scroll" -> ScreenEvent.Scroll(x, y, dx, dy)
         else -> null
     }?.takeIf { it.acceptable }

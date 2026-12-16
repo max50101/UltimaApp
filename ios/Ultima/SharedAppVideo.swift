@@ -106,6 +106,14 @@ extension SharedAppVideo {
 
 // Keep the visible region inside the picture, centering any axis that still fits.
 struct SharedAppViewport {
+    static func moved(_ point: CGPoint, by delta: CGPoint, frame: CGRect, bounds: CGRect) -> CGPoint {
+        let visible = frame.intersection(bounds)
+        guard !visible.isEmpty else { return point }
+        let x = min(visible.maxX, max(visible.minX, frame.minX + point.x * frame.width + delta.x))
+        let y = min(visible.maxY, max(visible.minY, frame.minY + point.y * frame.height + delta.y))
+        return CGPoint(x: (x - frame.minX) / frame.width, y: (y - frame.minY) / frame.height)
+    }
+
     static let maximum: CGFloat = 5
     let scale: CGFloat
     let offset: CGSize

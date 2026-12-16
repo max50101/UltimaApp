@@ -481,6 +481,7 @@ class AdbScreenHost(
             when (event) {
                 is ScreenInput.Key -> queue(listOf("input keyevent ${keyCode(event.key)}"))
                 is ScreenInput.Text -> queue(adbTextArguments(event.text).map { "input text $it" })
+                is ScreenInput.RightClick -> return
                 is ScreenInput.Scroll -> {
                     val (width, height) = size
                     val x = pixel(event.x, width)

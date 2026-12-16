@@ -14,6 +14,29 @@ import kotlinx.coroutines.withTimeout
 
 /** Drive the protocol with real keys, including messages a dishonest relay could send. */
 class SecureRelayTest {
+    @Test
+    fun resizeAndRightClickAreScopedAndBounded() {
+        source.outgoing(publish)
+        attach(one)
+        val size = SecureRelay.Size(40, 20)
+        val frame = assertNotNull(viewer.resize(host.id, "shell", size)).copy(viewerDeviceId = one.id)
+        assertNull(source.receive(frame))
+        assertNull(source.incomingResize(frame.copy(viewerDeviceId = two.id)))
+        assertEquals(size, source.incomingResize(frame))
+        assertNull(source.incomingResize(frame))
+        assertEquals("eA==", assertIs<Input>(source.receive(input())).data)
+        assertFailsWith<IllegalArgumentException> { SecureRelay.Size(0, 20) }
+        assertFailsWith<IllegalArgumentException> { SecureRelay.Size(40, 501) }
+        val delayed = assertNotNull(viewer.resize(host.id, "shell", size)).copy(viewerDeviceId = one.id)
+        source.outgoing(publish.copy(input = false))
+        assertNull(source.incomingResize(delayed))
+        val click = ScreenInput("device", "app-test", "right_click", x = .5f, y = .4f)
+        assertTrue(click.wellFormed())
+        assertEquals(click, click.toEvent()?.toFrame("device", "app-test"))
+        assertFalse(click.copy(screenId = "emulator-5554").wellFormed())
+        assertFalse(click.copy(x = Float.NaN).wellFormed())
+    }
+
     private val crypto = JdkDeviceCrypto()
     private val accountId = UUID.randomUUID().toString()
 

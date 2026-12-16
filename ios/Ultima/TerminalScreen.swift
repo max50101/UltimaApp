@@ -8,6 +8,11 @@ struct TerminalScreen {
     }
 
     private(set) var lines: [[Cell]]
+    private(set) var history: [String] = []
+    private(set) var discarded = 0
+    private var alternate = false
+    var transcript: String { (history + [plainText]).joined(separator: "\n") }
+
     var plainText: String {
         guard let last = lines.lastIndex(where: { !$0.isEmpty }) else { return "" }
         return lines[...last].map { String(String.UnicodeScalarView($0.map(\.scalar))) }.joined(separator: "\n")
@@ -56,7 +61,16 @@ struct TerminalScreen {
 
     private mutating func advance() {
         if y + 1 < lines.count { y += 1 }
-        else { lines.removeFirst(); lines.append([]) }
+        else {
+            let row = lines.removeFirst()
+            lines.append([])
+            guard !alternate else { return }
+            if history.count == 1000 {
+                history.removeFirst(100)
+                discarded += 100
+            }
+            history.append(String(String.UnicodeScalarView(row.map(\.scalar))))
+        }
     }
 
     private mutating func consume(_ s: Unicode.Scalar) {
@@ -100,7 +114,8 @@ struct TerminalScreen {
     private mutating func csi(_ op: Unicode.Scalar, _ body: String) {
         if body.hasPrefix("?") {
             if body == "?25" { cursor = op == "h" }
-            if body == "?1049", op == "h" || op == "l" {
+            if ["?47", "?1047", "?1049"].contains(body), op == "h" || op == "l" {
+                alternate = op == "h"
                 lines = Array(repeating: [], count: lines.count)
                 x = 0
                 y = 0
@@ -121,6 +136,10 @@ struct TerminalScreen {
         case "G": x = min(width, n) - 1
         case "d": y = min(lines.count, n) - 1
         case "J", "K":
+            if op == "J", mode == 3 {
+                discarded += history.count
+                history.removeAll()
+            }
             if op == "J" {
                 if mode == 0 || mode == 2 { for i in (y + 1)..<lines.count { lines[i] = [] } }
                 if mode == 1 || mode == 2 { for i in 0..<y { lines[i] = [] } }

@@ -93,6 +93,7 @@ sealed interface ScreenInput {
      * The wheel turned with the pointer at [x], [y]: [right] and [down] in notches, as a mouse
      * reports them; down scrolls on to what is further down.
      */
+    data class RightClick(val x: Float, val y: Float) : ScreenInput
     data class Scroll(val x: Float, val y: Float, val right: Float, val down: Float) : ScreenInput
 
     /**
@@ -102,6 +103,7 @@ sealed interface ScreenInput {
     val acceptable: Boolean
         get() =
             when (this) {
+                is RightClick -> x in 0f..1f && y in 0f..1f
                 is Touch -> x in 0f..1f && y in 0f..1f
                 is Key -> true
                 is Text -> text.isNotEmpty() && text.length <= SCREEN_TEXT_LIMIT

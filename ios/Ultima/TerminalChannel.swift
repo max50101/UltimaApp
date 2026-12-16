@@ -66,11 +66,15 @@ struct TerminalChannel {
     private var master: SymmetricKey?
     private var inputKey: SymmetricKey?
     private var inputCounter: Int64 = 0
+    private var resizeKey: SymmetricKey?
+    private var resizeCounter: Int64 = 0
     private var epoch = UUID()
     private var allowed = false
     private var lastSequence: Int64?
     private var touchActive = false
     private(set) var screen: TerminalScreen?
+    private var resizeDeadline: ContinuousClock.Instant?
+    var awaitingSnapshot: Bool { resizeDeadline != nil }
 
     init(source: ViewerTarget, account: UUID, own: PeerKeys, peer: PeerKeys,
          signer: Curve25519.Signing.PrivateKey) throws {
@@ -117,6 +121,9 @@ struct TerminalChannel {
             inputKey = HKDF<SHA256>.deriveKey(inputKeyMaterial: master, salt: key,
                                                info: Data("Ultima-v4-input".utf8), outputByteCount: 32)
             inputCounter = 0
+            resizeKey = HKDF<SHA256>.deriveKey(inputKeyMaterial: master, salt: key,
+                                                info: Data("Ultima-v4-resize".utf8), outputByteCount: 32)
+            resizeCounter = 0
             epoch = UUID()
             if source.isVideo {
                 lastSequence = nil
@@ -135,6 +142,18 @@ struct TerminalChannel {
     mutating func permission(_ enabled: Bool) {
         if enabled != allowed { epoch = UUID() }
         allowed = enabled
+    }
+
+    // Resize is independent of the contiguous keystroke stream, including on legacy hosts.
+    mutating func resize(cols: Int, rows: Int, epoch: UUID) throws -> RelayFrame {
+        guard !source.isVideo, inputEpoch == epoch, let resizeKey, resizeCounter < Int64.max,
+              (1...1000).contains(cols), (1...500).contains(rows) else { throw StreamError.inputRefused }
+        let bytes = Data([UInt8(cols >> 8), UInt8(cols & 255), UInt8(rows >> 8), UInt8(rows & 255)])
+        let box = try ChaChaPoly.seal(bytes, using: resizeKey, nonce: RecordReader.nonce(resizeCounter),
+                                      authenticating: Data("resize".utf8))
+        defer { resizeCounter += 1 }
+        return RelayFrame(type: "input", sourceDeviceId: source.sourceDeviceId, sessionId: source.streamID,
+                          data: box.ciphertext + box.tag, counter: resizeCounter)
     }
 
     mutating func input(_ bytes: Data, epoch: UUID) throws -> RelayFrame {
@@ -211,12 +230,26 @@ struct TerminalChannel {
         else { throw StreamError.authentication }
         if frame.type == "resized" {
             guard plain.isEmpty else { throw StreamError.invalidFrame }
-            throw StreamError.gap
+            guard let cols = frame.cols, let rows = frame.rows else { throw StreamError.invalidFrame }
+            // Keep the old grid visible until the desktop sends its refreshed snapshot.
+            guard (1...1000).contains(cols), (1...500).contains(rows) else { throw StreamError.invalidFrame }
+            resizeDeadline = .now.advanced(by: .seconds(3))
+            return
         }
         if frame.type == "snapshot", let cols = frame.cols, let rows = frame.rows {
-            screen = try TerminalScreen(cols: cols, rows: rows)
+            var next = try TerminalScreen(cols: cols, rows: rows)
+            try next.apply(plain, seq: seq, snapshot: true)
+            screen = next
+            resizeDeadline = nil
+        } else {
+            // Output in flight during a resize is included in the replacement snapshot.
+            // Older desktops need a fresh attachment if the snapshot never arrives.
+            if let resizeDeadline {
+                if ContinuousClock.now >= resizeDeadline { throw StreamError.gap }
+                return
+            }
+            try screen?.apply(plain, seq: seq, snapshot: false)
         }
-        try screen?.apply(plain, seq: seq, snapshot: frame.type == "snapshot")
     }
 }
 
@@ -278,6 +311,8 @@ enum ScreenInput: Equatable {
     enum Phase: String { case down, move, up, cancel }
     enum Key: String { case back, home, recents, enter, delete, up, down, left, right }
     case touch(Phase, CGPoint)
+    case rightClick(CGPoint)
+    case scroll(CGPoint, CGSize)
     case key(Key)
     case text(String)
 
@@ -287,6 +322,8 @@ enum ScreenInput: Equatable {
             let sourceDeviceId: String
             let screenId: String
             let kind: String
+            var dx: CGFloat?
+            var dy: CGFloat?
             var phase: String?
             var x: CGFloat?
             var y: CGFloat?
@@ -295,6 +332,16 @@ enum ScreenInput: Equatable {
         }
         let event: Event
         switch self {
+        case .rightClick(let point):
+            guard app.screenId.hasPrefix("app-"), (0...1).contains(point.x), (0...1).contains(point.y)
+            else { throw StreamError.inputRefused }
+            event = Event(sourceDeviceId: app.sourceDeviceId, screenId: app.screenId, kind: "right_click",
+                          x: point.x, y: point.y)
+        case .scroll(let point, let delta):
+            guard (0...1).contains(point.x), (0...1).contains(point.y), delta != .zero,
+                  abs(delta.width) <= 10, abs(delta.height) <= 10 else { throw StreamError.inputRefused }
+            event = Event(sourceDeviceId: app.sourceDeviceId, screenId: app.screenId, kind: "scroll",
+                          dx: delta.width, dy: delta.height, x: point.x, y: point.y)
         case .touch(let phase, let point):
             guard (0...1).contains(point.x), (0...1).contains(point.y) else { throw StreamError.inputRefused }
             event = Event(sourceDeviceId: app.sourceDeviceId, screenId: app.screenId, kind: "touch",

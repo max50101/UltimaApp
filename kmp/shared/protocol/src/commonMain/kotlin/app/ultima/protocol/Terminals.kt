@@ -386,6 +386,7 @@ fun TerminalFrame.ScreenInput.wellFormed(): Boolean =
         "touch" -> phase in SCREEN_TOUCH_PHASES && x in 0f..1f && y in 0f..1f
         "key" -> key in SCREEN_KEYS
         "text" -> text.isNotEmpty() && text.length <= SCREEN_TEXT_MAX_CHARS
+        "right_click" -> screenId.startsWith("app-") && x in 0f..1f && y in 0f..1f
         "scroll" ->
             x in 0f..1f && y in 0f..1f && dx in -SCREEN_SCROLL_MAX..SCREEN_SCROLL_MAX &&
                 dy in -SCREEN_SCROLL_MAX..SCREEN_SCROLL_MAX && (dx != 0f || dy != 0f)

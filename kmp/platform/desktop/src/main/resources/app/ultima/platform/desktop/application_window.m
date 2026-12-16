@@ -181,6 +181,9 @@ static void input(NSString *line) {
             (int)(-36 * args[4].doubleValue), (int)(-36 * args[3].doubleValue));
         if (e) CGEventSetLocation(e, p);
         post(e);
+    } else if ([op isEqual:@"right"] && !dragging) {
+        post(CGEventCreateMouseEvent(NULL, kCGEventRightMouseDown, p, kCGMouseButtonRight));
+        post(CGEventCreateMouseEvent(NULL, kCGEventRightMouseUp, p, kCGMouseButtonRight));
     } else if ([op isEqual:@"down"]) {
         dragging = YES;
         post(CGEventCreateMouseEvent(NULL, kCGEventLeftMouseDown, p, kCGMouseButtonLeft));

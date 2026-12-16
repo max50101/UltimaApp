@@ -36,6 +36,15 @@ final class SharedAppControls {
                 return
             }
         }
+        if case .scroll(let point, let delta) = event, case .scroll(let prior, let amount) = queue.last,
+           prior == point {
+            let sum = CGSize(width: amount.width + delta.width, height: amount.height + delta.height)
+            if abs(sum.width) <= 10 && abs(sum.height) <= 10 {
+                queue.removeLast()
+                if sum != .zero { queue.append(.scroll(point, sum)) }
+                return
+            }
+        }
         guard queue.count < 32 else {
             failed = true
             stop()
@@ -64,6 +73,7 @@ struct SharedAppToolbar: View {
     let controls: SharedAppControls
     @Binding var typing: Bool
     let desktop: Bool
+    let fullScreen: Bool
     @State private var draft = ""
     @State private var direct = false
     @State private var warning: String?
@@ -75,7 +85,7 @@ struct SharedAppToolbar: View {
                 Text(warning).font(.caption).foregroundStyle(.secondary)
             }
             HStack(spacing: 6) {
-                if !typing {
+                if !typing && !fullScreen {
                     if !desktop {
                         key(.back, "Android back", "chevron.backward")
                         key(.home, "Android home", "circle")
@@ -87,7 +97,7 @@ struct SharedAppToolbar: View {
                         Label(draft.isEmpty ? "Show keyboard" : "Resume draft", systemImage: "keyboard")
                             .frame(maxWidth: .infinity, minHeight: 40)
                     }
-                } else {
+                } else if typing {
                     Menu {
                         Button(direct ? "Draft text" : "Type directly",
                                systemImage: direct ? "square.and.pencil" : "keyboard") {
@@ -130,7 +140,7 @@ struct SharedAppToolbar: View {
                 Text("Shorten the message to 500 UTF-16 units.").font(.caption)
             }
         }
-        .padding(.horizontal, 8).padding(.vertical, 3).background(.bar)
+        .padding(.horizontal, 8).padding(.vertical, fullScreen && !typing ? 0 : 3).background(.bar)
         .privacySensitive()
     }
 
@@ -169,6 +179,70 @@ struct SharedAppToolbar: View {
             if accepts(text) { controls.send(.text(text)) }
         } else {
             warning = "Use Draft text to review the input."
+        }
+    }
+}
+
+// Relative movement stays local. Only completed clicks and wheel steps go to the window.
+struct RemoteTrackpad: UIViewRepresentable {
+    let controls: SharedAppControls
+    let frame: CGRect
+    @Binding var pointer: CGPoint
+
+    func makeCoordinator() -> Coordinator { Coordinator(self) }
+
+    func makeUIView(context: Context) -> UIView {
+        let view = UIView()
+        view.isMultipleTouchEnabled = true
+        view.accessibilityIdentifier = "remoteTrackpad"
+        let target = context.coordinator
+        let click = UITapGestureRecognizer(target: target, action: #selector(Coordinator.click))
+        let right = UITapGestureRecognizer(target: target, action: #selector(Coordinator.right))
+        right.numberOfTouchesRequired = 2
+        click.require(toFail: right)
+        let move = UIPanGestureRecognizer(target: target, action: #selector(Coordinator.move))
+        move.maximumNumberOfTouches = 1
+        let wheel = UIPanGestureRecognizer(target: target, action: #selector(Coordinator.wheel))
+        wheel.minimumNumberOfTouches = 2
+        wheel.maximumNumberOfTouches = 2
+        for gesture in [click, right, move, wheel] { view.addGestureRecognizer(gesture) }
+        return view
+    }
+
+    func updateUIView(_ view: UIView, context: Context) { context.coordinator.pad = self }
+
+    @MainActor final class Coordinator: NSObject {
+        var pad: RemoteTrackpad
+        init(_ pad: RemoteTrackpad) { self.pad = pad }
+
+        @objc func click() {
+            guard !pad.frame.isEmpty else { return }
+            pad.controls.send(.touch(.down, pad.pointer))
+            pad.controls.send(.touch(.up, pad.pointer))
+        }
+
+        @objc func right() {
+            guard !pad.frame.isEmpty else { return }
+            pad.controls.send(.rightClick(pad.pointer))
+        }
+
+        @objc func move(_ gesture: UIPanGestureRecognizer) {
+            guard let view = gesture.view, !pad.frame.isEmpty else { return }
+            let delta = gesture.translation(in: view)
+            gesture.setTranslation(.zero, in: view)
+            pad.pointer = SharedAppViewport.moved(pad.pointer, by: delta, frame: pad.frame, bounds: view.bounds)
+        }
+
+        @objc func wheel(_ gesture: UIPanGestureRecognizer) {
+            guard let view = gesture.view, !pad.frame.isEmpty else { return }
+            let delta = gesture.translation(in: view)
+            // X11 consumes whole wheel notches. Retain the remainder between samples.
+            let step: CGFloat = 24
+            let dx = min(10, max(-10, (-delta.x / step).rounded(.towardZero)))
+            let dy = min(10, max(-10, (-delta.y / step).rounded(.towardZero)))
+            guard dx != 0 || dy != 0 else { return }
+            gesture.setTranslation(CGPoint(x: delta.x + dx * step, y: delta.y + dy * step), in: view)
+            pad.controls.send(.scroll(pad.pointer, CGSize(width: dx, height: dy)))
         }
     }
 }

@@ -94,7 +94,7 @@ actor TerminalStream {
                 let succeeded = error == nil
                 Task { await self?.pong(succeeded) }
             }
-            if selected, channel?.hasPicture == false {
+            if selected, channel?.hasPicture == false || channel?.awaitingSnapshot == true {
                 if waiting { throw StreamError.timeout }
                 waiting = true
             } else { waiting = false }
@@ -105,6 +105,20 @@ actor TerminalStream {
             else { throw StreamError.unverified }
             try await Task.sleep(for: .seconds(15))
         }
+    }
+
+    func resize(cols: Int, rows: Int, epoch: UUID) async throws {
+        try Task.checkCancellation()
+        guard socket?.state == .running,
+              let frame = try channel?.resize(cols: cols, rows: rows, epoch: epoch) else { throw StreamError.inputRefused }
+        try await send(frame)
+        // Updated hosts acknowledge by publishing the resized grid. Older hosts ignore this record.
+        for _ in 0..<30 {
+            try await Task.sleep(for: .milliseconds(100))
+            guard channel?.inputEpoch == epoch else { throw StreamError.inputRefused }
+            if channel?.screen?.width == cols, channel?.screen?.lines.count == rows { return }
+        }
+        throw StreamError.timeout
     }
 
     func submit(_ bytes: Data, epoch: UUID) async throws {

@@ -32,12 +32,15 @@ internal class SecureRelay(private val account: LinkedAccount, private val ident
     private inner class PairKeys(handshake: SecureHandshake) {
         private val master = handshake.toSource
         val proof = CipherState(master)
+        var resize: CipherState? = null
+            private set
         var input: CipherState? = null
             private set
 
         // Binding input to the current group prevents delayed keystrokes crossing a
         // permission reset. The group secret alone never gives a viewer another's input key.
         fun install(group: ByteArray) {
+            resize = CipherState(crypto.hkdf(group, master, "Ultima-v4-resize".encodeToByteArray(), 32))
             input = CipherState(crypto.hkdf(group, master, "Ultima-v4-input".encodeToByteArray(), 32))
         }
 
@@ -234,6 +237,34 @@ internal class SecureRelay(private val account: LinkedAccount, private val ident
         }
         // Deliver replacement keys before advertising control so the first input uses the new epoch.
         return replies + wire
+    }
+
+    data class Size(val cols: Int, val rows: Int) {
+        init { require(cols in 1..TERMINAL_MAX_COLUMNS && rows in 1..TERMINAL_MAX_ROWS) }
+    }
+
+    // Reuse the relay's permission-checked input envelope. Independent keys and counters
+    // ensure legacy hosts discard these records without losing the next keystroke.
+    @Synchronized
+    fun resize(source: String, id: String, size: Size): Input? {
+        check(identity.active())
+        val state = pairs[Link(Stream(source, id), self)]?.resize ?: return null
+        val data = ByteBuffer.allocate(4).putShort(size.cols.toShort()).putShort(size.rows.toShort()).array()
+        return Input(source, id, counter = state.next, data = state.seal("resize", data).base64())
+    }
+
+    @Synchronized
+    fun incomingResize(frame: Input): Size? {
+        check(identity.active())
+        val stream = Stream(self, frame.sessionId)
+        if (frame.sourceDeviceId != self || stream !in enabled || frame.data.length != 28) return null
+        val state = pairs[Link(stream, frame.viewerDeviceId)]?.resize ?: return null
+        val bytes = frame.data.decoded()?.takeIf { it.size == 20 } ?: return null
+        val raw = state.open(frame.counter, "resize", bytes, gaps = true) ?: return null
+        val buffer = ByteBuffer.wrap(raw)
+        val cols = buffer.short.toInt()
+        val rows = buffer.short.toInt()
+        return if (cols in 1..TERMINAL_MAX_COLUMNS && rows in 1..TERMINAL_MAX_ROWS) Size(cols, rows) else null
     }
 
     @Synchronized
