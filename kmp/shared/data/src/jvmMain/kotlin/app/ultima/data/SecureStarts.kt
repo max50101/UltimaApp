@@ -27,15 +27,15 @@ internal class SecureStarts(
         val replies = Channel<StartExchange>(2)
     }
     private val pending = AtomicReference<Pending?>()
-    private class Challenge(val id: String, val session: SecureHandshake, val created: Long)
+    private class Challenge(val id: String, val session: SecureHandshake, val created: Long, val management: Boolean)
     private val challenges = mutableMapOf<String, Challenge>()
 
-    private fun session(source: String, viewer: String, id: String): SecureHandshake? {
+    private fun session(source: String, viewer: String, id: String, management: Boolean): SecureHandshake? {
         val peer = identity.peers[if (source == self) viewer else source] ?: return null
         if (!identity.active() || source == viewer) return null
         val host = if (self == source) identity.own else peer
         val client = if (self == viewer) identity.own else peer
-        val purpose = if (emulator) "avd" else "start"
+        val purpose = if (management) "manage" else if (emulator) "avd" else "start"
         val context = "Ultima/4/$purpose/${account.accountId}/$source/$viewer/$id".encodeToByteArray() +
             host.signingKey + host.agreementKey + client.signingKey + client.agreementKey
         return SecureHandshake(crypto, context, peer.signingKey) { checkNotNull(identity.sign(it)) }
@@ -62,22 +62,24 @@ internal class SecureStarts(
         pending.get()?.replies?.close()
     }
 
-    suspend fun request(source: String, password: String): String {
+    suspend fun request(source: String, password: String, edit: SessionEdit? = null): String {
+        require(edit == null || !emulator)
         if (password.length > 256) throw SyncFailure("The password is too long.")
         val action = if (emulator) "emulator request" else "terminal start"
         val id = UUID.randomUUID().toString()
-        val session = session(source, self, id) ?: throw SyncFailure("Confirm this device before requesting access.")
+        val session = session(source, self, id, edit != null) ?: throw SyncFailure("Confirm this device before requesting access.")
         val request = Pending(source, id)
         if (!pending.compareAndSet(null, request)) throw SyncFailure("Another $action is already in progress.")
         try {
             return withTimeoutOrNull(if (emulator && password != "list") 330_000L else 15_000L) {
-                transmit(source, self, id, "offer", session.offer())
+                val offer = session.offer()
+                transmit(source, self, id, "offer", if (edit == null) offer else MANAGEMENT + offer)
                 val answer = withTimeoutOrNull(10_000) { request.replies.receiveCatching().getOrNull() }
                 if (answer?.kind != "answer" || !session.finish(answer.bytes() ?: byteArrayOf()))
                     throw SyncFailure("Could not verify the computer. Check the connection and try again in five seconds.")
                 // Fixed length so the relay cannot infer the password length from the request.
-                val secret = password.encodeToByteArray(throwOnInvalidSequence = true)
-                val block = ByteBuffer.allocate(1026).putShort(secret.size.toShort()).put(secret).array()
+                val secret = (edit?.encode(password) ?: password).encodeToByteArray(throwOnInvalidSequence = true)
+                val block = ByteBuffer.allocate(if (edit == null) 1026 else MANAGEMENT_SIZE).putShort(secret.size.toShort()).put(secret).array()
                 secret.fill(0)
                 val encrypted = try {
                     crypto.seal(session.toSource, 0, REQUEST, block)
@@ -107,7 +109,12 @@ internal class SecureStarts(
     /** Source methods run under the host's settings lock. Retire challenges on every policy change. */
     fun reset() = challenges.clear()
 
-    suspend fun receive(frame: StartExchange, start: suspend (String, String, Long) -> String) {
+    suspend fun receive(frame: StartExchange, start: suspend (String, String, Long) -> String) =
+        receiveTerminal(frame) { viewer, password, created, edit ->
+            if (edit == null) start(viewer, password, created) else "not_allowed"
+        }
+
+    suspend fun receiveTerminal(frame: StartExchange, handle: suspend (String, String, Long, SessionEdit?) -> String) {
         if (frame.emulator != emulator) return
         val viewer = frame.viewerDeviceId
         val id = frame.requestId
@@ -116,28 +123,33 @@ internal class SecureStarts(
         val bytes = frame.bytes() ?: return
         when (frame.kind) {
             "offer" -> {
-                val session = session(self, viewer, id) ?: return
-                val answer = session.answer(bytes) ?: return
-                challenges[viewer] = Challenge(id, session, System.nanoTime())
+                // Legacy hosts require a 96-byte offer. The distinct signed purpose
+                // also prevents a relay from stripping the marker to start a shell.
+                val management = !emulator && bytes.size == 97 && bytes.first() == MANAGEMENT[0]
+                val session = session(self, viewer, id, management) ?: return
+                val answer = session.answer(if (management) bytes.copyOfRange(1, bytes.size) else bytes) ?: return
+                challenges[viewer] = Challenge(id, session, System.nanoTime(), management)
                 transmit(self, viewer, id, "answer", answer)
             }
             "request" -> {
                 val challenge = challenges[viewer]?.takeIf { it.id == id } ?: return
                 challenges.remove(viewer)
-                if (System.nanoTime() - challenge.created !in 0L..START_WINDOW_NANOS || bytes.size != 1042) return
+                val size = if (challenge.management) MANAGEMENT_SIZE else 1026
+                if (System.nanoTime() - challenge.created !in 0L..START_WINDOW_NANOS || bytes.size != size + 16) return
                 val session = challenge.session
                 val block = crypto.open(session.toSource, 0, REQUEST, bytes) ?: return
-                val password = try {
+                val payload = try {
                     val length = ByteBuffer.wrap(block).short.toInt()
-                    if (length !in 0..1024) return
+                    if (length !in 0..(size - 2)) return
                     block.decodeToString(2, 2 + length, throwOnInvalidSequence = true)
                 } catch (_: CharacterCodingException) {
                     return
                 } finally {
                     block.fill(0)
                 }
+                val (edit, password) = if (challenge.management) SessionEdit.decode(payload) ?: return else null to payload
                 if (!identity.active() || password.length > 256) return
-                val result = start(viewer, password, challenge.created)
+                val result = handle(viewer, password, challenge.created, edit)
                 transmit(self, viewer, id, "result", crypto.seal(session.toViewer, 0, RESULT, result.encodeToByteArray()))
             }
         }
@@ -145,7 +157,30 @@ internal class SecureStarts(
 
     companion object {
         const val START_WINDOW_NANOS = 10_000_000_000L
+        private val MANAGEMENT = byteArrayOf(1)
+        private const val MANAGEMENT_SIZE = 1282
         private val REQUEST = "start-request".encodeToByteArray()
         private val RESULT = "start-result".encodeToByteArray()
+    }
+}
+
+// Fields stay inside the encrypted record. A password may contain newlines.
+internal class SessionEdit(val id: String, val title: String?) {
+    fun encode(password: String): String = (if (title == null) "close" else "rename") + "\n$id\n${title.orEmpty()}\n$password"
+
+    companion object {
+        fun decode(payload: String): Pair<SessionEdit, String>? {
+            val fields = payload.split('\n', limit = 4)
+            if (fields.size != 4) return null
+            val (operation, id, title, password) = fields
+            if (id.length != 36 || runCatching { UUID.fromString(id).toString() }.getOrNull() != id) return null
+            when (operation) {
+                "close" -> if (title.isNotEmpty()) return null
+                "rename" -> if (title.length !in 1..app.ultima.domain.TERMINAL_TITLE_LIMIT || title.isBlank() ||
+                    title != title.trim() || title.any { it.isISOControl() || it == '\u2028' || it == '\u2029' }) return null
+                else -> return null
+            }
+            return SessionEdit(id, title.ifEmpty { null }) to password
+        }
     }
 }

@@ -254,4 +254,41 @@ class SecureRelayTest {
             assertTrue(replies.tryReceive().isFailure)
         }
     }
+
+    @Test
+    fun terminalEditsAreSeparateFromStartsAndCannotReplay() = runBlocking {
+        withTimeout(5_000) {
+            val requests = Channel<StartExchange>(4)
+            val replies = Channel<StartExchange>(4)
+            val client = SecureStarts(one.account, one.identity(host)) { requests.trySend(it) }
+            val server = SecureStarts(host.account, host.identity(one)) { replies.trySend(it) }
+            val id = UUID.randomUUID().toString()
+            for (name in listOf("Build / тест", null)) {
+                val result = async { client.request(host.id, "phrase\n2", SessionEdit(id, name)) }
+                val offer = requests.receive()
+                val raw = java.util.Base64.getDecoder().decode(offer.data)
+                assertEquals(97, raw.size)
+                val stripped = java.util.Base64.getEncoder().encodeToString(raw.copyOfRange(1, raw.size))
+                server.receive(offer.copy(data = stripped)) { _, _, _ -> fail("Started a shell") }
+                assertTrue(replies.tryReceive().isFailure)
+                server.receive(offer) { _, _, _ -> fail("Unexpected request") }
+                client.reply(replies.receive())
+                val request = requests.receive()
+                server.receiveTerminal(request) { sender, password, _, operation ->
+                    assertEquals(one.id, sender)
+                    assertEquals("phrase\n2", password)
+                    assertEquals(id, assertNotNull(operation).id)
+                    assertEquals(name, operation.title)
+                    "ok/$id"
+                }
+                client.reply(replies.receive())
+                assertEquals(id, result.await())
+                server.receiveTerminal(request) { _, _, _, _ -> fail("Replay") }
+            }
+            assertNull(SessionEdit.decode("rename\n$id\n  \n"))
+            assertNull(SessionEdit.decode("close\n$id\ntitle\n"))
+            assertNull(SessionEdit.decode("close\nother\n\n"))
+        }
+        Unit
+    }
 }

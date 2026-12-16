@@ -450,7 +450,7 @@ private fun TerminalPermissions(terminals: TerminalsState, onTerminals: (Termina
             {
                 SettingsRow(
                     "Let my devices start terminals on this computer",
-                    "Confirmed devices can open a shell and type commands while this app is connected. Requires both switches above.",
+                    "Confirmed devices can open a shell and type commands. They can also rename or end a terminal while viewing it with typing allowed. Requires both switches above.",
                     lead = { SettingsTile(WorkspaceDestination.TERMINALS, Color(0xFF71829D)) },
                 ) {
                     Switch(

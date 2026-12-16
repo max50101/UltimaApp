@@ -319,15 +319,25 @@ class DesktopTerminalSharing(
             val policy = startPolicy ?: return
             if (!access.enabled) return
             if (gate.withLock { devices.none { it.id == frame.viewerDeviceId && !it.revoked } }) return
-            channel.receive(frame) { viewer, password, created ->
+            channel.receiveTerminal(frame) { viewer, password, created, edit ->
                 val at = System.nanoTime()
                 val previous = lastStart[viewer]
-                if (previous != null && at - previous < 5_000_000_000L) return@receive "busy"
+                if (previous != null && at - previous < 5_000_000_000L) return@receiveTerminal "busy"
                 lastStart[viewer] = at
                 try {
+                    fun current() = startPolicy === policy && System.nanoTime() - created in 0L..SecureStarts.START_WINDOW_NANOS
                     if (!access.verify(password)) "not_allowed"
-                    else startHere(viewer, identity) {
-                        startPolicy === policy && System.nanoTime() - created in 0L..SecureStarts.START_WINDOW_NANOS
+                    else if (edit == null) startHere(viewer, identity, ::current)
+                    else gate.withLock editLock@{
+                        val share = shares[edit.id]
+                        if (!current() || !identity.active() || streamIdentity !== identity || viewer !in identity.peers ||
+                            devices.none { it.id == viewer && !it.revoked } || share == null || !share.typing ||
+                            viewer !in share.recipients || viewer !in share.viewers ||
+                            host.sessions.value.none { it.id == edit.id && it.running }
+                        ) return@editLock "not_allowed"
+                        currentCoroutineContext().ensureActive()
+                        if (edit.title == null) host.close(edit.id) else host.rename(edit.id, edit.title)
+                        "ok/${edit.id}"
                     }
                 } catch (cancelled: CancellationException) {
                     throw cancelled
