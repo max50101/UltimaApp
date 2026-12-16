@@ -153,11 +153,21 @@ static void input(NSString *line) {
         NSDictionary *keys = @{@0xff0d:@36, @0xff08:@51, @0xff1b:@53, @0xff51:@123,
                                @0xff52:@126, @0xff53:@124, @0xff54:@125};
         NSNumber *key = keys[@(code)];
-        if (!key && (code < 32 || code > 126)) return;
+        UniChar characters[2];
+        size_t length = 1;
+        if (!key) {
+            if (code >= 0x010000a0 && code <= 0x0110ffff) code &= 0xffffff;
+            else if (code < 32 || code > 126) return;
+            if ((code >= 0xd800 && code <= 0xdfff) || code == 0x2028 || code == 0x2029) return;
+            if (code <= 0xffff) characters[0] = (UniChar)code;
+            else {
+                CFStringGetSurrogatePairForLongCharacter(code, characters);
+                length = 2;
+            }
+        }
         for (int down = 1; down >= 0; --down) {
             CGEventRef event = CGEventCreateKeyboardEvent(NULL, key.unsignedShortValue, down);
-            UniChar ch = code;
-            if (event && !key) CGEventKeyboardSetUnicodeString(event, 1, &ch);
+            if (event && !key) CGEventKeyboardSetUnicodeString(event, length, characters);
             post(event);
         }
         return;

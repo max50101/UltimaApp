@@ -92,6 +92,12 @@ class DesktopApplications internal constructor(private val launcher: suspend (Li
     }
 }
 
+// Keep the helper pipe line-oriented. X11 Unicode keysyms keep text separate
+// from function keys such as Return (0xff0d) even for full-width characters.
+internal fun windowTextKeys(text: String): String = text.codePoints().toArray().asSequence()
+    .filter { it in 32..126 || (it in 160..0x10ffff && it !in 0xd800..0xdfff && it !in 0x2028..0x2029) }
+    .joinToString("\n") { "key ${if (it < 128) it else 0x01000000 or it}" }
+
 private class WindowIo(private val control: Boolean) : DeviceScreenIo {
     override val frames = emptyFlow<ScreenPicture>()
     private val packets = MutableSharedFlow<ScreenVideoUnit>(extraBufferCapacity = 8)
@@ -103,7 +109,7 @@ private class WindowIo(private val control: Boolean) : DeviceScreenIo {
         val command = when (event) {
             is ScreenInput.Touch -> "${event.phase.name.lowercase()} ${event.x} ${event.y}"
             is ScreenInput.Scroll -> "scroll ${event.x} ${event.y} ${event.right} ${event.down}"
-            is ScreenInput.Text -> event.text.filter { it.code in 32..126 }.map { "key ${it.code}" }.joinToString("\n")
+            is ScreenInput.Text -> windowTextKeys(event.text)
             is ScreenInput.Key -> "key " + when (event.key) {
                 ScreenKey.ENTER -> 0xff0d
                 ScreenKey.DELETE -> 0xff08

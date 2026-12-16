@@ -8,6 +8,15 @@ import kotlinx.coroutines.flow.*
 
 class DesktopApplicationsTest {
     @Test
+    fun unicodeTextCannotBecomeHelperCommandsOrSpecialKeys() {
+        val text = "Привет, Ёж! ё🙂－"
+        val expected = text.codePoints().toArray().map { if (it < 128) it else it + 0x01000000 }
+        assertEquals(expected, windowTextKeys(text).lines().map { it.removePrefix("key ").toInt() })
+        assertEquals("key 65\nkey 66", windowTextKeys("A\n\r\u0000\u001b\u007f\u0085\u2028\uD800B"))
+        assertEquals("", windowTextKeys("\n\r"))
+    }
+
+    @Test
     fun macHelperIsPackagedAndCompilesOnMac() = runBlocking {
         assertNotNull(DesktopApplications::class.java.getResource("application_window.m"))
         if (System.getProperty("os.name").startsWith("Mac") && DesktopApplications.available() != null)

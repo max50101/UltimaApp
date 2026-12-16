@@ -6,18 +6,30 @@ import Foundation
 struct ViewerRecovery {
     private var failures = 0
 
+    static func transient(_ error: Error) -> Bool {
+        guard let network = error as? URLError else { return false }
+        switch network.code {
+        case .networkConnectionLost, .notConnectedToInternet, .timedOut,
+             .cannotConnectToHost, .cannotFindHost, .dnsLookupFailed: return true
+        default: return false
+        }
+    }
+
+    static func message(_ error: URLError) -> String {
+        switch error.code {
+        case .notConnectedToInternet: return "Offline. Reconnect to Wi-Fi or cellular data."
+        case .cannotFindHost, .dnsLookupFailed: return "Can’t find the server. Check its address and your network."
+        case .cannotConnectToHost, .timedOut: return "Server unavailable. Check that Ultima is running and reachable."
+        case .secureConnectionFailed, .serverCertificateUntrusted, .serverCertificateHasBadDate,
+             .serverCertificateHasUnknownRoot, .serverCertificateNotYetValid:
+            return "Server verification failed. Check the certificate and the date on this iPhone."
+        default: return "Connection lost. Check the server and your network."
+        }
+    }
+
     mutating func nextDelay(for error: Error, operationPending: Bool) -> Duration? {
         guard !operationPending, failures < 3 else { return nil }
-        switch error {
-        case StreamError.timeout: break
-        case let network as URLError:
-            switch network.code {
-            case .networkConnectionLost, .notConnectedToInternet, .timedOut,
-                 .cannotConnectToHost, .cannotFindHost, .dnsLookupFailed: break
-            default: return nil
-            }
-        default: return nil
-        }
+        guard Self.transient(error) || error as? StreamError == .timeout else { return nil }
         defer { failures += 1 }
         return [.seconds(1), .seconds(3), .seconds(7)][failures]
     }
@@ -210,6 +222,11 @@ struct TerminalChannel {
 
 // Control bytes come only from explicit key actions.
 enum TerminalInput {
+    static func direct(_ key: String) -> Data? {
+        if key == "\n" || key == "\r" { return Data([13]) }
+        return text(key, enter: false)
+    }
+
     static func text(_ draft: String, enter: Bool) -> Data? {
         let count = draft.utf8.count + (enter ? 1 : 0)
         guard (1...4096).contains(count),

@@ -188,12 +188,21 @@ class Window:
         kind, *args = line.split()
         if kind == "key":
             symbol = int(args[0])
+            # Russian is often in a second XKB group. Carry the group on
+            # this window's events only, without switching the user's layout.
+            if 0x010000a0 <= symbol <= 0x0110ffff:
+                symbol = Gdk.unicode_to_keyval(symbol & 0xffffff)
             code = keycode(self.display, symbol)
-            for level in (0, 1):
-                if code and keysym(self.display, code, 0, level) == symbol:
-                    self.send(2, code, level)
-                    self.send(3, code, level)
-                    break
+            if not code:
+                return
+            for group in range(4):
+                for level in (0, 1):
+                    if keysym(self.display, code, group, level) == symbol:
+                        state = (group << 13) | level
+                        self.send(2, code, state)
+                        self.send(3, code, state)
+                        flush(self.display)
+                        return
         else:
             x, y = [min(n - 1, max(0, int(float(v) * n))) for v, n in zip(args, self.size)]
             if kind == "scroll":

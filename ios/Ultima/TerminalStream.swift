@@ -22,6 +22,8 @@ actor TerminalStream {
     private var sending = false
     private var welcomed = false
     private var receivedDirectory = false
+    private var awaitingPong = false
+    private var waitingForSession = false
     private var socket: URLSessionWebSocketTask?
     private var starter: (grant: TerminalStartGrant, account: Enrollment, peer: PeerKeys)?
     private var emulatorHost: (id: UUID, account: Enrollment, peer: PeerKeys)?
@@ -75,11 +77,23 @@ actor TerminalStream {
         } onCancel: { task.cancel(with: .goingAway, reason: nil) }
     }
 
+    private func pong(_ succeeded: Bool) {
+        if succeeded { awaitingPong = false }
+    }
+
     private func monitor(_ account: Enrollment, peer: PeerKeys, selected: Bool) async throws {
         try await Task.sleep(for: .seconds(15))
+        if waitingForSession { throw StreamError.withdrawn }
         guard receivedDirectory, !selected || channel?.hasPicture == true else { throw StreamError.timeout }
         var waiting = false
         while !Task.isCancelled {
+            // HTTPS verification alone does not detect a stalled WebSocket.
+            guard !awaitingPong, let socket else { throw StreamError.timeout }
+            awaitingPong = true
+            socket.sendPing { [weak self] error in
+                let succeeded = error == nil
+                Task { await self?.pong(succeeded) }
+            }
             if selected, channel?.hasPicture == false {
                 if waiting { throw StreamError.timeout }
                 waiting = true
@@ -301,8 +315,14 @@ actor TerminalStream {
                             channel = nil
                             continue
                         }
+                        // A desktop may re-publish later than the viewer reconnects.
+                        // Keep the initial handshake deadline, without authorizing input.
+                        guard let item = sources.first(where: { $0.id == terminal.id }) else {
+                            if !receivedDirectory { waitingForSession = true; continue }
+                            throw StreamError.withdrawn
+                        }
+                        waitingForSession = false
                         try await update(.sessions(sources, starter?.grant))
-                        guard let item = sources.first(where: { $0.id == terminal.id }) else { throw StreamError.withdrawn }
                         current = .terminal(item)
                     case .app(let app):
                         guard let item = apps.first(where: { $0.id == app.id }) else { throw StreamError.withdrawn }

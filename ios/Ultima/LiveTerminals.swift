@@ -20,14 +20,19 @@ struct LiveTerminals: View {
     @State private var selected: ViewerTarget?
     @State private var apps: [SharedApp] = []
     @State private var player: VideoPlayerView?
+    @State private var pictureSize = CGSize.zero
     @State private var controls: SharedAppControls?
     @State private var sources: [SharedTerminal]?
     @State private var frozen: TerminalScreen?
+    @State private var keyboardOpen = false
+    @State private var appTyping = false
+    @State private var following = true
     @State private var screen: TerminalScreen?
     @State private var stream: TerminalStream?
     @State private var inputEpoch: UUID?
     @State private var failure: String?
     @State private var reconnecting = false
+    @State private var interrupted = false
     @State private var attempt = UUID()
     @State private var starter: TerminalStartGrant?
     @State private var showStart = false
@@ -55,7 +60,10 @@ struct LiveTerminals: View {
     var body: some View {
         NavigationStack {
             Group {
-                if let failure {
+                if workspace.route.offline {
+                    ContentUnavailableView("Waiting for a network", systemImage: "wifi.slash",
+                        description: Text("Ultima will reconnect when Wi-Fi or cellular data returns."))
+                } else if let failure {
                     ContentUnavailableView {
                         Label("Viewer unavailable", systemImage: "lock.trianglebadge.exclamationmark")
                     } description: {
@@ -69,36 +77,44 @@ struct LiveTerminals: View {
                         Button("Reconnect now") { restart() }
                     }
                 } else if let player, phase == .active {
-                    VStack {
-                        HStack {
-                            Label(controls == nil ? "Encrypted · View only" : "Encrypted · Controlling",
-                                  systemImage: "lock.fill").font(.footnote)
-                            Spacer()
-                            if let controls {
-                                Button("Stop control") { setControls(nil) }.disabled(controls.busy || operation != nil)
-                            } else if let stream, let inputEpoch {
-                                Button("Enable control") {
-                                    setControls(SharedAppControls(stream: stream, epoch: inputEpoch))
+                    VStack(spacing: 0) {
+                        if !appTyping {
+                            HStack {
+                                Label(controls == nil ? "Encrypted · View only" : "Encrypted · Controlling",
+                                      systemImage: "lock.fill").font(.footnote)
+                                Spacer()
+                                if let controls {
+                                    Button("Stop control") { setControls(nil) }.disabled(controls.busy || operation != nil)
+                                } else if let stream, let inputEpoch {
+                                    Button("Enable control") {
+                                        setControls(SharedAppControls(stream: stream, epoch: inputEpoch))
+                                    }
                                 }
-                            }
-                        }.padding(.horizontal)
-                        SharedAppDisplay(player: player, controls: operation == nil ? controls : nil).privacySensitive()
+                            }.padding(.horizontal)
+                        }
+                        SharedAppViewer(player: player, picture: pictureSize,
+                                        controls: operation == nil ? controls : nil, typing: appTyping)
+                            .privacySensitive()
                         if operation != nil { ProgressView("Stopping emulator…") }
                         if let emulatorMessage { Text(emulatorMessage).font(.footnote) }
                         if let controls {
                             if controls.failed {
                                 Text("Control interrupted. Check the app before trying again.").font(.caption)
                             } else {
-                                SharedAppToolbar(controls: controls).id(controls.epoch).disabled(operation != nil)
+                                SharedAppToolbar(controls: controls, typing: $appTyping,
+                                                 desktop: selected?.streamID.hasPrefix("app-") == true)
+                                    .id(controls.epoch).disabled(operation != nil)
                             }
                         }
                     }
                 } else if let screen, phase == .active {
                     VStack(spacing: 0) {
                         if management != nil { ProgressView("Updating terminal…") }
-                        TerminalDisplay(screen: screen, writable: inputEpoch != nil, frozen: $frozen)
+                        TerminalDisplay(screen: screen, writable: inputEpoch != nil && management == nil,
+                                        frozen: $frozen, keyboardOpen: $keyboardOpen, following: $following)
                         if management == nil, let stream, let inputEpoch {
-                            TerminalKeyboard(stream: stream, epoch: inputEpoch).id(inputEpoch)
+                            TerminalKeyboard(stream: stream, epoch: inputEpoch, expanded: $keyboardOpen,
+                                             following: $following).id(inputEpoch)
                                 .disabled(frozen != nil)
                         }
                     }
@@ -112,7 +128,11 @@ struct LiveTerminals: View {
                 Button("OK", role: .cancel) {}
             } message: { Text(editError ?? "") }
             .navigationTitle(heading)
-            .toolbar(screen == nil ? .automatic : .hidden, for: .tabBar)
+            .toolbar(keyboardOpen || appTyping ? .hidden : .automatic, for: .navigationBar)
+            .onChange(of: controls?.failed) { if controls?.failed == true { appTyping = false } }
+            .onChange(of: inputEpoch) { keyboardOpen = false }
+            .onChange(of: frozen != nil) { if frozen != nil { keyboardOpen = false } }
+            .toolbar(screen == nil && player == nil ? .automatic : .hidden, for: .tabBar)
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 if selected != nil {
@@ -148,9 +168,10 @@ struct LiveTerminals: View {
             }
         }
         .onDisappear { restart() }
-        .onChange(of: phase) { restart() }
+        .onChange(of: phase) { connectionChanged() }
+        .onChange(of: workspace.route) { connectionChanged() }
         .task(id: attempt) {
-            guard phase == .active else { return }
+            guard phase == .active, !workspace.route.offline, !interrupted else { return }
             await connect(attempt)
         }
     }
@@ -243,6 +264,7 @@ struct LiveTerminals: View {
     }
 
     private func setControls(_ value: SharedAppControls?) {
+        appTyping = false
         confirmStop = false
         controls?.stop()
         controls = value
@@ -255,6 +277,8 @@ struct LiveTerminals: View {
     }
 
     private func resetStart() {
+        keyboardOpen = false
+        following = true
         frozen = nil
         management?.cancel()
         management = nil
@@ -300,7 +324,17 @@ struct LiveTerminals: View {
         }
     }
 
+    private func connectionChanged() {
+        let uncertain = interrupted || management != nil || startTask != nil || operation != nil || controls?.busy == true
+        restart()
+        if uncertain {
+            interrupted = true
+            failure = "Connection interrupted. Check the computer before repeating the action."
+        }
+    }
+
     private func restart() {
+        interrupted = false
         editingTitle = false
         tabName = ""
         resetStart()
@@ -410,8 +444,12 @@ struct LiveTerminals: View {
     private func directory(_ terminals: [SharedTerminal]) -> some View {
         List {
             Section {
-                Label("Paired computer", systemImage: "lock.shield")
-                    .foregroundStyle(.secondary)
+                HStack {
+                    Label("Paired computer", systemImage: "lock.shield").foregroundStyle(.secondary)
+                    Spacer()
+                    Label("Relay connected", systemImage: "checkmark.circle")
+                        .font(.caption).foregroundStyle(.green)
+                }
                 if let starter {
                     if startTask != nil {
                         ProgressView("Starting terminal…")
@@ -522,6 +560,7 @@ struct LiveTerminals: View {
                         updateGrant(epoch)
                         let view = player ?? VideoPlayerView()
                         try view.display(packet)
+                        if pictureSize != view.picture { pictureSize = view.picture }
                         if player == nil { player = view }
                     case .sessions(let list, let grant):
                         if starter != grant {
@@ -571,12 +610,14 @@ struct LiveTerminals: View {
                 }
                 switch error {
                 case is URLError where pending, StreamError.timeout where pending, StreamError.gap where pending:
+                    interrupted = true
                     failure = "Connection interrupted. Check the computer before repeating the action."
                 case StreamError.gap where retries < 2:
                     retries += 1
                     continue
                 case StreamError.unpaired, StreamError.unverified:
-                    failure = "Pair and verify a computer using + on Home first."
+                    failure = computer == nil ? "Pair and verify a computer using + on Home first."
+                        : "Go to Home and verify this computer again before reconnecting."
                 case StreamError.inputRefused:
                     failure = "The computer refused input. Reconnect to check access. No input will be retried."
                 case StreamError.withdrawn:
@@ -587,7 +628,7 @@ struct LiveTerminals: View {
                 case StreamError.timeout, StreamError.gap:
                     failure = "The stream was interrupted. Reconnect for a fresh screen."
                 case let error as PairingError: failure = error.rawValue
-                case is URLError: failure = "Connection lost. Check the server and your network."
+                case let error as URLError: failure = ViewerRecovery.message(error)
                 default: failure = "Unable to verify the encrypted stream."
                 }
                 return
@@ -596,14 +637,158 @@ struct LiveTerminals: View {
     }
 }
 
+private struct SharedAppViewer: View {
+    let player: VideoPlayerView
+    let picture: CGSize
+    let controls: SharedAppControls?
+    let typing: Bool
+    @State private var moving = false
+    @State private var holding = false
+    @State private var size = CGSize.zero
+    @State private var zoom: CGFloat = 1
+    @State private var pan = CGSize.zero
+    @GestureState private var gestureRegion: SharedAppViewport?
+
+    var body: some View {
+        VStack(spacing: 0) {
+            let local = moving || controls == nil
+            let viewport = gestureRegion ?? region(size)
+            ZStack {
+                Color.black
+                SharedAppDisplay(player: player, controls: local ? nil : controls,
+                                 viewport: viewport, size: size, pan: $pan, holding: $holding)
+                    .frame(width: viewport.frame.width, height: viewport.frame.height)
+                    .position(x: viewport.frame.midX, y: viewport.frame.midY)
+                    .allowsHitTesting(!local)
+                if local {
+                    Color.clear.contentShape(Rectangle())
+                        .gesture(navigation)
+                }
+            }
+            .clipped()
+            .contentShape(Rectangle())
+            .onGeometryChange(for: CGSize.self) { $0.size } action: { newSize in
+                size = newSize
+                apply(region(newSize))
+            }
+            if !typing {
+                HStack(spacing: 12) {
+                    Button("Zoom out", systemImage: "minus.magnifyingglass") {
+                        apply(region(size, factor: 1 / 1.5))
+                    }.disabled(zoom <= 1)
+                    Text(viewport.scale, format: .percent.precision(.fractionLength(0)))
+                        .monospacedDigit().frame(minWidth: 48)
+                    Button("Zoom in", systemImage: "plus.magnifyingglass") {
+                        apply(region(size, factor: 1.5))
+                    }.disabled(zoom >= SharedAppViewport.maximum)
+                    Button("Fit") { apply(SharedAppViewport(picture: picture, size: size)) }
+                        .disabled(zoom <= 1)
+                    if controls != nil {
+                        Button(holding ? "Panning" : moving ? "Done" : "Pan") { moving.toggle() }
+                            .accessibilityHint("When zoomed in, you can also hold and drag the image.")
+                    }
+                }
+                .disabled(holding || controls?.touching == true)
+                .labelStyle(.iconOnly).buttonStyle(.bordered).controlSize(.small)
+                .frame(maxWidth: .infinity, minHeight: 44).background(.bar)
+            }
+        }
+        .sensoryFeedback(.impact(weight: .light), trigger: holding) { _, active in active }
+        .onChange(of: controls?.epoch) { moving = false; holding = false }
+        .onChange(of: typing) { moving = false }
+        .onChange(of: picture) { pan = .zero }
+    }
+
+    private var navigation: some Gesture {
+        MagnifyGesture().simultaneously(with: DragGesture())
+            .updating($gestureRegion) { value, state, _ in
+                state = navigationRegion(value.first, value.second)
+            }
+            .onEnded { apply(navigationRegion($0.first, $0.second)) }
+    }
+
+    private func navigationRegion(_ pinch: MagnifyGesture.Value?, _ drag: DragGesture.Value?) -> SharedAppViewport {
+        guard let pinch else { return region(size, translation: drag?.translation ?? .zero) }
+        let factor = min(SharedAppViewport.maximum, max(1, zoom * pinch.magnification)) / zoom
+        // Keep the content beneath the pinch center in place.
+        let shift = CGSize(width: (pinch.startAnchor.x - 0.5) * size.width * (1 - factor),
+                           height: (pinch.startAnchor.y - 0.5) * size.height * (1 - factor))
+        return region(size, factor: factor, translation: shift)
+    }
+
+    private func region(_ size: CGSize, factor: CGFloat = 1, translation: CGSize = .zero) -> SharedAppViewport {
+        let scale = min(SharedAppViewport.maximum, max(1, zoom * factor))
+        return SharedAppViewport(picture: picture, size: size, zoom: scale,
+            pan: CGSize(width: pan.width * scale / zoom + translation.width,
+                        height: pan.height * scale / zoom + translation.height))
+    }
+
+    private func apply(_ viewport: SharedAppViewport) {
+        zoom = viewport.scale
+        pan = viewport.offset
+    }
+}
+
 private struct SharedAppDisplay: UIViewRepresentable {
     let player: VideoPlayerView
     let controls: SharedAppControls?
-    func makeUIView(context: Context) -> VideoPlayerView { player }
+    let viewport: SharedAppViewport
+    let size: CGSize
+    @Binding var pan: CGSize
+    @Binding var holding: Bool
+
+    func makeCoordinator() -> Coordinator { Coordinator(self) }
+
+    func makeUIView(context: Context) -> VideoPlayerView {
+        player.addGestureRecognizer(context.coordinator.hold)
+        return player
+    }
+
     func updateUIView(_ uiView: VideoPlayerView, context: Context) {
         uiView.controls = controls
+        context.coordinator.display = self
+        context.coordinator.hold.isEnabled = controls != nil && viewport.scale > 1
     }
-    static func dismantleUIView(_ uiView: VideoPlayerView, coordinator: ()) {
+
+    @MainActor
+    final class Coordinator: NSObject {
+        var display: SharedAppDisplay
+        private var start = CGPoint.zero
+        private var initial = CGSize.zero
+        lazy var hold: UILongPressGestureRecognizer = {
+            let gesture = UILongPressGestureRecognizer(target: self, action: #selector(handleHold))
+            gesture.minimumPressDuration = 0.20
+            gesture.allowableMovement = 9
+            // UIKit releases taps and swipes to the player when the hold fails.
+            // A successful hold must never send even a touch-down to the remote app.
+            gesture.delaysTouchesBegan = true
+            return gesture
+        }()
+
+        init(_ display: SharedAppDisplay) { self.display = display }
+
+        @objc private func handleHold(_ gesture: UILongPressGestureRecognizer) {
+            // The player moves under the finger, so measure in fixed window coordinates.
+            let location = gesture.location(in: nil)
+            switch gesture.state {
+            case .began:
+                start = location
+                initial = display.viewport.offset
+                display.holding = true
+            case .changed, .ended:
+                let offset = CGSize(width: initial.width + location.x - start.x,
+                                    height: initial.height + location.y - start.y)
+                display.pan = SharedAppViewport(picture: display.player.picture, size: display.size,
+                                                zoom: display.viewport.scale, pan: offset).offset
+                if gesture.state == .ended { display.holding = false }
+            default:
+                display.holding = false
+            }
+        }
+    }
+
+    static func dismantleUIView(_ uiView: VideoPlayerView, coordinator: Coordinator) {
+        uiView.removeGestureRecognizer(coordinator.hold)
         uiView.displayLayer.sampleBufferRenderer.flush(removingDisplayedImage: true)
     }
 }
@@ -617,7 +802,7 @@ private final class VideoPlayerView: UIView {
             if oldValue !== controls { point = nil }
         }
     }
-    private var picture = CGSize.zero
+    private(set) var picture = CGSize.zero
     private var point: CGPoint?
     private var startBounds = CGRect.zero
 

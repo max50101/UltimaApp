@@ -103,3 +103,28 @@ extension SharedAppVideo {
                        y: min(1, max(0, (point.y - rect.minY) / rect.height)))
     }
 }
+
+// Keep the visible region inside the picture, centering any axis that still fits.
+struct SharedAppViewport {
+    static let maximum: CGFloat = 5
+    let scale: CGFloat
+    let offset: CGSize
+    let frame: CGRect
+
+    init(picture: CGSize, size: CGSize, zoom: CGFloat = 1, pan: CGSize = .zero) {
+        scale = min(Self.maximum, max(1, zoom))
+        guard picture.width > 0, picture.height > 0, size.width > 0, size.height > 0 else {
+            offset = .zero
+            frame = .zero
+            return
+        }
+        let fit = AVMakeRect(aspectRatio: picture, insideRect: CGRect(origin: .zero, size: size))
+        let width = fit.width * scale
+        let height = fit.height * scale
+        let x = max(0, (width - size.width) / 2)
+        let y = max(0, (height - size.height) / 2)
+        offset = CGSize(width: min(x, max(-x, pan.width)), height: min(y, max(-y, pan.height)))
+        frame = CGRect(x: (size.width - width) / 2 + offset.width,
+                       y: (size.height - height) / 2 + offset.height, width: width, height: height)
+    }
+}

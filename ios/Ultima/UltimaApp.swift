@@ -1,4 +1,5 @@
 import SwiftUI
+import Network
 
 enum Computer: CaseIterable, Identifiable {
     case workstation, laptop
@@ -67,6 +68,21 @@ final class Workspace {
         case failed(String)
     }
 
+    private(set) var route = NetworkRoute.checking
+    private(set) var directoryWarning: String?
+
+    func monitorNetwork() async {
+        let monitor = NWPathMonitor()
+        let (paths, updates) = AsyncStream<NetworkRoute>.makeStream(bufferingPolicy: .bufferingNewest(1))
+        monitor.pathUpdateHandler = { path in updates.yield(NetworkRoute(path)) }
+        monitor.start(queue: DispatchQueue(label: "app.ultima.network"))
+        defer { monitor.cancel(); updates.finish() }
+        for await path in paths {
+            guard !Task.isCancelled else { return }
+            if route != path { route = path }
+        }
+    }
+
     private let client = PairingClient()
     private var generation = UUID()
     private(set) var status = Status.loading
@@ -74,6 +90,7 @@ final class Workspace {
 
     func invalidate() {
         generation = UUID()
+        directoryWarning = nil
         status = .loading
     }
 
@@ -81,12 +98,16 @@ final class Workspace {
         let request = UUID()
         generation = request
         let result: Status
+        var temporary = false
         do {
             if let enrollment = try await client.load() {
                 result = .connected(try await client.devices(for: enrollment))
             } else {
                 result = .demo
             }
+        } catch let error as URLError {
+            temporary = ViewerRecovery.transient(error)
+            result = .failed(ViewerRecovery.message(error))
         } catch let error as PairingError {
             result = .failed(error.rawValue)
         } catch DeviceDirectory.DirectoryError.revoked {
@@ -95,17 +116,23 @@ final class Workspace {
             result = .failed("Could not refresh devices. Check the server and your network.")
         }
         guard !Task.isCancelled, generation == request else { return }
-        if case .connected(let directory) = result,
-           case .connected(let previous) = status,
-           previous.local.id == directory.local.id,
-           previous.verified?.id == directory.verified?.id {
-            status = result
+        if temporary, case .connected = status, case .failed(let reason) = result {
+            // Keep the selected host through a transient directory outage.
+            // TerminalStream independently checks the credential and pinned keys.
+            directoryWarning = reason
+            return
+        }
+        directoryWarning = nil
+        if case .connected(let directory) = result, case .connected(let previous) = status,
+           previous.local.id == directory.local.id {
+            history.retainVerified(directory.verifiedIDs)
+            if let computerID, !directory.verifiedIDs.contains(computerID) { requested = nil }
         } else {
             computerID = nil
             history = TerminalHistory()
             requested = nil
-            status = result
         }
+        status = result
     }
 }
 
@@ -194,13 +221,16 @@ private struct WorkspaceTabs: View {
                 Task { await workspace.refresh() }
             }
         }
-        .task(id: phase == .active && !workspace.pairing) {
-            guard phase == .active, !workspace.pairing else { return }
+        .task { await workspace.monitorNetwork() }
+        .task(id: phase == .active && !workspace.pairing ? workspace.route : nil) {
+            guard phase == .active, !workspace.pairing, workspace.route != .checking else { return }
             await workspace.refresh()
             while !Task.isCancelled {
                 do { try await Task.sleep(for: .seconds(15)) } catch { return }
                 if case .demo = workspace.status { return }
-                if workspace.tab != .remote { await workspace.refresh() }
+                if workspace.route.offline { continue }
+                if workspace.tab == .remote, case .connected = workspace.status { continue }
+                await workspace.refresh()
             }
         }
     }

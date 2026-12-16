@@ -62,52 +62,113 @@ final class SharedAppControls {
 
 struct SharedAppToolbar: View {
     let controls: SharedAppControls
+    @Binding var typing: Bool
+    let desktop: Bool
     @State private var draft = ""
-    @State private var typing = false
+    @State private var direct = false
+    @State private var warning: String?
     @FocusState private var focused: Bool
 
     var body: some View {
-        VStack(spacing: 6) {
-            HStack {
-                key(.back, "Android back", "chevron.backward")
-                key(.home, "Android home", "circle")
-                key(.recents, "Recent apps", "square.on.square")
-                Spacer()
-                Button(typing ? "Hide keyboard" : "Show keyboard",
-                       systemImage: typing ? "keyboard.chevron.compact.down" : "keyboard") {
-                    typing.toggle()
-                    if !typing { draft = "" }
+        VStack(spacing: 0) {
+            if typing, let warning {
+                Text(warning).font(.caption).foregroundStyle(.secondary)
+            }
+            HStack(spacing: 6) {
+                if !typing {
+                    if !desktop {
+                        key(.back, "Android back", "chevron.backward")
+                        key(.home, "Android home", "circle")
+                        key(.recents, "Recent apps", "square.on.square")
+                    }
+                    Button {
+                        typing = true
+                    } label: {
+                        Label(draft.isEmpty ? "Show keyboard" : "Resume draft", systemImage: "keyboard")
+                            .frame(maxWidth: .infinity, minHeight: 40)
+                    }
+                } else {
+                    Menu {
+                        Button(direct ? "Draft text" : "Type directly",
+                               systemImage: direct ? "square.and.pencil" : "keyboard") {
+                            direct.toggle()
+                            warning = nil
+                        }.disabled(!draft.isEmpty)
+                        key(.delete, "Backspace", "delete.left")
+                        key(.left, "Left", "arrow.left")
+                        key(.right, "Right", "arrow.right")
+                        key(.back, desktop ? "Escape" : "Android back", "escape")
+                    } label: {
+                        Image(systemName: "ellipsis.circle").frame(width: 36, height: 44)
+                    }.accessibilityLabel("Keyboard options")
+                    if direct {
+                        DirectKeyboard(input: typeKey).frame(width: 1, height: 1)
+                        Text("Direct typing").font(.subheadline).frame(maxWidth: .infinity, alignment: .leading)
+                        key(.delete, "Backspace", "delete.left")
+                    } else {
+                        TextField("Text for shared app", text: $draft, axis: .vertical)
+                            .lineLimit(1...3).textFieldStyle(.roundedBorder)
+                            .focused($focused)
+                            .onAppear { focused = true }
+                            .onChange(of: draft) { warning = nil }
+                    }
+                    if draft.isEmpty {
+                        key(.enter, "Enter", "return")
+                    } else {
+                        Button("Insert") { insert() }
+                            .disabled(draft.utf16.count > 500)
+                    }
+                    Button("Hide keyboard", systemImage: "keyboard.chevron.compact.down") {
+                        typing = false
+                    }.labelStyle(.iconOnly).frame(width: 40, height: 44)
                 }
             }
-            if typing {
-                HStack {
-                    TextField("Text for shared app", text: $draft)
-                        .textFieldStyle(.roundedBorder).autocorrectionDisabled()
-                        .textInputAutocapitalization(.never).focused($focused)
-                        .onSubmit { sendText() }
-                    Button("Send text", systemImage: "paperplane", action: sendText)
-                        .disabled(draft.isEmpty || draft.utf16.count > 500)
-                    key(.delete, "Backspace", "delete.left")
-                    key(.enter, "Enter", "return")
-                }
-                if draft.utf16.count > 500 {
-                    Text("Shorten the message to 500 UTF-16 units.").font(.caption)
-                }
+            .simultaneousGesture(DragGesture(minimumDistance: 24).onEnded {
+                if $0.translation.height > 32 { typing = false }
+            })
+            if typing && draft.utf16.count > 500 {
+                Text("Shorten the message to 500 UTF-16 units.").font(.caption)
             }
         }
-        .onChange(of: typing) { focused = typing }
-        .labelStyle(.iconOnly).buttonStyle(.bordered)
-        .padding(.horizontal).padding(.bottom, 4)
+        .padding(.horizontal, 8).padding(.vertical, 3).background(.bar)
         .privacySensitive()
     }
 
     private func key(_ key: ScreenInput.Key, _ name: String, _ symbol: String) -> some View {
         Button(name, systemImage: symbol) { controls.send(.key(key)) }
+            .labelStyle(.iconOnly).frame(minWidth: 36, minHeight: 40)
     }
 
-    private func sendText() {
+    private func insert() {
         guard (1...500).contains(draft.utf16.count) else { return }
+        guard accepts(draft) else { return }
         controls.send(.text(draft))
         draft = ""
+        focused = true
+    }
+
+    private func accepts(_ text: String) -> Bool {
+        guard !text.unicodeScalars.contains(where: CharacterSet.controlCharacters.union(.newlines).contains) else {
+            warning = "Insert one line at a time. Use Enter separately."
+            return false
+        }
+        guard desktop || text.utf8.allSatisfy({ $0 < 128 }) else {
+            warning = "The Android emulator only accepts ASCII. Use its on-screen keyboard for other languages."
+            return false
+        }
+        return true
+    }
+
+    private func typeKey(_ text: String?) {
+        guard typing, direct else { return }
+        guard let text else { controls.send(.key(.delete)); return }
+        warning = nil
+        if text == "\n" || text == "\r" {
+            controls.send(.key(.enter))
+        } else if (1...500).contains(text.utf16.count) {
+            if accepts(text) { controls.send(.text(text)) }
+        } else {
+            warning = "Use Draft text to review the input."
+        }
     }
 }

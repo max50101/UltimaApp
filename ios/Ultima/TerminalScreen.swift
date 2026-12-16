@@ -16,7 +16,7 @@ struct TerminalScreen {
     private(set) var x = 0
     private(set) var y = 0
     private(set) var cursor = true
-    private var width: Int
+    private(set) var width: Int
     private var foreground: Int?
     private var escape = ""
     private var ignoring = false

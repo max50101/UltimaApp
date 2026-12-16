@@ -92,6 +92,10 @@ final class TerminalTests: XCTestCase {
     }
 
     func testViewerRecovery() {
+        XCTAssertTrue(NetworkRoute.offline.offline)
+        XCTAssertNotEqual(NetworkRoute.available([3]), NetworkRoute.available([7]))
+        XCTAssertTrue(ViewerRecovery.transient(URLError(.notConnectedToInternet)))
+        XCTAssertFalse(ViewerRecovery.transient(URLError(.secureConnectionFailed)))
         var recovery = ViewerRecovery()
         let loss = URLError(.networkConnectionLost)
         XCTAssertNil(recovery.nextDelay(for: loss, operationPending: true))
@@ -244,6 +248,16 @@ final class TerminalTests: XCTestCase {
         XCTAssertEqual(try CMSampleBufferGetTotalSampleSize(video.sample(delta, keyFrame: false)), 6)
     }
 
+    func testDirectInput() {
+        XCTAssertEqual(TerminalInput.direct("ё"), Data("ё".utf8))
+        XCTAssertEqual(TerminalInput.direct("\n"), Data([13]))
+        XCTAssertEqual(TerminalInput.direct("\r"), Data([13]))
+        XCTAssertEqual(TerminalInput.direct("abc"), Data("abc".utf8))
+        for key in ["", "\u{7f}", "\u{1b}", "one\ntwo", "cmd\r", String(repeating: "a", count: 4097)] {
+            XCTAssertNil(TerminalInput.direct(key))
+        }
+    }
+
     func testInputTextAndEnter() {
         XCTAssertNil(TerminalInput.text("", enter: false))
         XCTAssertEqual(TerminalInput.text("", enter: true), Data([13]))
@@ -254,6 +268,21 @@ final class TerminalTests: XCTestCase {
         let limit = String(repeating: "é", count: 2048)
         XCTAssertEqual(TerminalInput.text(limit, enter: false)?.count, 4096)
         XCTAssertNil(TerminalInput.text(limit, enter: true))
+    }
+
+    func testSharedAppZoomAndPan() {
+        let size = CGSize(width: 400, height: 400)
+        let picture = CGSize(width: 100, height: 200)
+        let far = CGSize(width: 900, height: -900)
+        let fit = SharedAppViewport(picture: picture, size: size, zoom: 0.5, pan: far)
+        XCTAssertEqual(fit.frame, CGRect(x: 100, y: 0, width: 200, height: 400))
+        let zoom = SharedAppViewport(picture: picture, size: size, zoom: 3, pan: far)
+        XCTAssertEqual(zoom.frame, CGRect(x: 0, y: -800, width: 600, height: 1200))
+        let local = CGPoint(x: 300 - zoom.frame.minX, y: 100 - zoom.frame.minY)
+        XCTAssertEqual(SharedAppVideo.position(local, in: CGRect(origin: .zero, size: zoom.frame.size),
+            picture: picture, starting: true), CGPoint(x: 0.5, y: 0.75))
+        XCTAssertEqual(SharedAppViewport(picture: picture, size: size, zoom: 10).scale, 5)
+        XCTAssertEqual(SharedAppViewport(picture: picture, size: .zero).frame, .zero)
     }
 
     func testSharedAppCoordinatesAndText() throws {
@@ -353,6 +382,12 @@ final class TerminalTests: XCTestCase {
             XCTAssertEqual(input["phase"] as? String, "down")
             XCTAssertEqual(input["screenId"] as? String, "t1")
             XCTAssertEqual(input["x"] as? Double, 0.3)
+            let message = "Привет, Ёж! Как дела? 🙂"
+            let text = try channel.control(.text(message), epoch: grant)
+            let decrypted = try reader.open(XCTUnwrap(text.data), counter: 1, aad: Data("event".utf8))
+            let event = try XCTUnwrap(JSONSerialization.jsonObject(with: decrypted) as? [String: Any])
+            XCTAssertEqual(event["kind"] as? String, "text")
+            XCTAssertEqual(event["text"] as? String, message)
             var interrupted = channel
             var delta = Data([1, 0]) + Data(count: 7) + Data([2, UInt8(computer.utf8.count)])
             delta.append(Data(computer.utf8))
@@ -368,7 +403,7 @@ final class TerminalTests: XCTestCase {
             channel.permission(true)
             XCTAssertThrowsError(try channel.control(.text("stale"), epoch: grant))
             let fresh = try XCTUnwrap(channel.inputEpoch)
-            XCTAssertEqual(try channel.control(.key(.home), epoch: fresh).counter, 2)
+            XCTAssertEqual(try channel.control(.key(.home), epoch: fresh).counter, 3)
             let rotated = try seal(Data(repeating: 6, count: 32), keys.suffix(32), Data("key".utf8), counter: 1)
             reply.data = Data(repeating: 0, count: 7) + Data([1]) + rotated
             _ = try channel.receiveExchange(reply)
@@ -423,6 +458,11 @@ final class TerminalTests: XCTestCase {
         XCTAssertEqual(history.tabs, [otherSession, original])
         history.reconcile([], computer: UUID())
         XCTAssertEqual(history.tabs.count, 2)
+        var afterRefresh = history
+        afterRefresh.retainVerified([host])
+        XCTAssertEqual(afterRefresh.last, original)
+        afterRefresh.retainVerified([UUID()])
+        XCTAssertTrue(afterRefresh.tabs.isEmpty)
         history.withdrawn(otherSession)
         XCTAssertEqual(history.last, original)
         let renamed = terminal(host, "one", "Updated")
@@ -464,8 +504,13 @@ final class TerminalTests: XCTestCase {
             XCTAssertTrue(app.buttons["localDevice"].waitForExistence(timeout: 18))
             XCTAssertFalse(app.buttons["resume"].exists)
             XCTAssertFalse(app.buttons["Demo controls"].exists)
-            app.buttons["verifiedDevice"].tap()
+            app.buttons.matching(identifier: "verifiedDevice").firstMatch.tap()
             XCTAssertTrue(app.staticTexts["Paired computer"].waitForExistence(timeout: 18))
+            XCTAssertTrue(app.staticTexts["Relay connected"].waitForExistence(timeout: 5))
+            XCUIDevice.shared.press(.home)
+            XCTAssertTrue(app.wait(for: .runningBackground, timeout: 10))
+            app.activate()
+            XCTAssertTrue(app.staticTexts["Relay connected"].waitForExistence(timeout: 25))
             if app.staticTexts["No shared terminals"].exists {
                 XCTContext.runActivity(named: "Verified empty directory") { _ in
                     XCTAssertFalse(app.buttons["sharedTerminal"].exists)

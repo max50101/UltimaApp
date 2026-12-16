@@ -1,4 +1,17 @@
 import Foundation
+import Network
+
+// A route change is a hint to establish a new connection, never proof of server access.
+enum NetworkRoute: Equatable, Sendable {
+    case checking, offline, available(Set<Int>)
+
+    init(_ path: NWPath) {
+        guard path.status != .unsatisfied else { self = .offline; return }
+        self = .available(Set(path.availableInterfaces.filter { path.usesInterfaceType($0.type) }.map(\.index)))
+    }
+
+    var offline: Bool { self == .offline }
+}
 
 struct AccountDevice: Decodable, Identifiable, Equatable {
     let id: UUID
@@ -10,15 +23,32 @@ struct AccountDevice: Decodable, Identifiable, Equatable {
         case online, offline, unknown
     }
 
-    var activity: Activity {
-        guard !revoked, let age = seenSecondsAgo, age >= 0 else { return .unknown }
+    var activity: Activity { activity(after: 0) }
+
+    func age(after elapsed: Int64) -> Int64? {
+        guard !revoked, let age = seenSecondsAgo, age >= 0 else { return nil }
+        return age + min(max(0, elapsed), Int64.max - age)
+    }
+
+    func activity(after elapsed: Int64) -> Activity {
+        guard let age = age(after: elapsed) else { return .unknown }
         return age < 45 ? .online : .offline
+    }
+
+    func presence(after elapsed: Int64) -> String {
+        guard let seconds = age(after: elapsed) else { return "Activity unknown" }
+        if seconds < 45 { return "Online" }
+        if seconds < 60 { return "Offline · Last seen under a minute ago" }
+        if seconds < 3600 { return "Offline · Last seen \(seconds / 60) min ago" }
+        if seconds < 86400 { return "Offline · Last seen \(seconds / 3600) h ago" }
+        return "Offline · Last seen \(seconds / 86400) d ago"
     }
 }
 
 // Server presence and a verified peer identity are independent. In particular,
 // a matching name never grants access to the terminal viewer.
 struct DeviceDirectory {
+    let sampledAt = ContinuousClock.now
     let local: AccountDevice
     let others: [AccountDevice]
     let verified: AccountDevice?
@@ -79,6 +109,11 @@ struct TerminalHistory {
             if let computer, previous.sourceDeviceId != computer.wireID { return previous }
             return sources.first { $0.id == previous.id }
         }
+    }
+
+    mutating func retainVerified(_ devices: Set<UUID>) {
+        let trusted = Set(devices.map(\.wireID))
+        tabs.removeAll { !trusted.contains($0.sourceDeviceId) }
     }
 
     mutating func withdrawn(_ terminal: SharedTerminal?) {

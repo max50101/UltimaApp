@@ -226,6 +226,10 @@ struct DeviceHome: View {
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 16) {
+                if let warning = connectionWarning {
+                    Label(warning, systemImage: "wifi.exclamationmark")
+                        .font(.subheadline).foregroundStyle(.secondary)
+                }
                 let recent = workspace.history.last
                 let recentID = recent.flatMap { UUID(uuidString: $0.sourceDeviceId) }
                 if let computer = directory.computer(recentID) ?? directory.verified {
@@ -241,6 +245,7 @@ struct DeviceHome: View {
                             if recent != nil { Text(computer.name).font(.subheadline) }
                             Label("Verified computer", systemImage: "lock.shield")
                                 .font(.footnote).foregroundStyle(.mint)
+                            presence(computer).font(.footnote)
                         }
                         .frame(maxWidth: .infinity, alignment: .leading)
                         .padding(18).foregroundStyle(.white)
@@ -292,15 +297,30 @@ struct DeviceHome: View {
         .refreshable { await workspace.refresh() }
     }
 
+    private var connectionWarning: String? {
+        if workspace.route.offline { return "This iPhone is offline. Waiting for a network." }
+        return workspace.directoryWarning
+    }
+
+    private func presence(_ device: AccountDevice) -> some View {
+        TimelineView(.periodic(from: .now, by: 5)) { _ in
+            let elapsed = directory.sampledAt.duration(to: .now).components.seconds
+            if connectionWarning != nil {
+                Label("Activity unavailable", systemImage: "questionmark.circle")
+            } else if device.activity(after: elapsed) == .online {
+                Label("Online", systemImage: "circle.fill").foregroundStyle(.green)
+            } else {
+                Label(device.presence(after: elapsed), systemImage: device.activity(after: elapsed) == .unknown
+                      ? "questionmark.circle" : "clock")
+            }
+        }
+    }
+
     private func card(_ device: AccountDevice, verified: Bool) -> some View {
         Card {
             HStack(spacing: 14) {
                 VStack(alignment: .leading, spacing: 6) {
-                    switch device.activity {
-                    case .online: Label("Online now", systemImage: "circle.fill").foregroundStyle(.green)
-                    case .offline: Text("Offline").foregroundStyle(.secondary)
-                    case .unknown: Text("Activity unknown").foregroundStyle(.secondary)
-                    }
+                    presence(device).foregroundStyle(.secondary)
                     Text(device.name).font(.title3.bold())
                     if directory.others.contains(where: { $0.id != device.id && $0.name == device.name }) {
                         Text(device.id.uuidString.prefix(8)).font(.caption.monospaced())
