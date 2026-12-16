@@ -516,6 +516,19 @@ final class TerminalTests: XCTestCase {
         XCTAssertTrue(grid.history.isEmpty)
     }
 
+    func testOneFingerScroll() {
+        let frame = CGRect(x: -50, y: 100, width: 400, height: 200)
+        let anchor = SharedAppViewport.scrollAnchor(location: CGPoint(x: 260, y: 170),
+                                                   translation: CGPoint(x: 10, y: -30), frame: frame)
+        XCTAssertEqual(anchor, CGPoint(x: 0.75, y: 0.5))
+        XCTAssertNil(SharedAppViewport.scrollAnchor(location: .zero, translation: .zero, frame: frame))
+        let swipe = SharedAppViewport.wheelDelta(CGPoint(x: 3, y: -40))
+        XCTAssertEqual(swipe.steps, CGSize(width: 0, height: 2))
+        XCTAssertEqual(swipe.remainder, CGPoint(x: 3, y: -4))
+        XCTAssertEqual(SharedAppViewport.wheelDelta(swipe.remainder).steps, .zero)
+        XCTAssertEqual(SharedAppViewport.wheelDelta(CGPoint(x: 0, y: 450)).steps.height, -10)
+    }
+
     func testTrackpad() throws {
         let app = SharedApp(sourceDeviceId: "host", screenId: "app-test", title: "Test", width: 100, height: 200)
         let point = SharedAppViewport.moved(CGPoint(x: 0.5, y: 0.5), by: CGPoint(x: 200, y: -300),

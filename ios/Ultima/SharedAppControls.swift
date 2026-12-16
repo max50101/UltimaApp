@@ -187,6 +187,7 @@ struct SharedAppToolbar: View {
 struct RemoteTrackpad: UIViewRepresentable {
     let controls: SharedAppControls
     let frame: CGRect
+    let scrollOnly: Bool
     @Binding var pointer: CGPoint
 
     func makeCoordinator() -> Coordinator { Coordinator(self) }
@@ -196,16 +197,19 @@ struct RemoteTrackpad: UIViewRepresentable {
         view.isMultipleTouchEnabled = true
         view.accessibilityIdentifier = "remoteTrackpad"
         let target = context.coordinator
+        let wheel = UIPanGestureRecognizer(target: target, action: #selector(Coordinator.wheel))
+        wheel.minimumNumberOfTouches = scrollOnly ? 1 : 2
+        wheel.maximumNumberOfTouches = 2
+        view.addGestureRecognizer(wheel)
+        // A tap in Scroll mode must never click the remote app.
+        if scrollOnly { return view }
         let click = UITapGestureRecognizer(target: target, action: #selector(Coordinator.click))
         let right = UITapGestureRecognizer(target: target, action: #selector(Coordinator.right))
         right.numberOfTouchesRequired = 2
         click.require(toFail: right)
         let move = UIPanGestureRecognizer(target: target, action: #selector(Coordinator.move))
         move.maximumNumberOfTouches = 1
-        let wheel = UIPanGestureRecognizer(target: target, action: #selector(Coordinator.wheel))
-        wheel.minimumNumberOfTouches = 2
-        wheel.maximumNumberOfTouches = 2
-        for gesture in [click, right, move, wheel] { view.addGestureRecognizer(gesture) }
+        for gesture in [click, right, move] { view.addGestureRecognizer(gesture) }
         return view
     }
 
@@ -233,16 +237,21 @@ struct RemoteTrackpad: UIViewRepresentable {
             pad.pointer = SharedAppViewport.moved(pad.pointer, by: delta, frame: pad.frame, bounds: view.bounds)
         }
 
+        private var anchor: CGPoint?
+
         @objc func wheel(_ gesture: UIPanGestureRecognizer) {
             guard let view = gesture.view, !pad.frame.isEmpty else { return }
             let delta = gesture.translation(in: view)
-            // X11 consumes whole wheel notches. Retain the remainder between samples.
-            let step: CGFloat = 24
-            let dx = min(10, max(-10, (-delta.x / step).rounded(.towardZero)))
-            let dy = min(10, max(-10, (-delta.y / step).rounded(.towardZero)))
-            guard dx != 0 || dy != 0 else { return }
-            gesture.setTranslation(CGPoint(x: delta.x + dx * step, y: delta.y + dy * step), in: view)
-            pad.controls.send(.scroll(pad.pointer, CGSize(width: dx, height: dy)))
+            if gesture.state == .began {
+                anchor = pad.scrollOnly
+                    ? SharedAppViewport.scrollAnchor(location: gesture.location(in: view), translation: delta, frame: pad.frame)
+                    : pad.pointer
+            }
+            guard let anchor, gesture.state == .began || gesture.state == .changed || gesture.state == .ended else { return }
+            let wheel = SharedAppViewport.wheelDelta(delta)
+            guard wheel.steps != .zero else { return }
+            gesture.setTranslation(wheel.remainder, in: view)
+            pad.controls.send(.scroll(anchor, wheel.steps))
         }
     }
 }

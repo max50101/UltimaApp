@@ -725,7 +725,10 @@ private struct SharedAppViewer: View {
     let typing: Bool
     let showTools: Bool
     let desktop: Bool
-    @State private var trackpad = false
+    private enum InputMode: String, CaseIterable {
+        case touch = "Touch", trackpad = "Trackpad", scroll = "Scroll"
+    }
+    @State private var mode: InputMode = .touch
     @State private var pointer = CGPoint(x: 0.5, y: 0.5)
     @State private var moving = false
     @State private var holding = false
@@ -740,19 +743,23 @@ private struct SharedAppViewer: View {
             let viewport = gestureRegion ?? region(size)
             ZStack {
                 Color.black
-                SharedAppDisplay(player: player, controls: local || trackpad ? nil : controls,
+                SharedAppDisplay(player: player, controls: local || mode != .touch ? nil : controls,
                                  viewport: viewport, size: size, pan: $pan, holding: $holding)
                     .frame(width: viewport.frame.width, height: viewport.frame.height)
                     .position(x: viewport.frame.midX, y: viewport.frame.midY)
-                    .allowsHitTesting(!local && !trackpad)
-                if trackpad, !local, let controls {
-                    RemoteTrackpad(controls: controls, frame: viewport.frame, pointer: $pointer)
+                    .allowsHitTesting(!local && mode == .touch)
+                if mode != .touch, !local, let controls {
+                    RemoteTrackpad(controls: controls, frame: viewport.frame, scrollOnly: mode == .scroll, pointer: $pointer)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        .id(mode)
                         .id(controls.epoch)
-                    Image(systemName: "plus.circle.fill")
-                        .font(.title2).foregroundStyle(.white, .black)
-                        .position(x: viewport.frame.minX + viewport.frame.width * pointer.x,
-                                  y: viewport.frame.minY + viewport.frame.height * pointer.y)
-                        .allowsHitTesting(false)
+                    if mode == .trackpad {
+                        Image(systemName: "plus.circle.fill")
+                            .font(.title2).foregroundStyle(.white, .black)
+                            .position(x: viewport.frame.minX + viewport.frame.width * pointer.x,
+                                      y: viewport.frame.minY + viewport.frame.height * pointer.y)
+                            .allowsHitTesting(false)
+                    }
                 }
                 if local {
                     Color.clear.contentShape(Rectangle())
@@ -761,9 +768,33 @@ private struct SharedAppViewer: View {
             }
             .clipped()
             .contentShape(Rectangle())
+            .overlay(alignment: .bottomLeading) {
+                if desktop, let controls, !controls.failed, !moving, !typing, !showTools {
+                    Menu {
+                        ForEach(InputMode.allCases, id: \.self) { item in
+                            Button(item.rawValue) { mode = item }
+                        }
+                    } label: {
+                        Label(mode.rawValue, systemImage: "chevron.up.chevron.down")
+                            .font(.subheadline.bold()).padding(.horizontal, 12).frame(height: 44)
+                            .foregroundStyle(.white).background(.black.opacity(0.65), in: Capsule())
+                    }
+                    .disabled(holding || controls.touching).padding(6)
+                }
+            }
             .onGeometryChange(for: CGSize.self) { $0.size } action: { newSize in
                 size = newSize
                 apply(region(newSize))
+            }
+            if showTools, desktop, let controls, !controls.failed, !typing {
+                Picker("Desktop input", selection: $mode) {
+                    ForEach(InputMode.allCases, id: \.self) { item in
+                        Text(item.rawValue).tag(item)
+                    }
+                }
+                .pickerStyle(.segmented)
+                .padding(.horizontal, 10).frame(height: 44).background(.bar)
+                .disabled(moving || holding || controls.touching)
             }
             if showTools && !typing {
                 HStack(spacing: 6) {
@@ -778,15 +809,6 @@ private struct SharedAppViewer: View {
                     Button("Fit") { apply(SharedAppViewport(picture: picture, size: size)) }
                         .disabled(zoom <= 1)
                     if controls != nil {
-                        if desktop {
-                            Button(trackpad ? "Direct touch" : "Trackpad", systemImage: trackpad ? "hand.tap.fill" : "hand.tap") {
-                                trackpad.toggle()
-                                moving = false
-                                pointer = centeredPointer
-                            }
-                            .tint(trackpad ? .mint : .accentColor)
-                            .accessibilityHint("Slide to move, tap to click, use two fingers to scroll or tap for right-click.")
-                        }
                         Button(holding ? "Panning" : moving ? "Done" : "Pan") { moving.toggle() }
                             .accessibilityHint("When zoomed in, you can also hold and drag the image.")
                     }
@@ -797,7 +819,8 @@ private struct SharedAppViewer: View {
             }
         }
         .sensoryFeedback(.impact(weight: .light), trigger: holding) { _, active in active }
-        .onChange(of: controls?.epoch) { moving = false; holding = false; trackpad = false }
+        .onChange(of: controls?.epoch) { moving = false; holding = false; mode = .touch }
+        .onChange(of: mode) { pointer = centeredPointer }
         .onChange(of: region(size).frame) { pointer = centeredPointer }
         .onChange(of: typing) { moving = false }
         .onChange(of: showTools) { moving = false }

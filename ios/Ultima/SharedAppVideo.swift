@@ -106,6 +106,24 @@ extension SharedAppVideo {
 
 // Keep the visible region inside the picture, centering any axis that still fits.
 struct SharedAppViewport {
+    // Keep a swipe in the pane where it began, even if it crosses a divider.
+    static func scrollAnchor(location: CGPoint, translation: CGPoint, frame: CGRect) -> CGPoint? {
+        let start = CGPoint(x: location.x - translation.x, y: location.y - translation.y)
+        guard !frame.isEmpty, frame.contains(start) else { return nil }
+        return CGPoint(x: (start.x - frame.minX) / frame.width, y: (start.y - frame.minY) / frame.height)
+    }
+
+    static func wheelDelta(_ translation: CGPoint) -> (steps: CGSize, remainder: CGPoint) {
+        // X11 consumes whole wheel notches. Retain the remainder between samples.
+        let step: CGFloat = 18
+        func notches(_ distance: CGFloat) -> CGFloat {
+            min(10, max(-10, (-distance / step).rounded(.towardZero)))
+        }
+        let dx = notches(translation.x), dy = notches(translation.y)
+        return (CGSize(width: dx, height: dy),
+                CGPoint(x: translation.x + dx * step, y: translation.y + dy * step))
+    }
+
     static func moved(_ point: CGPoint, by delta: CGPoint, frame: CGRect, bounds: CGRect) -> CGPoint {
         let visible = frame.intersection(bounds)
         guard !visible.isEmpty else { return point }
