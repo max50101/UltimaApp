@@ -257,6 +257,24 @@ struct DeviceHome: View {
                                     in: .rect(cornerRadius: 20))
                     }.accessibilityIdentifier("openLiveTerminals")
                 }
+                if !directory.verifiedIDs.isEmpty {
+                    Section {
+                        ForEach(directory.others.filter { directory.verifiedIDs.contains($0.id) }) { host in
+                            Button { workspace.openRemote(computer: host.id, projects: true) } label: {
+                                HStack {
+                                    Label("Projects", systemImage: "folder.fill")
+                                    Spacer()
+                                    Text(host.name).font(.subheadline)
+                                    Image(systemName: "chevron.right").font(.caption)
+                                }.frame(minHeight: 44).contentShape(Rectangle())
+                            }
+                            if let items = workspace.projectNames[host.id], !items.isEmpty {
+                                Text(items.prefix(4).map(\.title).joined(separator: " · "))
+                                    .font(.footnote).foregroundStyle(.secondary).lineLimit(2).privacySensitive()
+                            }
+                        }
+                    }
+                }
                 Button { showSessions = true } label: {
                     HStack {
                         Label("Recent sessions", systemImage: "clock.arrow.circlepath")

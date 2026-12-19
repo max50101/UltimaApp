@@ -101,7 +101,13 @@ fun DesktopWorkspaceScreen(
                                     },
                                 workspaceActions,
                                 activity.hidden,
-                                sharedApps = { SharedAppsSection(terminals, onTerminals, showEmulatorWindow, workspace = true) },
+                                sharedApps = {
+                                    if (!detached) TextButton(onClick = {
+                                        onActivity(ActivityIntent.Navigate(WorkspaceDestination.TERMINALS))
+                                        onTerminals(openProjects())
+                                    }, enabled = !terminals.busy) { Text("Projects") }
+                                    SharedAppsSection(terminals, onTerminals, showEmulatorWindow, workspace = true)
+                                },
                             )
                         Column(Modifier.weight(1f).fillMaxHeight()) {
                             if (!immersive) WorkspaceTopbar(

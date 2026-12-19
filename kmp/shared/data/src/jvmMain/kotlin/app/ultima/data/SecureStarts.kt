@@ -1,6 +1,8 @@
 package app.ultima.data
 
 import app.ultima.domain.LinkedAccount
+import app.ultima.domain.ProjectRequest
+import app.ultima.domain.ProjectOp
 import app.ultima.domain.SyncFailure
 import app.ultima.protocol.TerminalFrame.StartExchange
 import java.nio.ByteBuffer
@@ -93,6 +95,9 @@ internal class SecureStarts(
                 val value = plain?.decodeToString()
                 when {
                     emulator -> value ?: throw SyncFailure("Could not verify the emulator response.")
+                    value == "project_error" -> throw SyncFailure("Check the project folder, Codex installation and selected chat on the host.")
+                    value == "project_active" -> throw SyncFailure("This chat is open in another terminal. Ask the host to share it.")
+                    edit?.project?.launch == false && value?.startsWith("page/") == true -> value.drop(5)
                     value == "limit" -> throw SyncFailure("Close a terminal on that computer first. Six are already open.")
                     value == "not_allowed" -> throw SyncFailure("Start refused. Check the password and the computer's settings.")
                     value == "busy" -> throw SyncFailure("That computer is busy. Try again in five seconds.")
@@ -165,8 +170,11 @@ internal class SecureStarts(
 }
 
 // Fields stay inside the encrypted record. A password may contain newlines.
-internal class SessionEdit(val id: String, val title: String?) {
-    fun encode(password: String): String = (if (title == null) "close" else "rename") + "\n$id\n${title.orEmpty()}\n$password"
+internal class SessionEdit(val id: String, val title: String?, val project: ProjectRequest? = null) {
+    fun encode(password: String): String = if (project != null) {
+        require(project.valid() && project.id == id)
+        "project\n$id\n${project.op.name}\t${project.argument}\n$password"
+    } else (if (title == null) "close" else "rename") + "\n$id\n${title.orEmpty()}\n$password"
 
     companion object {
         fun decode(payload: String): Pair<SessionEdit, String>? {
@@ -175,6 +183,14 @@ internal class SessionEdit(val id: String, val title: String?) {
             val (operation, id, title, password) = fields
             if (id.length != 36 || runCatching { UUID.fromString(id).toString() }.getOrNull() != id) return null
             when (operation) {
+                "project" -> {
+                    val parts = title.split('\t', limit = 2)
+                    if (parts.size != 2) return null
+                    val op = ProjectOp.entries.find { it.name == parts[0] } ?: return null
+                    val request = ProjectRequest(op, id, parts[1])
+                    if (!request.valid()) return null
+                    return SessionEdit(id, null, request) to password
+                }
                 "close" -> if (title.isNotEmpty()) return null
                 "rename" -> if (title.length !in 1..app.ultima.domain.TERMINAL_TITLE_LIMIT || title.isBlank() ||
                     title != title.trim() || title.any { it.isISOControl() || it == '\u2028' || it == '\u2029' }) return null

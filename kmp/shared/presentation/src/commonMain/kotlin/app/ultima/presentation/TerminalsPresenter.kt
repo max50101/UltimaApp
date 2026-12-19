@@ -1,5 +1,8 @@
 package app.ultima.presentation
 
+import app.ultima.domain.ProjectRequest
+import app.ultima.domain.ProjectOp
+import app.ultima.domain.ProjectPage
 import app.ultima.domain.TerminalFolder
 import app.ultima.domain.TerminalCommands
 import app.ultima.domain.ApplicationWindows
@@ -161,6 +164,9 @@ data class TerminalsState(
     val connectionHistory: List<String> = emptyList(),
     val connectionWarning: String? = null,
     val disconnectNotice: String? = null,
+    val projectsOpen: Boolean = false,
+    val projects: Map<String?, ProjectPage> = emptyMap(),
+    val chats: Map<Pair<String?, String>, ProjectPage> = emptyMap(),
 ) {
     val canStart
         get() = sessions.size < TERMINAL_SESSION_LIMIT
@@ -168,6 +174,8 @@ data class TerminalsState(
 
 sealed interface TerminalsIntent {
     data object DisconnectAll : TerminalsIntent
+    data object CloseProjects : TerminalsIntent
+    class Project(val device: String?, val request: ProjectRequest, val password: String = "") : TerminalsIntent
     data class FileAccess(val folder: TerminalFolder) : TerminalsIntent
     data class TerminalAppAccess(val app: DesktopApp, val access: AppAccess) : TerminalsIntent
     data object ShareWindow : TerminalsIntent
@@ -327,7 +335,17 @@ class TerminalsPresenter(
         commands?.let {
             val owner = this
             launch { it.serve({ mutable.value.folder }) { command ->
-                if (applications == null) "Window sharing requires macOS 14+ or Linux X11."
+                if (command.startsWith("project\t")) {
+                    try {
+                        val request = ProjectRequest(ProjectOp.IMPORT, argument = command.substringAfter('\t'))
+                        val row = host.projects(request, false).rows.single()
+                        "Registered ${row.name}. Open Projects on a connected device."
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (_: Exception) {
+                        "Could not register this directory."
+                    }
+                } else if (applications == null) "Window sharing requires macOS 14+ or Linux X11."
                 else terminalCommand(owner, command)
             } }
         }
@@ -723,6 +741,69 @@ class TerminalsPresenter(
         }
     }
 
+    private var lastProjectRequest: kotlin.time.TimeMark? = null
+
+    private suspend fun project(intent: TerminalsIntent.Project) {
+        val request = intent.request
+        val device = intent.device
+        if (!request.valid()) throw SyncFailure("Check the project name or folder.")
+        val relay = if (device != null) {
+            lastProjectRequest?.let {
+                val wait = 5200 - it.elapsedNow().inWholeMilliseconds
+                if (wait > 0) delay(wait)
+            }
+            val connected = sharing ?: throw SyncFailure("Connect to the host computer.")
+            val target = connected.status.value.starters.find { it.deviceId == device }
+                ?: throw SyncFailure("This computer is offline or remote starts are disabled.")
+            if (target.password != intent.password.isNotEmpty()) throw SyncFailure("Check the remote start password.")
+            connected
+        } else null
+        try {
+            if (request.launch) {
+                if (device != null) {
+                    val opened = checkNotNull(relay).startProject(device, intent.password, request)
+                    mutable.update { it.copy(viewing = opened, pane = it.pane.copy(tiled = false), projectsOpen = false, chats = emptyMap()) }
+                } else {
+                    val opened = host.startProject(request)
+                    mutable.update { it.copy(selected = opened.id, viewing = null, pane = it.pane.copy(tiled = false),
+                        projectsOpen = false, chats = emptyMap()) }
+                    if (!opened.reused) shareNew(opened.id)
+                }
+                return
+            }
+            val page = if (device == null) host.projects(request, false)
+                else checkNotNull(relay).projects(device, intent.password, request)
+            fun merged(old: ProjectPage?): ProjectPage {
+                val registering = request.op in listOf(ProjectOp.IMPORT, ProjectOp.CREATE)
+                val before = old?.rows.orEmpty()
+                val rows = when {
+                    registering -> page.rows + before
+                    request.offset > 0 -> before + page.rows
+                    else -> page.rows
+                }
+                return ProjectPage(rows.distinctBy { it.id }, if (registering) old?.more == true else page.more)
+            }
+            mutable.update { state ->
+                if (request.op == ProjectOp.CHATS) {
+                    val key = device to request.id
+                    state.copy(chats = state.chats + (key to merged(state.chats[key])))
+                } else state.copy(projects = state.projects + (device to merged(state.projects[device])))
+            }
+        } finally {
+            if (device != null) lastProjectRequest = kotlin.time.TimeSource.Monotonic.markNow()
+        }
+    }
+
+    private suspend fun shareNew(id: String) {
+        val chosen = mutable.value.preferences
+        if (chosen.shareNew) try {
+            sharing?.shareWithAll(id)
+            if (chosen.typeNew) sharing?.allowTyping(id, true)
+        } catch (_: SyncFailure) {
+            // If sharing is unavailable the local terminal remains private or view-only.
+        }
+    }
+
     suspend fun handle(intent: TerminalsIntent) {
         when (intent) {
             is TerminalsIntent.AllowEmulatorStarts -> {
@@ -964,9 +1045,11 @@ class TerminalsPresenter(
             return
         }
         gate.withLock {
-            mutable.update { it.copy(busy = true, error = null) }
+            mutable.update { it.copy(busy = true, error = null, projectsOpen = it.projectsOpen || intent is TerminalsIntent.Project) }
             try {
                 when (intent) {
+                    TerminalsIntent.CloseProjects -> mutable.update { it.copy(projectsOpen = false, chats = emptyMap()) }
+                    is TerminalsIntent.Project -> project(intent)
                     TerminalsIntent.DisconnectAll -> disconnectAll()
                     is TerminalsIntent.StartRemote -> {
                         val relay = sharing ?: throw SyncFailure("Connect to a server to start a remote terminal.")
@@ -981,15 +1064,7 @@ class TerminalsPresenter(
                         if (!mutable.value.canStart) error("limit")
                         val id = host.start()
                         mutable.update { it.copy(pane = it.pane.copy(tiled = false), selected = id, viewing = null) }
-                        val chosen = mutable.value.preferences
-                        if (chosen.shareNew)
-                            try {
-                                sharing?.shareWithAll(id)
-                                if (chosen.typeNew) sharing?.allowTyping(id, true)
-                            } catch (_: SyncFailure) {
-                                // No server, no other device yet or an older server: the terminal
-                                // starts private or view-only.
-                            }
+                        shareNew(id)
                     }
                     is TerminalsIntent.Close -> {
                         sharing?.stopSharing(intent.id)
@@ -1001,7 +1076,6 @@ class TerminalsPresenter(
                         else sharing?.stopSharing(intent.id)
                     is TerminalsIntent.AllowTyping -> sharing?.allowTyping(intent.id, intent.allowed)
                     is TerminalsIntent.Rename -> host.rename(intent.id, intent.title)
-                    else -> Unit // Handled above without the gate.
                 }
             } catch (cancelled: CancellationException) {
                 throw cancelled
@@ -1010,6 +1084,7 @@ class TerminalsPresenter(
                     it.copy(
                         error =
                             if (failure is SyncFailure) failure.message
+                            else if (intent is TerminalsIntent.Project) "Check the folder, available terminals and Codex installation."
                             else if (!it.canStart)
                                 "At most $TERMINAL_SESSION_LIMIT terminals can be open. Close one first."
                             else "The terminal could not be started or closed. Try again."

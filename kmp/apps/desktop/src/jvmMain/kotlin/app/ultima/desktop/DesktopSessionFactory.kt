@@ -93,7 +93,7 @@ internal class DesktopSessionFactory : WorkspaceSessionFactory {
         val transfers =
             DesktopFileTransfers(database, dispatcher, sync, resources.transport, resources.directory)
         val commands = TerminalAppCommands()
-        val terminalHost = PtyTerminalHost(appCommands = { commands.directory })
+        val terminalHost = PtyTerminalHost(projects = DesktopProjects(resources.directory), appCommands = { commands.directory })
         val terminalAudit = SqlTerminalAudit(database, dispatcher)
         val screenHost = AdbScreenHost()
         val connections = SqlConnectionLog(database, dispatcher, desktopNotifications())

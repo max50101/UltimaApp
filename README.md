@@ -131,6 +131,25 @@ After restoring an older server database, select **Recover server snapshot** on 
 
 Developer code guides: [backend](backend/README.md) · [desktop](kmp/apps/desktop/README.md).
 
+## Projects and Codex
+
+Register a folder once from an Ultima terminal on the computer that owns it. This also works when typing into that terminal from an iPhone.
+
+```sh
+cd ~/IdeaProjects/UltimaApp
+ultima initialize project
+```
+
+The current directory is the project root. Repeating the command keeps the original project ID. The host stores a private `projects.json` in the Ultima workspace. It does not write into the repository or upload its contents.
+
+- **Desktop** — open **Projects** from the sidebar or terminal toolbar. Choose **This computer** or a connected computer. Enter an absolute local path for **Import** or **Create**, or use a folder name under `~/Projects`.
+- **iPhone** — choose **Home → Projects** beside the verified computer, or **Remote → Projects**. Remote creation and import accept one folder name under the host's `~/Projects`. Register other paths from the terminal.
+- **Start in Terminal** opens a shell in the registered directory. **New Codex chat** starts the installed CLI. **Continue latest** resumes the most recently updated saved chat. **Load chats** lists non-archived Codex threads whose working directory matches the registered folder exactly. Select one to resume by ID. Subfolders and separate Git worktrees have their own histories.
+
+Use updated clients on both ends. Enable the three host permissions under **Settings → Privacy** described in the remote terminal section. Project discovery and launch use the same confirmed-device, password and lockout checks. Requests are spaced by at least five seconds. The host uses the local Codex installation and account. Sign in there first. Existing permissions to view a terminal alone do not authorize a new session.
+
+Opening or refreshing Projects fetches names and branch labels from that computer through the encrypted connection. Other devices keep the last viewed names in memory. The host must be online to fetch chat titles or launch a session. Launches use project IDs and fixed argument lists. The host checks a requested chat against its project before resuming. An existing resumed session can reopen if the requester still has typing access. A manually started Codex process or a fresh chat whose ID is unknown to Ultima can still open twice.
+
 ## Terminals
 
 **Encrypted sharing requires protocol 4.** Update the server and every participating desktop together. Older clients cannot use the new relay, and new clients refuse older relays. In **Devices**, confirm previously paired devices by comparing the number on both screens. If the numbers differ, stop. A changed key requires confirmation again. Keep TLS enabled. Terminal output, typing, emulator video and controls are encrypted between devices. The server sees device names, session labels, screen titles, sizes and traffic patterns. Synchronized data such as tasks and files remains readable by the server. Keep the relay private pending an independent [security review](docs/implementation/device-encryption.md).

@@ -106,6 +106,7 @@ fun TerminalsScreen(
                 onIntent(TerminalsIntent.StartRemote(target.deviceId, password))
             }
         }
+        if (state.projectsOpen) ProjectsDialog(state, onIntent)
         var settingsOpen by remember { mutableStateOf(false) }
         var appSettings by remember { mutableStateOf(false) }
         var fileSettings by remember { mutableStateOf(false) }
@@ -189,6 +190,7 @@ fun TerminalsScreen(
                         }
                         Text(if (tiled && !compact) "$host   /   Emulators" else host, Modifier.weight(1f).padding(horizontal = 10.dp),
                             style = MaterialTheme.typography.titleMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        TextButton(onClick = { onIntent(openProjects()) }, enabled = !state.busy) { Text("Projects") }
                         if ((!compact && state.canShareWindow) || sharedApps.isNotEmpty()) {
                             TextButton(onClick = { menu = "Apps" }) {
                                 if (!compact) {

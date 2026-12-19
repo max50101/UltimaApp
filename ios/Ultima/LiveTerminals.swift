@@ -63,6 +63,9 @@ struct LiveTerminals: View {
     @State private var attempt = UUID()
     @State private var starter: TerminalStartGrant?
     @State private var showStart = false
+    @State private var showingProjects = false
+    @State private var projectPage: ProjectResults = .init()
+    @State private var chatPage: ProjectResults = .init()
     @State private var password = ""
     @State private var startTask: Task<Void, Never>?
     @State private var startMessage: String?
@@ -158,7 +161,27 @@ struct LiveTerminals: View {
                         }
                     }
                 } else if let sources, selected == nil {
-                    directory(sources).disabled(startTask != nil)
+                    if showingProjects, let computer {
+                        ProjectsPanel(host: computer, grant: starter, projects: projectPage, chats: chatPage, sources: sources,
+                                      busy: startTask != nil, message: startMessage) { query, secret in
+                            guard let starter else { return }
+                            if query.op == .chats && query.argument.isEmpty { chatPage = .init() }
+                            password = secret
+                            startTerminal(starter, action: .project(query))
+                        } openSession: { terminal in
+                            guard let current = self.sources?.first(where: { $0.id == terminal.id }),
+                                  current.sourceDeviceId == computer.id.wireID, startTask == nil else { return }
+                            showingProjects = false
+                            selected = .terminal(current)
+                            restart()
+                        } done: {
+                            showingProjects = false
+                            startMessage = nil
+                            chatPage = .init()
+                        }
+                    } else {
+                        directory(sources).disabled(startTask != nil)
+                    }
                 } else {
                     ProgressView(selected == nil ? "Checking paired computer…" : "Verifying stream…")
                 }
@@ -386,6 +409,7 @@ struct LiveTerminals: View {
     }
 
     private func resetStart() {
+        chatPage = .init()
         browsingFiles = false
         keyboardOpen = false
         frozen = nil
@@ -407,19 +431,46 @@ struct LiveTerminals: View {
         try await stream.resize(cols: cols, rows: rows, epoch: inputEpoch)
     }
 
-    private func startTerminal(_ grant: TerminalStartGrant) {
+    private func startTerminal(_ grant: TerminalStartGrant, action: StartAction = .terminal) {
         defer { password = "" }
         guard let stream, starter == grant, startTask == nil, operation == nil else { return }
         startMessage = nil
         startTask = Task { [password] in
             defer { if starter == grant { startTask = nil } }
             do {
-                let result = try await stream.perform(.terminal, grant: grant.id, password: password)
+                if case .project = action, let deadline = workspace.nextProjectRequest {
+                    try await Task.sleep(until: deadline, clock: .continuous)
+                }
+                guard !Task.isCancelled, starter == grant else { return }
+                let result = try await stream.perform(action, grant: grant.id, password: password)
+                guard !Task.isCancelled, starter == grant else { return }
+                workspace.nextProjectRequest = ContinuousClock.now.advanced(by: .milliseconds(5200))
+                if case .project(let query) = action, !query.launch {
+                    if query.op == .chats {
+                        try chatPage.apply(result, query)
+                    } else if let computer {
+                        try projectPage.apply(result, query)
+                        workspace.projectNames[computer.id] = projectPage.rows
+                    }
+                    return
+                }
                 guard let id = result.first else { throw StartError.invalid }
                 // The relay can publish the new session before or after its signed result.
                 for _ in 0..<50 {
                     guard !Task.isCancelled, starter == grant else { return }
                     if let terminal = sources?.first(where: { $0.sessionId == id }) {
+                        if case .project(let query) = action, let computer {
+                            guard terminal.sourceDeviceId == computer.id.wireID else { throw StartError.invalid }
+                            let existing = workspace.projectVisits[computer.id, default: []]
+                            let previous = existing.first { $0.session == id && $0.project == query.id }
+                            let chat = query.op == .resume ? query.argument : previous?.chat
+                            let label = chatPage.rows.first { $0.id == chat }?.title ?? previous?.title
+                            let visit = ProjectVisit(project: query.id, session: id, chat: chat,
+                                title: label ?? (query.op == .shell ? "Terminal" : "Codex"), shell: query.op == .shell)
+                            workspace.projectVisits[computer.id] = [visit] + Array(existing.filter { $0.session != id }.prefix(49))
+                        }
+                        showingProjects = false
+                        chatPage = .init()
                         launched[terminal.id] = terminal
                         selected = .terminal(terminal)
                         restart()
@@ -431,6 +482,8 @@ struct LiveTerminals: View {
             } catch {
                 guard !Task.isCancelled, starter == grant else { return }
                 switch error {
+                case StartError.projectActive: startMessage = "This chat is open in another terminal. Ask the host to share it."
+                case StartError.projectUnavailable: startMessage = "Check the folder, selected chat and Codex installation on the computer."
                 case StartError.limit: startMessage = "Six terminals are open. Close one on the computer first."
                 case StartError.busy: startMessage = "The computer is busy. Try again in a few seconds."
                 case StartError.denied: startMessage = "Start refused. Check the password and desktop settings."
@@ -506,7 +559,7 @@ struct LiveTerminals: View {
                 let names = try await stream.perform(action, grant: grant)
                 guard !Task.isCancelled, grant == emulatorGrant else { return }
                 switch action {
-                case .terminal, .manage: return
+                case .terminal, .manage, .project: return
                 case .list: devices = names
                 case .start(let name, _):
                     emulatorMessage = "\(name) is ready. Open it in Shared apps when the computer shares it."
@@ -577,6 +630,13 @@ struct LiveTerminals: View {
                     Spacer()
                     Label("Relay connected", systemImage: "checkmark.circle")
                         .font(.caption).foregroundStyle(.green)
+                }
+                if computer != nil {
+                    Button {
+                        startMessage = nil
+                        showingProjects = true
+                    } label: { Label("Projects", systemImage: "folder") }
+                    .disabled(operation != nil)
                 }
                 if let starter {
                     if startTask != nil {
@@ -720,6 +780,10 @@ struct LiveTerminals: View {
                         }
                         reconnecting = false
                         apps = shares
+                        if let computer, workspace.projectHost == computer.id {
+                            workspace.projectHost = nil
+                            showingProjects = true
+                        }
                         workspace.history.reconcileApps(shares, computer: computer?.id)
                         sources = list
                         workspace.history.reconcile(list, computer: computer?.id)

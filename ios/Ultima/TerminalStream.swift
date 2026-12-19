@@ -184,7 +184,7 @@ actor TerminalStream {
         let currentID = action.emulator ? emulatorHost?.id : starter?.grant.id
         guard currentID == grant, socket?.state == .running else { throw StartError.unavailable }
         switch action {
-        case .terminal, .list: guard channel == nil else { throw StartError.denied }
+        case .terminal, .list, .project: guard channel == nil else { throw StartError.denied }
         case .manage(let terminal, _, let epoch):
             guard channel?.inputEpoch == epoch, channel?.source.streamID == terminal.sessionId,
                   terminal.sourceDeviceId == starter?.peer.deviceId.wireID else { throw StartError.denied }

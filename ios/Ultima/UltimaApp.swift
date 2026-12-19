@@ -77,10 +77,18 @@ final class Workspace {
             board?.reconcileReminders()
         } catch { boardIssue = "Couldn’t open tasks. Unlock iPhone and retry from Home." }
     }
+    var projectNames: [UUID: [ProjectItem]] = [:]
+    var projectVisits: [UUID: [ProjectVisit]] = [:]
+    var projectHost: UUID?
+    var nextProjectRequest: ContinuousClock.Instant?
     var history = TerminalHistory()
     private(set) var requested: ViewerTarget?
 
     func clearSessions() {
+        projectNames = [:]
+        projectVisits = [:]
+        projectHost = nil
+        nextProjectRequest = nil
         history = TerminalHistory()
         requested = nil
         computerID = nil
@@ -95,6 +103,7 @@ final class Workspace {
         guard case .connected(let directory) = status,
               let current = history.verifiedSession(target, in: directory),
               let host = UUID(uuidString: current.sourceDeviceId) else { return }
+        projectHost = nil
         computerID = host
         requested = current
         tab = .remote
@@ -117,7 +126,8 @@ final class Workspace {
     private(set) var computerID: UUID?
     var verifying: AccountDevice?
 
-    func openRemote(computer: UUID? = nil, resume: Bool = false) {
+    func openRemote(computer: UUID? = nil, resume: Bool = false, projects: Bool = false) {
+        projectHost = projects ? computer : nil
         computerID = computer
         requested = resume && history.recent?.sourceDeviceId == computer?.wireID ? history.recent : nil
         tab = .remote
@@ -199,6 +209,8 @@ final class Workspace {
         if case .connected(let directory) = result, case .connected(let previous) = status,
            previous.local.id == directory.local.id {
             history.retainVerified(directory.verifiedIDs)
+            projectVisits = projectVisits.filter { directory.verifiedIDs.contains($0.key) }
+            projectNames = projectNames.filter { directory.verifiedIDs.contains($0.key) }
             if let computerID, !directory.verifiedIDs.contains(computerID) { requested = nil }
         } else {
             clearSessions()

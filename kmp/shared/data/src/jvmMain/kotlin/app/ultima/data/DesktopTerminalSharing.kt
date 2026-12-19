@@ -224,11 +224,30 @@ class DesktopTerminalSharing(
         }
     }
 
+    private suspend fun projectRequest(deviceId: String, password: String, request: ProjectRequest): String {
+        val channel = gate.withLock { starts?.takeIf { starters.any { it.deviceId == deviceId } } }
+            ?: throw SyncFailure("This computer is no longer available for projects.")
+        return channel.request(deviceId, password, SessionEdit(request.id, null, request))
+    }
+
+    override suspend fun projects(deviceId: String, password: String, request: ProjectRequest): ProjectPage {
+        require(!request.launch)
+        return ProjectPage.decode(projectRequest(deviceId, password, request))
+    }
+
+    override suspend fun startProject(deviceId: String, password: String, request: ProjectRequest): RemoteTerminal {
+        require(request.launch)
+        return awaitSession(deviceId, projectRequest(deviceId, password, request))
+    }
+
     override suspend fun startRemote(deviceId: String, password: String): RemoteTerminal {
         val channel = gate.withLock {
             starts?.takeIf { starters.any { it.deviceId == deviceId } }
         } ?: throw SyncFailure("This computer is no longer available for terminal starts.")
-        val session = channel.request(deviceId, password)
+        return awaitSession(deviceId, channel.request(deviceId, password))
+    }
+
+    private suspend fun awaitSession(deviceId: String, session: String): RemoteTerminal {
         // The relay can deliver the directory before or after the authenticated result.
         return withTimeoutOrNull(5_000) {
             fun TerminalSharingStatus.findSession() = remote.find {
@@ -329,6 +348,17 @@ class DesktopTerminalSharing(
                     fun current() = startPolicy === policy && System.nanoTime() - created in 0L..SecureStarts.START_WINDOW_NANOS
                     if (!access.verify(password)) "not_allowed"
                     else if (edit == null) startHere(viewer, identity, ::current)
+                    else if (edit.project != null) {
+                        val project = edit.project
+                        suspend fun permitted() = current() && identity.active() && viewer in identity.peers &&
+                            gate.withLock { streamIdentity === identity && devices.any { it.id == viewer && !it.revoked } }
+                        if (!permitted()) "not_allowed"
+                        else if (project.launch) startHere(viewer, identity, ::current, project)
+                        else {
+                            val page = host.projects(project, remote = true)
+                            if (permitted()) "page/" + page.encode() else "not_allowed"
+                        }
+                    }
                     else gate.withLock editLock@{
                         val share = shares[edit.id]
                         if (!current() || !identity.active() || streamIdentity !== identity || viewer !in identity.peers ||
@@ -343,7 +373,7 @@ class DesktopTerminalSharing(
                 } catch (cancelled: CancellationException) {
                     throw cancelled
                 } catch (_: Exception) {
-                    "busy"
+                    if (edit?.project != null) "project_error" else "busy"
                 }
             }
             if (!access.enabled) {
@@ -358,7 +388,7 @@ class DesktopTerminalSharing(
     }
 
     /** The requester supplies neither a command nor a directory. Only that device gets the share. */
-    private suspend fun startHere(viewer: String, identity: StreamIdentity, current: () -> Boolean): String {
+    private suspend fun startHere(viewer: String, identity: StreamIdentity, current: () -> Boolean, project: ProjectRequest? = null): String {
         currentCoroutineContext().ensureActive()
         if (host.sessions.value.size >= TERMINAL_SESSION_LIMIT) return "limit"
         if (!current() || !identity.active() || viewer !in identity.peers || startAccess?.enabled != true) return "not_allowed"
@@ -367,7 +397,16 @@ class DesktopTerminalSharing(
         val job = currentCoroutineContext().job
         return withContext(NonCancellable) {
             if (!current() || !job.isActive || !identity.active()) return@withContext "not_allowed"
-            val id = host.start()
+            val launched = project?.let {
+                host.startProject(it) { current() && job.isActive && identity.active() }
+            }
+            val id = launched?.id ?: host.start()
+            if (launched?.reused == true) return@withContext gate.withLock {
+                val share = shares[id]
+                if (current() && identity.active() && job.isActive && streamIdentity === identity &&
+                    share != null && share.typing && viewer in share.recipients &&
+                    devices.any { it.id == viewer && !it.revoked }) "ok/$id" else "project_active"
+            }
             var published = false
             try {
                 gate.withLock {

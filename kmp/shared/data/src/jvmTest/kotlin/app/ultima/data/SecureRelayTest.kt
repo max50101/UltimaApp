@@ -279,6 +279,32 @@ class SecureRelayTest {
     }
 
     @Test
+    fun projectOperationsUseAuthenticatedManagementAndKeepTitlesPrivate() = runBlocking {
+        withTimeout(5000) {
+            val requests = Channel<StartExchange>(4)
+            val replies = Channel<StartExchange>(4)
+            val client = SecureStarts(one.account, one.identity(host)) { requests.trySend(it) }
+            val server = SecureStarts(host.account, host.identity(one)) { replies.trySend(it) }
+            val id = UUID.randomUUID().toString()
+            val query = app.ultima.domain.ProjectRequest(app.ultima.domain.ProjectOp.CHATS, id)
+            val result = async { client.request(host.id, "pass\nword", SessionEdit(id, null, query)) }
+            server.receive(requests.receive()) { _, _, _ -> fail("Started shell") }
+            client.reply(replies.receive())
+            val request = requests.receive()
+            server.receiveTerminal(request) { _, pass, _, op ->
+                assertEquals("pass\nword", pass)
+                assertEquals(query, op?.project)
+                "page/done\n$id\tBuild\t123"
+            }
+            client.reply(replies.receive())
+            assertEquals("done\n$id\tBuild\t123", result.await())
+            server.receiveTerminal(request) { _, _, _, _ -> fail("Replay") }
+            assertNull(SessionEdit.decode("project\n$id\nRESUME\t../bad\n"))
+            assertNull(SessionEdit.decode("project\n$id\nSHELL\trm\n"))
+        }
+    }
+
+    @Test
     fun terminalEditsAreSeparateFromStartsAndCannotReplay() = runBlocking {
         withTimeout(5_000) {
             val requests = Channel<StartExchange>(4)

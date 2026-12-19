@@ -3,6 +3,10 @@ package app.ultima.platform.desktop
 import app.ultima.domain.TERMINAL_SESSION_LIMIT
 import app.ultima.domain.TERMINAL_TITLE_LIMIT
 import app.ultima.domain.TerminalHost
+import app.ultima.domain.ProjectRequest
+import app.ultima.domain.ProjectPage
+import app.ultima.domain.ProjectSession
+import app.ultima.domain.SyncFailure
 import app.ultima.domain.TerminalIo
 import app.ultima.domain.TerminalSession
 import com.pty4j.PtyProcess
@@ -31,6 +35,7 @@ import kotlinx.coroutines.withContext
 class PtyTerminalHost(
     private val command: List<String> = listOf(shell(), "-i"),
     private val directory: String = System.getProperty("user.home"),
+    private val projects: DesktopProjects? = null,
     private val appCommands: (() -> String?)? = null,
 ) : TerminalHost {
     private val lock = Any()
@@ -48,7 +53,23 @@ class PtyTerminalHost(
     // publication without holding the session monitor while the OS opens the PTY.
     override suspend fun start(): String = starting.withLock { startSession() }
 
-    private suspend fun startSession(): String =
+    override suspend fun projects(request: ProjectRequest, remote: Boolean): ProjectPage =
+        projects?.page(request, remote) ?: throw SyncFailure("Projects unavailable.")
+
+    override suspend fun startProject(request: ProjectRequest, allowed: () -> Boolean): ProjectSession = starting.withLock {
+        val launch = projects?.prepare(request, command) ?: throw SyncFailure("Projects unavailable.")
+        // Discovery can take seconds. A disconnect or changed policy must cancel the launch.
+        if (!allowed()) throw SyncFailure("Project access changed.")
+        val chat = launch.chat
+        if (chat != null) {
+            synchronized(lock) { open.values.find { it.chat == chat && it.describe().running } }?.let {
+                return@withLock ProjectSession(it.id, reused = true)
+            }
+        }
+        ProjectSession(startSession(launch, allowed))
+    }
+
+    private suspend fun startSession(launch: DesktopProjects.Launch? = null, allowed: () -> Boolean = { true }): String =
         withContext(Dispatchers.IO) {
             val number =
                 synchronized(lock) {
@@ -56,22 +77,27 @@ class PtyTerminalHost(
                     ++started
                 }
             val id = UUID.randomUUID().toString()
+            val argv = launch?.command ?: command
+            val bin = if (launch != null && argv != command) java.nio.file.Path.of(argv.first()).parent.toString() + ":" else ""
+            val tools = appCommands?.invoke()
+            val path = (tools?.let { "$it:" } ?: "") + bin + (System.getenv("PATH") ?: "/usr/bin:/bin")
+            check(allowed())
             val process =
-                PtyProcessBuilder(command.toTypedArray())
+                PtyProcessBuilder(argv.toTypedArray())
                     // The launcher may suppress its own colours. The interactive PTY and
                     // remote viewer both support indexed and full RGB escape sequences.
                     .setEnvironment(
                         (System.getenv() - "NO_COLOR") +
+                            mapOf("PATH" to path) +
                             mapOf("TERM" to "xterm-256color", "COLORTERM" to "truecolor") +
-                            (appCommands?.invoke()?.let { mapOf("ULTIMA_SESSION_ID" to id, "PATH" to "$it:${System.getenv("PATH") ?: "/usr/bin:/bin"}") }
-                                ?: emptyMap())
+                            (if (tools == null) emptyMap() else mapOf("ULTIMA_SESSION_ID" to id))
                     )
-                    .setDirectory(directory)
+                    .setDirectory(launch?.path?.toString() ?: directory)
                     .setInitialColumns(80)
                     .setInitialRows(24)
                     .start()
             val session =
-                Session(id, "Terminal $number", process, ::announce)
+                Session(id, "Terminal $number", process, ::announce, launch?.chat)
             synchronized(lock) { open[session.id] = session }
             announce()
             session.read()
@@ -106,6 +132,7 @@ class PtyTerminalHost(
         private val fallback: String,
         private val process: PtyProcess,
         private val changed: () -> Unit,
+        val chat: String?,
     ) : TerminalIo {
         private val ring = ByteArray(RING_BYTES)
         private var written = 0L

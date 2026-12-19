@@ -2,14 +2,100 @@ import CryptoKit
 import Foundation
 
 enum StartError: Error {
-    case unavailable, busy, denied, invalid, timeout, limit
+    case unavailable, busy, denied, invalid, timeout, limit, projectUnavailable, projectActive
 }
 
 extension SharedApp {
     var isEmulator: Bool { screenId.wholeMatch(of: /emulator-[0-9]{4,5}/) != nil }
 }
 
+struct ProjectQuery: Equatable {
+    enum Operation: String {
+        case list = "LIST", create = "CREATE", register = "IMPORT", chats = "CHATS"
+        case shell = "SHELL", new = "NEW", latest = "LATEST", resume = "RESUME"
+    }
+    static let root = "00000000-0000-0000-0000-000000000000"
+    let op: Operation
+    let id: String
+    let argument: String
+
+    init(_ op: Operation, _ id: String = ProjectQuery.root, argument: String = "") {
+        self.op = op
+        self.id = id
+        self.argument = argument
+    }
+
+    var launch: Bool { [.shell, .new, .latest, .resume].contains(op) }
+
+    func encode(password: String) throws -> String {
+        guard UUID(uuidString: id)?.wireID == id,
+              (id == Self.root) == [.list, .create, .register].contains(op),
+              argument.utf8.count <= 384, argument.rangeOfCharacter(from: .controlCharacters) == nil
+        else { throw StartError.invalid }
+        switch op {
+        case .register, .create:
+            guard !argument.isEmpty, !argument.hasPrefix("."), !argument.contains("/") else { throw StartError.invalid }
+        case .resume:
+            guard UUID(uuidString: argument)?.wireID == argument else { throw StartError.invalid }
+        case .list, .chats:
+            guard argument.isEmpty || (0...10000).contains(Int(argument) ?? -1) else { throw StartError.invalid }
+        default: guard argument.isEmpty else { throw StartError.invalid }
+        }
+        return "project\n\(id)\n\(op.rawValue)\t\(argument)\n\(password)"
+    }
+}
+
+struct ProjectItem: Identifiable, Equatable {
+    let id: String
+    let title: String
+    let detail: String
+
+    init(line: String) throws {
+        let fields = line.components(separatedBy: "\t")
+        guard fields.count == 3, UUID(uuidString: fields[0])?.wireID == fields[0], !fields[1].isEmpty
+        else { throw StartError.invalid }
+        id = fields[0]
+        title = fields[1]
+        detail = fields[2]
+    }
+}
+
+// Scoped to a verified computer by Workspace. A remembered launch never grants access.
+struct ProjectVisit: Identifiable {
+    let project: String
+    let session: String
+    let chat: String?
+    let title: String
+    let shell: Bool
+    let date = Date()
+    var id: String { session }
+
+    func terminal(on host: UUID, in sources: [SharedTerminal]) -> SharedTerminal? {
+        sources.first { $0.sourceDeviceId == host.wireID && $0.sessionId == session }
+    }
+}
+
+struct ProjectResults {
+    var rows: [ProjectItem] = []
+    var more = false
+    var loaded = false
+    var scope = ProjectQuery.root
+
+    mutating func apply(_ result: [String], _ query: ProjectQuery) throws {
+        guard let status = result.first, status == "done" || status == "more" else { throw StartError.invalid }
+        let items = try result.dropFirst().map { try ProjectItem(line: $0) }
+        let registering = query.op == .create || query.op == .register
+        let previous = scope == query.id && !query.argument.isEmpty ? rows : []
+        var ids = Set<String>()
+        rows = (registering ? items + previous : previous + items).filter { ids.insert($0.id).inserted }
+        scope = query.id
+        if !registering { more = status == "more" }
+        loaded = true
+    }
+}
+
 enum StartAction: Equatable {
+    case project(ProjectQuery)
     case terminal
     case manage(SharedTerminal, title: String?, epoch: UUID)
     case list
@@ -27,7 +113,7 @@ enum StartAction: Equatable {
     var purpose: String {
         switch self {
         case .terminal: return "start"
-        case .manage: return "manage"
+        case .manage, .project: return "manage"
         default: return "avd"
         }
     }
@@ -38,6 +124,7 @@ enum StartAction: Equatable {
         guard password.utf16.count <= 256, !emulator || password.isEmpty else { throw StartError.invalid }
         switch self {
         case .terminal: return password
+        case .project(let query): return try query.encode(password: password)
         case .manage(let terminal, let title, _):
             guard UUID(uuidString: terminal.sessionId)?.wireID == terminal.sessionId else { throw StartError.invalid }
             if let title {
@@ -59,12 +146,21 @@ enum StartAction: Equatable {
     func result(_ value: String) throws -> [String] {
         if !emulator {
             switch value {
+            case "project_error": throw StartError.projectUnavailable
+            case "project_active": throw StartError.projectActive
             case "limit": throw StartError.limit
             case "busy": throw StartError.busy
             case "not_allowed": throw StartError.denied
             default:
+                if case .project(let query) = self, !query.launch {
+                    guard value.hasPrefix("page/") else { throw StartError.invalid }
+                    let lines = String(value.dropFirst(5)).components(separatedBy: "\n")
+                    guard lines.first == "more" || lines.first == "done" else { throw StartError.invalid }
+                    return lines
+                }
                 guard value.hasPrefix("ok/"), (4...67).contains(value.utf8.count) else { throw StartError.invalid }
                 let id = String(value.dropFirst(3))
+                if case .project = self, UUID(uuidString: id)?.wireID != id { throw StartError.invalid }
                 if case .manage(let terminal, _, _) = self, id != terminal.sessionId { throw StartError.invalid }
                 return [id]
             }
@@ -75,7 +171,7 @@ enum StartAction: Equatable {
         default: break
         }
         switch self {
-        case .terminal, .manage: throw StartError.invalid
+        case .terminal, .manage, .project: throw StartError.invalid
         case .list:
             guard value.hasPrefix("ok/"), value.utf16.count <= 1453 else { throw StartError.invalid }
             let names = value.dropFirst(3).split(separator: "\n").map(String.init)

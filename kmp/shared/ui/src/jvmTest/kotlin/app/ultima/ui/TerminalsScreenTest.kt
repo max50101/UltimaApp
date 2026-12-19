@@ -11,6 +11,25 @@ import kotlin.test.*
 @OptIn(ExperimentalTestApi::class)
 class TerminalsScreenTest {
     @org.junit.Test(timeout = 30000)
+    fun projectPickerStartsOnlyTheSelectedComputersChat() =
+        runDesktopComposeUiTest(width = 1200, height = 850) {
+            val events = mutableListOf<TerminalsIntent>()
+            val project = ProjectRow("10000000-0000-0000-0000-000000000000", "Ultima", "main")
+            val chat = ProjectRow("20000000-0000-0000-0000-000000000000", "Project chat", "100")
+            val state = TerminalsState(projectsOpen = true,
+                sharing = TerminalSharingStatus(starters = listOf(RemoteStarter("pc", "PC", false))),
+                projects = mapOf("pc" to ProjectPage(listOf(project))),
+                chats = mapOf(("pc" to project.id) to ProjectPage(listOf(chat))))
+            setContent { WorkspaceTheme { ProjectsDialog(state, events::add) } }
+            onNodeWithText("PC").performClick()
+            onNodeWithText("Ultima  ·  main").performClick()
+            onNodeWithText("Project chat").performClick()
+            val resume = assertIs<TerminalsIntent.Project>(events.last())
+            assertEquals("pc", resume.device)
+            assertEquals(ProjectRequest(ProjectOp.RESUME, project.id, chat.id), resume.request)
+        }
+
+    @org.junit.Test(timeout = 30000)
     fun sharingAnApplicationIsSeparateFromEmulatorControls() =
         runDesktopComposeUiTest(width = 1400, height = 900) {
             val events = mutableListOf<TerminalsIntent>()

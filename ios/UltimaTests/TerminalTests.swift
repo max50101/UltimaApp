@@ -232,6 +232,39 @@ final class TerminalTests: XCTestCase {
         XCTAssertNil(history.recent)
     }
 
+    func testProjectVisitRequiresCurrentSessionOnSameComputer() {
+        let host = UUID()
+        let terminal = SharedTerminal(sourceDeviceId: host.wireID, sessionId: UUID().wireID,
+                                      sourceName: "Desktop", title: "Work", cols: 80, rows: 24)
+        let visit = ProjectVisit(project: UUID().wireID, session: terminal.sessionId,
+                                 chat: UUID().wireID, title: "Work", shell: false)
+        XCTAssertEqual(visit.terminal(on: host, in: [terminal]), terminal)
+        XCTAssertNil(visit.terminal(on: UUID(), in: [terminal]))
+        XCTAssertNil(visit.terminal(on: host, in: []))
+    }
+
+    func testProjectQueriesAndChatPicker() throws {
+        let project = UUID().wireID
+        let chat = UUID().wireID
+        let list = ProjectQuery(.chats, project)
+        let action = StartAction.project(list)
+        XCTAssertEqual(action.purpose, "manage")
+        XCTAssertFalse(action.emulator)
+        XCTAssertEqual(try action.request(password: "p\nw"), "project\n\(project)\nCHATS\t\np\nw")
+        let page = try action.result("page/done\n\(chat)\tBuild\t123")
+        var state = ProjectResults()
+        try state.apply(page, list)
+        XCTAssertEqual(state.rows.first?.id, chat)
+        XCTAssertEqual(state.scope, project)
+        XCTAssertThrowsError(try action.result("ok/\(chat)"))
+        XCTAssertThrowsError(try ProjectQuery(.resume, project, argument: "/tmp").encode(password: ""))
+        XCTAssertThrowsError(try ProjectQuery(.create, argument: "../path").encode(password: ""))
+        let resume = StartAction.project(ProjectQuery(.resume, project, argument: chat))
+        XCTAssertEqual(try resume.request(), "project\n\(project)\nRESUME\t\(chat)\n")
+        XCTAssertThrowsError(try resume.result("page/done"))
+        XCTAssertEqual(try resume.result("ok/\(chat)"), [chat])
+    }
+
     func testTerminalStartPolicy() throws {
         XCTAssertThrowsError(try StartAction.terminal.request(password: String(repeating: "a", count: 257)))
         XCTAssertThrowsError(try StartAction.list.request(password: "unexpected"))

@@ -2,6 +2,11 @@ package app.ultima.platform.desktop
 
 import app.ultima.domain.TERMINAL_SESSION_LIMIT
 import app.ultima.domain.TerminalIo
+import app.ultima.domain.ProjectRequest
+import app.ultima.domain.ProjectOp
+import app.ultima.domain.ProjectPage
+import app.ultima.domain.SyncFailure
+import java.nio.file.Files
 import java.io.ByteArrayOutputStream
 import kotlin.test.*
 import kotlinx.coroutines.CoroutineScope
@@ -13,6 +18,82 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 
 class PtyTerminalHostTest {
+    @Test
+    fun projectFolderRegistrationAndPtyStart() = runBlocking {
+        val work = Files.createTempDirectory("ultima-project-test")
+        val projects = DesktopProjects(work, work)
+        val shell = PtyTerminalHost(listOf("/bin/sh"), projects = projects)
+        try {
+            val name = "Test project; echo danger"
+            val created = projects.page(ProjectRequest(ProjectOp.CREATE, argument = name), true)
+            val path = work.resolve("Projects").resolve(name)
+            assertTrue(Files.isDirectory(path))
+            assertEquals(created, projects.page(ProjectRequest(ProjectOp.IMPORT, argument = path.toString()), false))
+            assertEquals(created, DesktopProjects(work).page(ProjectRequest(ProjectOp.LIST), true))
+            assertEquals(created, ProjectPage.decode(created.encode()))
+            for (bad in listOf("../escape", "/tmp", ".hidden", "a/b")) {
+                assertFailsWith<SyncFailure> { projects.page(ProjectRequest(ProjectOp.CREATE, argument = bad), true) }
+            }
+            val request = ProjectRequest(ProjectOp.SHELL, created.rows.single().id)
+            assertFailsWith<SyncFailure> { shell.startProject(request) { false } }
+            assertTrue(shell.sessions.value.isEmpty())
+            val io = assertNotNull(shell.io(shell.startProject(request).id))
+            Capture(this, io).use { output ->
+                io.input("pwd\n".encodeToByteArray())
+                waitFor(output::text, path.toRealPath().toString())
+            }
+            shell.closeAll()
+            Files.move(path, work.resolve("moved"))
+            Files.createSymbolicLink(path, work.resolve("moved"))
+            assertFailsWith<SyncFailure> { shell.startProject(request) }
+            Unit
+        } finally {
+            shell.closeAll()
+            work.toFile().deleteRecursively()
+        }
+    }
+
+    @Test
+    fun codexChatsAreScopedToTheRegisteredFolderAndResumeById() = runBlocking {
+        val work = Files.createTempDirectory("ultima-chat-test")
+        val cli = work.resolve("codex")
+        val id = java.util.UUID.randomUUID().toString()
+        val foreign = java.util.UUID.randomUUID().toString()
+        val projects = DesktopProjects(work, work, CodexChats(work.toString()))
+        val shell = PtyTerminalHost(projects = projects)
+        try {
+            Files.writeString(cli, """
+                #!/usr/bin/python3 -I
+                import json, sys, os
+                if sys.argv[1] == "app-server":
+                    for line in sys.stdin:
+                        msg = json.loads(line)
+                        if 'id' not in msg: continue
+                        params = msg['params']
+                        data = [] if 'cwd' not in params else [
+                            dict(id='$foreign', cwd='/other', name='Private'),
+                            dict(id='$id', cwd=params['cwd'], name='My chat', updatedAt=150)]
+                        print(json.dumps(dict(id=msg['id'],result=dict(data=data))),flush=True)
+                else:
+                    print(' '.join(sys.argv[1:]),os.getcwd(),flush=True)
+                    input()
+            """.trimIndent())
+            cli.toFile().setExecutable(true)
+            val project = projects.page(ProjectRequest(ProjectOp.CREATE, argument = "App"), false).rows.single()
+            val chats = projects.page(ProjectRequest(ProjectOp.CHATS, project.id), true)
+            assertEquals("My chat", chats.rows.single().name)
+            assertFailsWith<SyncFailure> { shell.startProject(ProjectRequest(ProjectOp.RESUME, project.id, foreign)) }
+            val opened = shell.startProject(ProjectRequest(ProjectOp.LATEST, project.id))
+            Capture(this, assertNotNull(shell.io(opened.id))).use { output ->
+                waitFor(output::text, "resume $id")
+            }
+            assertEquals(opened.copy(reused = true), shell.startProject(ProjectRequest(ProjectOp.RESUME, project.id, id)))
+        } finally {
+            shell.closeAll()
+            work.toFile().deleteRecursively()
+        }
+    }
+
     private val host = PtyTerminalHost(listOf("/bin/sh"))
 
     private fun waitFor(text: () -> String, expected: String) {
@@ -44,6 +125,8 @@ class PtyTerminalHostTest {
             kotlinx.coroutines.withTimeout(5000) { while (commands.directory == null) kotlinx.coroutines.delay(20) }
             val io = assertNotNull(shell.io(shell.start()))
             Capture(this, io).use { output ->
+                io.input("ultima initialize project\n".encodeToByteArray())
+                waitFor(output::text, "Received project\t")
                 io.input("ultima open telegram\n".encodeToByteArray())
                 waitFor(output::text, "Received open telegram")
                 io.input("ultima open unknown\n".encodeToByteArray())

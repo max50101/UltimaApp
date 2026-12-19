@@ -120,6 +120,10 @@ interface TerminalIo {
 
 /** Shell sessions started and owned by this application; nothing here uses the network. */
 interface TerminalHost {
+    suspend fun projects(request: ProjectRequest, remote: Boolean): ProjectPage = throw SyncFailure("Projects unavailable.")
+    suspend fun startProject(request: ProjectRequest, allowed: () -> Boolean = { true }): ProjectSession =
+        throw SyncFailure("Projects unavailable.")
+
     suspend fun start(): String
 
     suspend fun close(id: String)
@@ -226,6 +230,11 @@ interface TerminalSharing {
         throw SyncFailure("Remote emulator stop unavailable.")
     suspend fun startAvd(deviceId: String, id: String, headless: Boolean): Unit =
         throw SyncFailure("Remote emulator start unavailable.")
+
+    suspend fun projects(deviceId: String, password: String, request: ProjectRequest): ProjectPage =
+        throw SyncFailure("Remote projects unavailable.")
+    suspend fun startProject(deviceId: String, password: String, request: ProjectRequest): RemoteTerminal =
+        throw SyncFailure("Remote projects unavailable.")
 
     /** Opens the target's default shell. The caller must not store the password. */
     suspend fun startRemote(deviceId: String, password: String): RemoteTerminal =

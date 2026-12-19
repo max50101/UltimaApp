@@ -385,6 +385,12 @@ class TerminalSharingTest {
                             val size = stream.await<Resized>()
                             assertEquals(Resized("t1", 120, 40, source.deviceId), size.copy(counter = -1, data = ""))
 
+                            // Resize restarts the output collector. Wait for its snapshot before
+                            // sending bytes that the test expects specifically as output frames.
+                            val resized = withTimeout(15_000) { stream.await<Snapshot>() }
+                            assertEquals(120 to 40, resized.cols to resized.rows)
+                            assertEquals(end, resized.seq + terminalPayloadBytes(resized.data))
+
                             // A fresh attach gets a new bounded screen copy that ends exactly where
                             // the output stream stands.
                             host.print(ByteArray(TERMINAL_SNAPSHOT_MAX_BYTES + 5000) { 'z'.code.toByte() })
@@ -553,7 +559,17 @@ class TerminalSharingTest {
                         assertTrue(assertNotNull(seen) >= 0)
                         val base = Host()
                         val launches = AtomicInteger()
+                        val project = ProjectRow(UUID.randomUUID().toString(), "Private project", "main")
                         val host = object : TerminalHost by base {
+                            override suspend fun projects(request: ProjectRequest, remote: Boolean): ProjectPage {
+                                check(remote && request == ProjectRequest(ProjectOp.LIST))
+                                return ProjectPage(listOf(project))
+                            }
+                            override suspend fun startProject(request: ProjectRequest, allowed: () -> Boolean): ProjectSession {
+                                check(allowed())
+                                check(request == ProjectRequest(ProjectOp.SHELL, project.id))
+                                return ProjectSession(start())
+                            }
                             override suspend fun start(): String {
                                 val id = "remote-" + launches.incrementAndGet()
                                 base.session = TerminalSession(id, "private shell title", 80, 24, true, "Terminal 2")
@@ -587,6 +603,15 @@ class TerminalSharingTest {
                             assertFalse(wire.decodeToString().contains(secret))
                             line.inject(request)
                             assertFailsWith<SyncFailure> { viewer.startRemote(source.deviceId, secret) }
+                            delay(5_200)
+                            val page = viewer.projects(source.deviceId, secret, ProjectRequest(ProjectOp.LIST))
+                            assertEquals(listOf(project), page.rows)
+                            assertEquals(1, launches.get())
+                            delay(5_200)
+                            val opened = viewer.startProject(source.deviceId, secret, ProjectRequest(ProjectOp.SHELL, project.id))
+                            assertEquals("remote-2", opened.id)
+                            assertEquals(listOf(laptop.deviceId), sender.status.value.shares.getValue(opened.id).recipients)
+                            assertTrue(opened.input)
                             // Keep the cryptographic session alive but remove the local device record.
                             app.ultima.data.db.UltimaDatabase(first.driver).inboxQueries.clearDevices(source.accountId)
                             until("device removed") { sender.status.value.devices.isEmpty() }
@@ -594,7 +619,8 @@ class TerminalSharingTest {
                             assertFailsWith<SyncFailure> { viewer.startRemote(source.deviceId, secret) }
                             sender.configureStarts(policy.copy(startNew = false))
                             until("withdrawn") { viewer.status.value.starters.isEmpty() }
-                            assertEquals(1, launches.get())
+                            assertFailsWith<SyncFailure> { viewer.projects(source.deviceId, secret, ProjectRequest(ProjectOp.LIST)) }
+                            assertEquals(2, launches.get())
                         } finally {
                             jobs.forEach { it.cancelAndJoin() }
                         }

@@ -1,0 +1,122 @@
+package app.ultima.platform.desktop
+
+import app.ultima.domain.*
+import java.nio.file.*
+import java.nio.file.attribute.PosixFilePermissions
+import java.util.UUID
+import kotlinx.coroutines.*
+import kotlinx.serialization.json.*
+
+/** Only this workspace knows the mapping from a project UUID to a canonical local path. */
+class DesktopProjects(
+    workspace: Path,
+    private val home: Path = Path.of(System.getProperty("user.home")),
+    private val codex: CodexChats = CodexChats(),
+) {
+    private val index = workspace.resolve("projects.json")
+    private val entries by lazy {
+        if (Files.notExists(index)) linkedMapOf() else
+            Json.parseToJsonElement(Files.readString(index)).jsonObject.entries.associateTo(linkedMapOf()) {
+                require(ProjectRequest.uuid.matches(it.key))
+                it.key to Path.of(it.value.jsonPrimitive.content)
+            }
+    }
+
+    private fun save() {
+        val temp = Files.createTempFile(index.parent, "projects-", ".tmp",
+            PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString("rw-------")))
+        try {
+            Files.writeString(temp, buildJsonObject { entries.forEach { (id, path) -> put(id, path.toString()) } }.toString())
+            Files.move(temp, index, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)
+        } finally {
+            Files.deleteIfExists(temp)
+        }
+    }
+
+    private fun folder(request: ProjectRequest, remote: Boolean): Path {
+        val input = Path.of(request.argument)
+        val create = request.op == ProjectOp.CREATE
+        if (!remote && input.isAbsolute) {
+            if (create) Files.createDirectory(input)
+            return input.toRealPath()
+        }
+        // Remote registration can only address one visible child of the host's Projects folder.
+        if (input.isAbsolute || input.nameCount != 1 || request.argument.startsWith(".") ||
+            input.toString() != request.argument) throw SyncFailure("Use a folder name under ~/Projects.")
+        val root = home.toRealPath().resolve("Projects")
+        if (create && Files.notExists(root)) Files.createDirectory(root)
+        val path = root.resolve(input)
+        require(root.toRealPath() == root && !Files.isSymbolicLink(path))
+        if (create) Files.createDirectory(path)
+        require(path.toRealPath() == path)
+        return path
+    }
+
+    private fun row(id: String, path: Path): ProjectRow {
+        if (!Files.isDirectory(path) || path.toRealPath() != path)
+            return ProjectRow(id, cleanLabel(path.fileName.toString()), "Folder missing")
+        val branch = runCatching {
+            val head = path.resolve(".git/HEAD")
+            require(!Files.isSymbolicLink(path.resolve(".git")) && Files.isRegularFile(head, LinkOption.NOFOLLOW_LINKS))
+            val ref = Files.newInputStream(head).use { it.readNBytes(256).decodeToString().trim() }
+            if (ref.startsWith("ref: refs/heads/")) ref.removePrefix("ref: refs/heads/") else "Git"
+        }.getOrNull()
+        return ProjectRow(id, cleanLabel(path.fileName.toString()), cleanLabel(branch ?: "Folder"))
+    }
+
+    @Synchronized private fun register(request: ProjectRequest, remote: Boolean): ProjectRow {
+        val projects = entries
+        val path = folder(request, remote)
+        require(path.parent != null && Files.isDirectory(path) && path.fileName.toString().isNotBlank())
+        projects.entries.find { it.value == path }?.let { return row(it.key, path) }
+        val id = UUID.randomUUID().toString()
+        projects[id] = path
+        try { save() } catch (e: Exception) { projects.remove(id); throw e }
+        return row(id, path)
+    }
+
+    @Synchronized private fun resolve(id: String): Path {
+        val path = entries[id] ?: throw SyncFailure("Project unavailable. Refresh Projects.")
+        if (!Files.isDirectory(path) || path.toRealPath() != path) throw SyncFailure("Project folder moved or missing.")
+        return path
+    }
+
+    @Synchronized private fun snapshot() = entries.toList()
+
+    suspend fun page(request: ProjectRequest, remote: Boolean): ProjectPage = withContext(Dispatchers.IO) {
+        require(request.valid())
+        val rows = when (request.op) {
+            ProjectOp.CREATE, ProjectOp.IMPORT -> listOf(register(request, remote))
+            ProjectOp.LIST -> snapshot().drop(request.offset).take(16).map { (id, path) -> row(id, path) }
+            ProjectOp.CHATS -> codex.list(resolve(request.id), request.offset + 16).drop(request.offset)
+            else -> throw SyncFailure("Invalid project operation.")
+        }
+        val page = mutableListOf<ProjectRow>()
+        for (next in rows) {
+            if (ProjectPage(page + next).encode().encodeToByteArray().size > 1480) break
+            page.add(next)
+        }
+        ProjectPage(page, rows.size > page.size)
+    }
+
+    internal data class Launch(val path: Path, val command: List<String>, val chat: String?)
+
+    internal suspend fun prepare(request: ProjectRequest, shell: List<String>): Launch = withContext(Dispatchers.IO) {
+        require(request.valid() && request.launch)
+        val path = resolve(request.id)
+        if (request.op == ProjectOp.SHELL) return@withContext Launch(path, shell, null)
+        val executable = codex.executable()
+        val chat = when (request.op) {
+            ProjectOp.NEW -> null
+            ProjectOp.LATEST -> codex.list(path, 1).firstOrNull()?.id ?: throw SyncFailure("No saved chats in this project.")
+            else -> codex.list(path, 10016, request.argument).find { it.id == request.argument }?.id
+                ?: throw SyncFailure("Chat unavailable in this project.")
+        }
+        val args = listOf(executable) + (if (chat == null) emptyList() else listOf("resume", chat))
+        Launch(resolve(request.id), args, chat)
+    }
+}
+
+internal fun cleanLabel(text: String) = text.map {
+    if (it.isISOControl() || it.category == CharCategory.FORMAT || it == '\u2028' || it == '\u2029') ' ' else it
+}.joinToString("").trim().take(80).ifBlank { "Untitled" }

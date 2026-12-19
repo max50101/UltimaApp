@@ -2,6 +2,7 @@ plugins { alias(libs.plugins.jvm) }
 kotlin { jvmToolchain(21) }
 dependencies {
     implementation(project(":shared:domain")); implementation(libs.coroutines); testImplementation(kotlin("test"))
+    implementation(libs.serialization) // Codex app-server JSON-RPC and the workspace project index.
     // Terminals (ADR-026): PTY sessions and the Swing terminal widget stay inside this module.
     implementation(libs.pty4j); implementation(libs.jediterm.core); implementation(libs.jediterm.ui)
     // Server discovery (ADR-032).

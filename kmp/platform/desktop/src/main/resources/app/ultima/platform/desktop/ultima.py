@@ -101,7 +101,12 @@ def browse(path):
 
 
 def main(args):
-    if args == ['files'] or (len(args) == 2 and args[0] == 'files'):
+    if args in (['initialize', 'project'], ['project', 'init']):
+        reply = request('project', os.getcwd())
+        print(reply)
+        if not reply.startswith('Registered '):
+            sys.exit(1)
+    elif args == ['files'] or (len(args) == 2 and args[0] == 'files'):
         browse(os.path.abspath(args[1]) if len(args) == 2 else '')
     elif len(args) == 2 and args[0] in ('preview', 'send', 'download'):
         if args[0] == 'preview':
@@ -116,7 +121,7 @@ def main(args):
         if args[0] == 'open' and not reply.startswith('Sharing '):
             sys.exit(1)
     else:
-        sys.exit('Usage: ultima files [folder] | ultima preview|send|download FILE | ultima apps | ultima open telegram|chrome|chromium|studio | ultima stop')
+        sys.exit('Usage: ultima initialize project | ultima files [folder] | ultima preview|send|download FILE | ultima apps | ultima open telegram|chrome|chromium|studio | ultima stop')
 
 
 try:
