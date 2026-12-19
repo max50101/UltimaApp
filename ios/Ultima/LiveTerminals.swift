@@ -20,8 +20,11 @@ struct LiveTerminals: View {
     let computer: AccountDevice?
     @Environment(Workspace.self) private var workspace
 
-    init(computer: AccountDevice? = nil, initial: ViewerTarget? = nil) {
+    let projects: Bool
+
+    init(computer: AccountDevice? = nil, initial: ViewerTarget? = nil, projects: Bool = false) {
         self.computer = computer
+        self.projects = projects
         _selected = State(initialValue: initial)
     }
 
@@ -63,7 +66,6 @@ struct LiveTerminals: View {
     @State private var attempt = UUID()
     @State private var starter: TerminalStartGrant?
     @State private var showStart = false
-    @State private var showingProjects = false
     @State private var projectPage: ProjectResults = .init()
     @State private var chatPage: ProjectResults = .init()
     @State private var password = ""
@@ -161,7 +163,7 @@ struct LiveTerminals: View {
                         }
                     }
                 } else if let sources, selected == nil {
-                    if showingProjects, let computer {
+                    if projects, let computer {
                         ProjectsPanel(host: computer, grant: starter, projects: projectPage, chats: chatPage, sources: sources,
                                       busy: startTask != nil, message: startMessage) { query, secret in
                             guard let starter else { return }
@@ -171,13 +173,12 @@ struct LiveTerminals: View {
                         } openSession: { terminal in
                             guard let current = self.sources?.first(where: { $0.id == terminal.id }),
                                   current.sourceDeviceId == computer.id.wireID, startTask == nil else { return }
-                            showingProjects = false
                             selected = .terminal(current)
                             restart()
+                        } reconnect: {
+                            restart()
                         } done: {
-                            showingProjects = false
-                            startMessage = nil
-                            chatPage = .init()
+                            workspace.projectHost = nil
                         }
                     } else {
                         directory(sources).disabled(startTask != nil)
@@ -236,7 +237,11 @@ struct LiveTerminals: View {
                         }
                     }
                 }
-                if computer != nil {
+                if projects && selected == nil && (sources == nil || failure != nil || workspace.route.offline) {
+                    ToolbarItem(placement: .topBarLeading) {
+                        Button("Computers", systemImage: "chevron.left") { workspace.projectHost = nil }
+                    }
+                } else if computer != nil && (!projects || selected != nil) {
                     ToolbarItem(placement: .topBarLeading) {
                         Button("Disconnect", systemImage: "power") {
                             disconnected = true
@@ -469,7 +474,6 @@ struct LiveTerminals: View {
                                 title: label ?? (query.op == .shell ? "Terminal" : "Codex"), shell: query.op == .shell)
                             workspace.projectVisits[computer.id] = [visit] + Array(existing.filter { $0.session != id }.prefix(49))
                         }
-                        showingProjects = false
                         chatPage = .init()
                         launched[terminal.id] = terminal
                         selected = .terminal(terminal)
@@ -487,7 +491,12 @@ struct LiveTerminals: View {
                 case StartError.limit: startMessage = "Six terminals are open. Close one on the computer first."
                 case StartError.busy: startMessage = "The computer is busy. Try again in a few seconds."
                 case StartError.denied: startMessage = "Start refused. Check the password and desktop settings."
-                default: startMessage = "Couldn’t confirm the start. Check the terminal list before trying again."
+                default:
+                    if case .project(let query) = action, !query.launch {
+                        startMessage = "Couldn’t load the result. Check the connection to the computer and try again."
+                    } else {
+                        startMessage = "Couldn’t confirm the start. Check the terminal list before trying again."
+                    }
                 }
             }
         }
@@ -631,10 +640,9 @@ struct LiveTerminals: View {
                     Label("Relay connected", systemImage: "checkmark.circle")
                         .font(.caption).foregroundStyle(.green)
                 }
-                if computer != nil {
+                if let computer {
                     Button {
-                        startMessage = nil
-                        showingProjects = true
+                        workspace.openProjects(on: computer.id)
                     } label: { Label("Projects", systemImage: "folder") }
                     .disabled(operation != nil)
                 }
@@ -780,10 +788,6 @@ struct LiveTerminals: View {
                         }
                         reconnecting = false
                         apps = shares
-                        if let computer, workspace.projectHost == computer.id {
-                            workspace.projectHost = nil
-                            showingProjects = true
-                        }
                         workspace.history.reconcileApps(shares, computer: computer?.id)
                         sources = list
                         workspace.history.reconcile(list, computer: computer?.id)

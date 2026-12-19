@@ -38,13 +38,43 @@ class TerminalSettingsTest {
     private class Vault : CredentialStore {
         val records = mutableMapOf<String, String>()
         var available = true
-        override suspend fun read(key: String) = if (available) records[key] else null
+        var missNextRead = false
+        override suspend fun read(key: String): String? {
+            if (missNextRead) {
+                missNextRead = false
+                return null
+            }
+            return if (available) records[key] else null
+        }
         override suspend fun write(key: String, credential: String): Boolean {
             if (!available) return false
             records[key] = credential
             return true
         }
         override suspend fun remove(key: String) = records.remove(key) != null
+    }
+
+    @Test
+    fun temporaryKeyringMissDoesNotDisarmOrBypassPasswordChecks() = runBlocking {
+        val path = Files.createTempDirectory("ultima-start-").resolve("ultima.db")
+        val store = Vault()
+        openDesktopDatabase(path).use { driver ->
+            val settings = SqlTerminalSettings(driver, Dispatchers.Unconfined)
+            val access = RemoteStartAccess(driver, Dispatchers.Unconfined, store, path.toString())
+            access.configure(guarded, "local test", reenable = true)
+            settings.save(guarded)
+            store.missNextRead = true
+            assertFalse(access.verify("wrong"))
+            assertEquals(1, settings.failedStarts())
+            assertTrue(access.enabled)
+            assertTrue(settings.load().startNew)
+            store.missNextRead = true
+            assertTrue(access.verify("local test"))
+            store.available = false
+            assertFalse(access.verify("local test"))
+            assertFalse(access.enabled)
+            assertFalse(settings.load().startNew)
+        }
     }
 
     @Test

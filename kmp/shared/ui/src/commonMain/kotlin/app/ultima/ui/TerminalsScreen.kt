@@ -475,7 +475,7 @@ fun TerminalsScreen(
                         )
                     val terminal: @Composable (Modifier) -> Unit = { modifier ->
                         // Swing draws above Compose popups. The desktop keeps the widget and shell alive.
-                        if (prompt != null || appSettings || fileSettings || menu != null) Box(modifier)
+                        if (state.projectsOpen || prompt != null || appSettings || fileSettings || menu != null) Box(modifier)
                         else if (settingsOpen && (viewing != null || current != null))
                             Box(
                                 modifier.background(ShellSurface, RoundedCornerShape(14.dp)),

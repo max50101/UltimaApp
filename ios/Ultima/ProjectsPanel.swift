@@ -1,5 +1,48 @@
 import SwiftUI
 
+struct ProjectComputers: View {
+    let directory: DeviceDirectory
+    @Environment(Workspace.self) private var workspace
+
+    var body: some View {
+        NavigationStack {
+            Group {
+                if directory.verifiedIDs.isEmpty {
+                    ContentUnavailableView("No verified computers", systemImage: "lock.shield",
+                        description: Text("Verify a computer on Home to open its projects."))
+                } else {
+                    List {
+                        Section("Choose a computer") {
+                            ForEach(directory.others.filter { directory.verifiedIDs.contains($0.id) }) { host in
+                                Button { workspace.openProjects(on: host.id) } label: {
+                                    HStack(spacing: 14) {
+                                        Image(systemName: "desktopcomputer").font(.title2).foregroundStyle(Color.brand)
+                                        VStack(alignment: .leading, spacing: 5) {
+                                            Text(host.name).font(.headline)
+                                            Text(host.presence(after: directory.sampledAt.duration(to: .now).components.seconds))
+                                                .font(.footnote).foregroundStyle(.secondary)
+                                            if let items = workspace.projectNames[host.id], !items.isEmpty {
+                                                Text(items.prefix(4).map(\.title).joined(separator: " · "))
+                                                    .font(.subheadline).lineLimit(2).privacySensitive()
+                                            }
+                                        }
+                                        Spacer()
+                                        Image(systemName: "chevron.right").font(.caption).foregroundStyle(.secondary)
+                                    }.padding(.vertical, 8).contentShape(Rectangle())
+                                }.buttonStyle(.plain)
+                            }
+                        }
+                        Section("Register a folder") {
+                            Text("In an Ultima terminal on the computer, open the folder and run")
+                            Text("ultima initialize project").font(.callout.monospaced()).textSelection(.enabled)
+                        }
+                    }.refreshable { await workspace.refresh() }
+                }
+            }.navigationTitle("Projects")
+        }
+    }
+}
+
 struct ProjectsPanel: View {
     let host: AccountDevice
     let grant: TerminalStartGrant?
@@ -10,6 +53,7 @@ struct ProjectsPanel: View {
     let message: String?
     let perform: (ProjectQuery, String) -> Void
     let openSession: (SharedTerminal) -> Void
+    let reconnect: () -> Void
     let done: () -> Void
     @Environment(Workspace.self) private var workspace
     @State private var selected: ProjectItem?
@@ -23,9 +67,18 @@ struct ProjectsPanel: View {
     @State private var secret = ""
     @State private var resume: ProjectItem?
 
-    private var allowed: Bool {
-        guard let grant, !busy else { return false }
-        return !grant.password || (!secret.isEmpty && secret.utf16.count <= 256)
+    private struct PasswordRequest: Identifiable {
+        let id: UUID
+        let query: ProjectQuery
+        let title: String
+    }
+    @State private var pending: PasswordRequest?
+
+    private var allowed: Bool { grant != nil && !busy }
+    private var validSecret: Bool { !secret.isEmpty && secret.utf16.count <= 256 }
+
+    private var needsFirstLoad: Bool {
+        !projects.loaded && (workspace.projectNames[host.id] ?? []).isEmpty
     }
 
     private var visits: [ProjectVisit] { workspace.projectVisits[host.id] ?? [] }
@@ -34,8 +87,25 @@ struct ProjectsPanel: View {
     }
 
     private func send(_ op: ProjectQuery.Operation, _ argument: String = "", project: ProjectItem? = nil) {
-        guard allowed else { return }
-        perform(ProjectQuery(op, project?.id ?? selected?.id ?? ProjectQuery.root, argument: argument), secret)
+        guard let grant, !busy else { return }
+        let query = ProjectQuery(op, project?.id ?? selected?.id ?? ProjectQuery.root, argument: argument)
+        if grant.password && op != .create && op != .register && !(op == .list && needsFirstLoad) {
+            let title: String
+            switch op {
+            case .list: title = "Refresh projects"
+            case .chats: title = "Load Codex chats"
+            case .shell: title = "Open terminal"
+            case .new: title = "Start a new chat"
+            case .latest: title = "Continue latest chat"
+            case .resume: title = "Resume chat"
+            case .create, .register: return
+            }
+            secret = ""
+            pending = PasswordRequest(id: grant.id, query: query, title: title)
+            return
+        }
+        guard !grant.password || validSecret else { return }
+        perform(query, grant.password ? secret : "")
         secret = ""
     }
 
@@ -53,12 +123,13 @@ struct ProjectsPanel: View {
         ScrollView {
             VStack(alignment: .leading, spacing: 16) {
                 HStack {
-                    Button(picker ? selected?.title ?? "Project" : selected == nil ? "Remote" : "Projects",
+                    Button(picker ? selected?.title ?? "Project" : selected == nil ? "Computers" : "Projects",
                            systemImage: "chevron.left", action: back).lineLimit(1)
                     Spacer()
                     if selected == nil {
                         Button("Add project", systemImage: "plus") {
                             folder = ""
+                            secret = ""
                             adding = true
                         }.labelStyle(.iconOnly).frame(minWidth: 44, minHeight: 44).disabled(grant == nil)
                     } else if picker {
@@ -72,25 +143,56 @@ struct ProjectsPanel: View {
                         }.accessibilityLabel("Project actions").disabled(!allowed)
                     }
                 }.disabled(busy).tint(.brand)
+                if selected == nil {
+                    Text("Projects").font(.largeTitle.bold())
+                    Label(host.name, systemImage: "desktopcomputer").foregroundStyle(.secondary)
+                }
                 if grant == nil {
-                    Text("Remote starts are unavailable. Check sharing, typing and remote starts on the computer.")
-                        .font(.footnote).foregroundStyle(.secondary)
-                } else if grant?.password == true {
+                    VStack(alignment: .leading, spacing: 8) {
+                        Label("Project access is off or offline", systemImage: "lock").font(.headline)
+                        Text("Open Ultima on \(host.name). In Settings → Privacy, enable terminal sharing, typing and “Let my devices start terminals on this computer”.")
+                            .font(.subheadline)
+                        Button("Reconnect", systemImage: "arrow.clockwise", action: reconnect)
+                            .buttonStyle(.bordered)
+                    }.projectCard()
+                } else if grant?.password == true && selected == nil && needsFirstLoad {
+                    Text("Enter this computer’s remote start password to load its projects.")
+                        .font(.subheadline)
                     SecureField("Remote start password", text: $secret)
                         .autocorrectionDisabled().textInputAutocapitalization(.never).textFieldStyle(.roundedBorder)
+                        .disabled(busy)
+                        .onSubmit { send(.list) }
+                    Button { send(.list) } label: {
+                        Label("Load projects", systemImage: "arrow.clockwise")
+                            .frame(maxWidth: .infinity, minHeight: 34)
+                    }.buttonStyle(.borderedProminent).tint(.brand).disabled(!allowed || !validSecret)
                 }
                 if busy { ProgressView("Waiting for the computer…") }
                 if let message { Text(message).font(.footnote).foregroundStyle(.secondary) }
                 if let selected {
                     if picker { chatPicker(selected) } else { detail(selected) }
-                } else { catalog }
+                } else if !needsFirstLoad || grant?.password == false { catalog }
             }
             .padding(.horizontal, 18).padding(.bottom, 30)
         }
         .background(Color(uiColor: .systemGroupedBackground))
         .scrollDismissesKeyboard(.interactively)
         .privacySensitive()
-        .sheet(isPresented: $adding) { addSheet }
+        .sheet(isPresented: $adding, onDismiss: { secret = "" }) { addSheet }
+        .sheet(item: $pending, onDismiss: { secret = "" }) { request in
+            NavigationStack {
+                Form {
+                    Section(host.name) {
+                        SecureField("Remote start password", text: $secret)
+                            .autocorrectionDisabled().textInputAutocapitalization(.never)
+                            .onSubmit { confirm(request) }
+                        Button(request.title) { confirm(request) }.disabled(!allowed || !validSecret)
+                    }
+                }
+                .navigationTitle(request.title).navigationBarTitleDisplayMode(.inline)
+                .toolbar { ToolbarItem(placement: .cancellationAction) { Button("Cancel") { pending = nil } } }
+            }.presentationDetents([.medium, .large])
+        }
         .confirmationDialog("Resume this conversation?", isPresented: Binding(
             get: { resume != nil }, set: { if !$0 { resume = nil } }
         ), titleVisibility: .visible, presenting: resume) { item in
@@ -99,8 +201,17 @@ struct ProjectsPanel: View {
         } message: { item in Text("\(item.title) on \(host.name)") }
         .task(id: grant?.id) {
             secret = ""
+            pending = nil
+            adding = false
             if grant?.password == false && selected == nil { send(.list) }
         }
+    }
+
+    private func confirm(_ request: PasswordRequest) {
+        guard pending != nil, grant?.id == request.id, allowed, validSecret else { return }
+        perform(request.query, secret)
+        secret = ""
+        pending = nil
     }
 
     private func searchBox(_ hint: String, _ query: Binding<String>) -> some View {
@@ -131,7 +242,6 @@ struct ProjectsPanel: View {
     }
 
     @ViewBuilder private var catalog: some View {
-        Text("Projects").font(.largeTitle.bold())
         searchBox("Search projects", $search)
         HStack {
             Text(alphabetical ? "By name" : "Recent").font(.title2.bold())
@@ -186,7 +296,7 @@ struct ProjectsPanel: View {
             }
             Spacer(minLength: 0)
             if grant != nil { Label("Online", systemImage: "circle.fill").font(.caption.bold()).foregroundStyle(.green) }
-            else { Text("Unavailable").font(.caption).foregroundStyle(.secondary) }
+            else { Text("Saved").font(.caption).foregroundStyle(.secondary) }
             if compact { Image(systemName: "chevron.right").font(.caption).foregroundStyle(.secondary) }
         }
     }
@@ -331,7 +441,8 @@ struct ProjectsPanel: View {
     }
 
     private var canRegister: Bool {
-        allowed && !folder.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty &&
+        allowed && (grant?.password != true || validSecret) &&
+            !folder.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty &&
             !folder.contains("/") && !folder.hasPrefix(".") && folder.utf8.count <= 384
     }
 }

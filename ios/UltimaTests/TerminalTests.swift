@@ -4,6 +4,20 @@ import XCTest
 
 final class TerminalTests: XCTestCase {
     @MainActor
+    func testProjectsTabOpensWithoutStartingATerminal() {
+        let app = XCUIApplication()
+        app.launch()
+        let projects = app.tabBars.buttons["Projects"]
+        XCTAssertTrue(projects.waitForExistence(timeout: 12))
+        projects.tap()
+        XCTAssertTrue(projects.isSelected)
+        XCTAssertTrue(app.tabBars.buttons["Remote"].exists)
+        XCTAssertFalse(app.secureTextFields["Remote start password"].exists)
+        app.tabBars.buttons["Home"].tap()
+        XCTAssertTrue(app.tabBars.buttons["Home"].isSelected)
+    }
+
+    @MainActor
     func testNotificationSettings() {
         let app = XCUIApplication()
         app.launch()
@@ -246,6 +260,13 @@ final class TerminalTests: XCTestCase {
     func testProjectQueriesAndChatPicker() throws {
         let project = UUID().wireID
         let chat = UUID().wireID
+        let catalog = ProjectQuery(.list)
+        let load = StartAction.project(catalog)
+        XCTAssertEqual(try load.request(password: "example"), "project\n\(ProjectQuery.root)\nLIST\t\nexample")
+        var projects = ProjectResults()
+        try projects.apply(load.result("page/done\n\(project)\tAiMusic\tmain"), catalog)
+        XCTAssertEqual(projects.rows.first?.title, "AiMusic")
+        XCTAssertEqual(projects.rows.first?.id, project)
         let list = ProjectQuery(.chats, project)
         let action = StartAction.project(list)
         XCTAssertEqual(action.purpose, "manage")

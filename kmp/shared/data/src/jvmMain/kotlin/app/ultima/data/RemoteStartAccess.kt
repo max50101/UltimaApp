@@ -99,7 +99,12 @@ class RemoteStartAccess(
         throw SyncFailure("Unlock the system key store or set the remote start password again on this computer.")
 
     // The existing Linux and macOS stores accept 64 hex digits. Use 16 bytes each for salt and hash.
-    private suspend fun verifier() = store.read(entry)?.let { Hex.decode(it, 32) }
+    private suspend fun verifier(): ByteArray? {
+        // A temporary keyring failure and a missing entry can both return null.
+        // Retry only the local read, never the password check or the remote command.
+        val record = store.read(entry) ?: store.read(entry) ?: return null
+        return Hex.decode(record, 32)
+    }
 
     private suspend fun derive(password: String, salt: ByteArray): ByteArray =
         withContext(Dispatchers.Default) {

@@ -46,7 +46,7 @@ final class Demo {
 
 @Observable @MainActor
 final class Workspace {
-    enum Tab { case home, tasks, remote, inbox }
+    enum Tab { case home, tasks, projects, remote, inbox }
     var tab = Tab.home
     private(set) var board: TaskBoardStore?
     private(set) var boardIssue: String?
@@ -110,6 +110,7 @@ final class Workspace {
     }
 
     func disconnectViewer() {
+        projectHost = nil
         requested = nil
         computerID = nil
         tab = .home
@@ -126,8 +127,12 @@ final class Workspace {
     private(set) var computerID: UUID?
     var verifying: AccountDevice?
 
-    func openRemote(computer: UUID? = nil, resume: Bool = false, projects: Bool = false) {
-        projectHost = projects ? computer : nil
+    func openProjects(on computer: UUID) {
+        projectHost = computer
+        tab = .projects
+    }
+
+    func openRemote(computer: UUID? = nil, resume: Bool = false) {
         computerID = computer
         requested = resume && history.recent?.sourceDeviceId == computer?.wireID ? history.recent : nil
         tab = .remote
@@ -212,6 +217,7 @@ final class Workspace {
             projectVisits = projectVisits.filter { directory.verifiedIDs.contains($0.key) }
             projectNames = projectNames.filter { directory.verifiedIDs.contains($0.key) }
             if let computerID, !directory.verifiedIDs.contains(computerID) { requested = nil }
+            if let projectHost, !directory.verifiedIDs.contains(projectHost) { self.projectHost = nil }
         } else {
             clearSessions()
         }
@@ -274,6 +280,24 @@ private struct WorkspaceTabs: View {
                 }
             }
             .tabItem { Label("Tasks", systemImage: "checkmark.circle") }.tag(Workspace.Tab.tasks)
+            Group {
+                switch workspace.status {
+                case .connected(let directory):
+                    if workspace.tab == .projects {
+                        if let id = workspace.projectHost, let computer = directory.computer(id) {
+                            LiveTerminals(computer: computer, projects: true).id(id)
+                        } else {
+                            ProjectComputers(directory: directory)
+                        }
+                    } else { Color.clear }
+                case .loading: ProgressView("Loading devices…")
+                case .failed(let reason): failure(reason)
+                case .demo:
+                    ContentUnavailableView("Pair a computer", systemImage: "folder",
+                        description: Text("Pair and verify a computer on Home to open its projects."))
+                }
+            }
+            .tabItem { Label("Projects", systemImage: "folder") }.tag(Workspace.Tab.projects)
             Group {
                 switch workspace.status {
                 case .demo:
@@ -366,7 +390,8 @@ private struct WorkspaceTabs: View {
                 do { try await Task.sleep(for: .seconds(15)) } catch { return }
                 if case .demo = workspace.status { return }
                 if workspace.route.offline { continue }
-                if workspace.tab == .remote, case .connected = workspace.status {
+                if (workspace.tab == .remote || (workspace.tab == .projects && workspace.projectHost != nil)),
+                   case .connected = workspace.status {
                     if alerts.enabled && alerts.desktops { await alerts.checkDesktops() }
                     continue
                 }

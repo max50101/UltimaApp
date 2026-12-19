@@ -11,6 +11,41 @@ import kotlin.test.*
 @OptIn(ExperimentalTestApi::class)
 class TerminalsScreenTest {
     @org.junit.Test(timeout = 30000)
+    fun projectsHideNativeSurfacesAndRestoreTheSameTerminalOnDismiss() =
+        runDesktopComposeUiTest(width = 1200, height = 850) {
+            val project = ProjectRow("10000000-0000-0000-0000-000000000000", "AiMusic", "main")
+            var state by mutableStateOf(TerminalsState(sessions(1), "t1",
+                projects = mapOf(null to ProjectPage(listOf(project)))))
+            val events = mutableListOf<TerminalsIntent>()
+            setContent {
+                WorkspaceTheme {
+                    TerminalsScreen(
+                        state, events::add,
+                        surface = { session, _ -> Text("shell ${session.id}") },
+                        remoteSurface = { session, _ -> Text("shell ${session.id}") },
+                    )
+                }
+            }
+            val remote = RemoteTerminal("pc", "PC", "r1", "Shell", 120, 40)
+            for (viewing in listOf(null, remote)) {
+                state = state.copy(viewing = viewing)
+                val shell = onNodeWithText("shell ${viewing?.id ?: "t1"}")
+                shell.assertIsDisplayed()
+                onNodeWithText("Projects").performClick()
+                val action = assertIs<TerminalsIntent.Project>(events.last())
+                assertNull(action.device)
+                assertEquals(ProjectRequest(ProjectOp.LIST), action.request)
+                state = state.copy(projectsOpen = true)
+                shell.assertDoesNotExist()
+                onNodeWithText("AiMusic  ·  main").assertIsDisplayed()
+                onNodeWithText("Done").performClick()
+                assertEquals(TerminalsIntent.CloseProjects, events.last())
+                state = state.copy(projectsOpen = false)
+                shell.assertIsDisplayed()
+            }
+        }
+
+    @org.junit.Test(timeout = 30000)
     fun projectPickerStartsOnlyTheSelectedComputersChat() =
         runDesktopComposeUiTest(width = 1200, height = 850) {
             val events = mutableListOf<TerminalsIntent>()
