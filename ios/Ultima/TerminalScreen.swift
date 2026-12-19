@@ -26,7 +26,30 @@ struct TerminalScreen {
     private var escape = ""
     private var ignoring = false
     private var pending = Data()
-    private var expected: Int64?
+    private(set) var expected: Int64?
+    private var continuations: Set<Int> = []
+
+    // Reconstruct hard lines up to the cursor, including output that wrapped on a narrow phone.
+    var promptLines: [String] {
+        guard !alternate, cursor, x == lines[y].count else { return [] }
+        return recentLines
+    }
+
+    var recentLines: [String] {
+        guard !alternate else { return [] }
+        let start = max(0, history.count + y - 512)
+        var result: [String] = []
+        for i in start...(history.count + y) {
+            let text = i < history.count ? history[i] :
+                String(String.UnicodeScalarView(lines[i - history.count].map(\.scalar)))
+            if continuations.contains(discarded + i), !result.isEmpty {
+                result[result.count - 1].append(text)
+            } else {
+                result.append(text)
+            }
+        }
+        return result
+    }
     private var saved: (Int, Int) = (0, 0)
 
     init(cols: Int, rows: Int) throws {
@@ -59,7 +82,11 @@ struct TerminalScreen {
         for scalar in text.unicodeScalars { consume(scalar) }
     }
 
-    private mutating func advance() {
+    private mutating func advance(wrapped: Bool = false) {
+        defer {
+            let index = discarded + history.count + y
+            if wrapped { continuations.insert(index) } else { continuations.remove(index) }
+        }
         if y + 1 < lines.count { y += 1 }
         else {
             let row = lines.removeFirst()
@@ -68,6 +95,7 @@ struct TerminalScreen {
             if history.count == 1000 {
                 history.removeFirst(100)
                 discarded += 100
+                continuations = continuations.filter { $0 >= discarded }
             }
             history.append(String(String.UnicodeScalarView(row.map(\.scalar))))
         }
@@ -104,7 +132,7 @@ struct TerminalScreen {
         case 13: x = 0
         case 0...31, 127...159: break
         default:
-            if x >= width { x = 0; advance() }
+            if x >= width { x = 0; advance(wrapped: true) }
             while lines[y].count <= x { lines[y].append(Cell()) }
             lines[y][x] = Cell(scalar: s, color: foreground)
             x += 1
@@ -116,6 +144,7 @@ struct TerminalScreen {
             if body == "?25" { cursor = op == "h" }
             if ["?47", "?1047", "?1049"].contains(body), op == "h" || op == "l" {
                 alternate = op == "h"
+                continuations = continuations.filter { $0 < discarded + history.count }
                 lines = Array(repeating: [], count: lines.count)
                 x = 0
                 y = 0
@@ -139,6 +168,10 @@ struct TerminalScreen {
             if op == "J", mode == 3 {
                 discarded += history.count
                 history.removeAll()
+                continuations = continuations.filter { $0 >= discarded }
+            }
+            if op == "J", mode == 2 {
+                continuations = continuations.filter { $0 < discarded + history.count }
             }
             if op == "J" {
                 if mode == 0 || mode == 2 { for i in (y + 1)..<lines.count { lines[i] = [] } }

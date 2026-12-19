@@ -61,3 +61,12 @@ xcodebuild -project ios/Ultima.xcodeproj -scheme Ultima \
 ```
 
 Launch the same scheme in Xcode. For milestone 1 the demo must work with the server stopped.
+
+## Beta checks
+
+As of 2026-12-19 the native iOS 18 app and Share extension build together in a development-signed Release archive. The app keeps its existing bundle identifier and shared Keychain group. Both targets inherit the project marketing version and build number. The archive includes the app icon, privacy manifest and both symbol bundles.
+
+- **M6D** remains open. Use the intended server and a test account to rehearse restore, verify device revocation during a live stream, and confirm the desktop keeps other viewers and shells alive when the phone disconnects. Check delayed and duplicate task, timer and Inbox acknowledgements after a network interruption.
+- **M8** remains open. On a paired iPhone, compare task order after an offline edit, hand a running timer between devices, lock the phone for a scheduled reminder, and share a file in each direction. Verify VoiceOver actions, keyboard access, safe areas and large text in both orientations. Check Wi-Fi to cellular recovery and require a new Enable control gesture after backgrounding. Record approval and real-device coverage separately for Screen Time.
+- **Performance**. Use the same device, brightness, network and desktop workload for each comparison. Measure idle Home, Tasks, a streaming terminal and a shared app in Instruments. Repeat in Low Power Mode. Record duration, CPU, wakeups and energy impact. An idle hidden board waits 60 seconds between syncs, or 120 in Low Power Mode. Active local timers and pending edits retain a 15-second retry interval. Terminal trust checks are independent.
+- **Distribution**. Increment the project build number for each upload. Use the intended distribution team for both identifiers and the Keychain group. Confirm pairing and task data survive an upgrade. Review App Store privacy answers, encryption export compliance and beta instructions with the owner. Validate the distribution archive in Organizer before sending to TestFlight. The local development archive alone does not establish distribution readiness.

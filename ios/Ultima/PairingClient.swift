@@ -3,6 +3,7 @@ import Security
 import CryptoKit
 
 enum PairingError: String, Error {
+    case rejected = "The server rejected this change. Refresh and retry."
     case unavailable = "Link unavailable, expired or already used. Create a fresh link."
     case identity = "The account or device identity differs. Access is blocked."
     case revoked = "The server rejected this credential. Check for revocation on your computer."
@@ -133,9 +134,12 @@ actor PairingClient {
         return URLSession(configuration: configuration, delegate: ServerTrust(pin), delegateQueue: nil)
     }
 
-    func inbox(for device: UUID) async throws -> InboxTransfer {
+    func inbox(for device: UUID, verifiedRecipient: UUID? = nil) async throws -> InboxTransfer {
         guard let saved = try load(), saved.identity.deviceId == device else { throw PairingError.identity }
         let account = try await verify(saved, secret: nil, publish: false)
+        if let verifiedRecipient, !account.peers.contains(where: { $0.deviceId == verifiedRecipient }) {
+            throw TransferError.permission
+        }
         let session = session(pin: account.pin)
         let base = account.origin.appending(path: "v1/inbox/files")
         return InboxTransfer(device: device, close: { session.invalidateAndCancel() }) { path, query, body in
@@ -161,10 +165,12 @@ actor PairingClient {
     }
 
     func request(_ origin: URL, pin: String, path: String, token: String? = nil,
-                         body: [String: String]? = nil, json: Data? = nil) async throws -> Data {
+                         body: [String: String]? = nil, json: Data? = nil, query: [URLQueryItem] = []) async throws -> Data {
         let session = session(pin: pin)
         defer { session.invalidateAndCancel() }
-        var request = URLRequest(url: origin.appending(path: path))
+        var url = origin.appending(path: path)
+        if !query.isEmpty { url.append(queryItems: query) }
+        var request = URLRequest(url: url)
         if let token { request.setValue("Bearer " + token, forHTTPHeaderField: "Authorization") }
         if let payload = try json ?? body.map({ try JSONEncoder().encode($0) }) {
             request.httpMethod = "POST"
@@ -173,6 +179,9 @@ actor PairingClient {
         }
         let (data, response) = try await session.data(for: request)
         guard let http = response as? HTTPURLResponse else { throw PairingError.transport }
+        if (path == "v1/sync/push" || path == "v1/time/command") && [400, 409].contains(http.statusCode) {
+            throw PairingError.rejected
+        }
         switch http.statusCode {
         case 200, 204: return data
         case 401 where token != nil, 403 where token != nil: throw PairingError.revoked

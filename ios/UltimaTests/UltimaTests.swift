@@ -125,6 +125,8 @@ final class UltimaTests: XCTestCase {
         XCTAssertTrue(app.buttons["resume"].waitForExistence(timeout: 5))
         capture("Landscape", fullScreen: true)
         app.buttons["resume"].tap()
+        XCTAssertTrue(app.buttons["resume"].waitForNonExistence(timeout: 5))
+        XCTAssertTrue(app.buttons["Send demo input"].waitForExistence(timeout: 5))
         XCTAssertTrue(app.textFields.firstMatch.isHittable)
         capture("Large terminal", fullScreen: true)
     }

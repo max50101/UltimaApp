@@ -220,6 +220,7 @@ struct Remote: View {
 }
 
 struct DeviceHome: View {
+    @State private var showSessions = false
     @Environment(Workspace.self) private var workspace
     let directory: DeviceDirectory
 
@@ -230,14 +231,15 @@ struct DeviceHome: View {
                     Label(warning, systemImage: "wifi.exclamationmark")
                         .font(.subheadline).foregroundStyle(.secondary)
                 }
-                let recent = workspace.history.last
+                let recent = workspace.history.recent
                 let recentID = recent.flatMap { UUID(uuidString: $0.sourceDeviceId) }
                 if let computer = directory.computer(recentID) ?? directory.verified {
                     let recent = recentID == computer.id ? recent : nil
                     Button { workspace.openRemote(computer: computer.id, resume: recent != nil) } label: {
                         VStack(alignment: .leading, spacing: 8) {
                             HStack {
-                                Label(recent == nil ? "Terminals and apps" : "Resume terminal", systemImage: "terminal")
+                                Label(recent == nil ? "Terminals and apps" : recent?.isVideo == true ? "Resume app" : "Resume terminal",
+                                      systemImage: recent?.isVideo == true ? "macwindow" : "terminal")
                                 Spacer()
                                 Image(systemName: "arrow.up.right")
                             }.font(.subheadline)
@@ -254,6 +256,19 @@ struct DeviceHome: View {
                                                    startPoint: .topLeading, endPoint: .bottomTrailing),
                                     in: .rect(cornerRadius: 20))
                     }.accessibilityIdentifier("openLiveTerminals")
+                }
+                Button { showSessions = true } label: {
+                    HStack {
+                        Label("Recent sessions", systemImage: "clock.arrow.circlepath")
+                        Spacer()
+                        Text(workspace.history.sessions.count, format: .number)
+                        Image(systemName: "chevron.right").font(.caption)
+                    }
+                    .foregroundStyle(Color.brand)
+                    .frame(minHeight: 44).contentShape(Rectangle())
+                }
+                if let board = workspace.board {
+                    UpcomingTasks(board: board) { workspace.tab = .tasks }
                 }
                 Text("My devices").font(.title3.bold())
                 if directory.others.isEmpty {
@@ -294,6 +309,9 @@ struct DeviceHome: View {
         }
         .background(Color(uiColor: .systemGroupedBackground))
         .navigationTitle("Today")
+        .sheet(isPresented: $showSessions) {
+            RecentSessions(directory: directory)
+        }
         .refreshable { await workspace.refresh() }
     }
 
@@ -333,6 +351,65 @@ struct DeviceHome: View {
                     Image(systemName: "desktopcomputer").font(.largeTitle).foregroundStyle(Color.brand)
                     Image(systemName: "chevron.right").foregroundStyle(.secondary)
                 }
+            }
+        }
+    }
+}
+
+private struct RecentSessions: View {
+    @Environment(Workspace.self) private var workspace
+    @Environment(\.dismiss) private var dismiss
+    @Environment(\.scenePhase) private var phase
+    @State private var confirmClear = false
+    let directory: DeviceDirectory
+
+    var body: some View {
+        NavigationStack {
+            List {
+                let sessions = workspace.history.sessions
+                if phase != .active {
+                    Label("Sessions hidden", systemImage: "lock")
+                } else if sessions.isEmpty {
+                    ContentUnavailableView("No recent sessions", systemImage: "clock",
+                        description: Text("Open a shared terminal or app from a verified computer."))
+                } else {
+                    Section {
+                        ForEach(sessions) { target in
+                            if let id = UUID(uuidString: target.sourceDeviceId),
+                               let host = directory.computer(id) {
+                                Button {
+                                    dismiss()
+                                    workspace.resumeSession(target)
+                                } label: {
+                                    HStack {
+                                        Image(systemName: target.isVideo ? "macwindow" : "terminal")
+                                        VStack(alignment: .leading) {
+                                            Text(target.title).lineLimit(2)
+                                            Text(host.name).font(.caption).foregroundStyle(.secondary)
+                                        }
+                                        Spacer()
+                                        Image(systemName: "chevron.right").font(.caption)
+                                    }.contentShape(Rectangle())
+                                }
+                                .buttonStyle(.plain)
+                                .swipeActions {
+                                    Button("Remove", role: .destructive) { workspace.forgetSession(target) }
+                                }
+                            }
+                        }
+                    } footer: {
+                        Text("Open terminal tabs and the latest app are kept in memory on this iPhone. Reopening checks access again. Removing a shortcut leaves the desktop session running.")
+                    }
+                    Button("Clear recent sessions", role: .destructive) { confirmClear = true }
+                }
+            }
+            .navigationTitle("Recent sessions")
+            .toolbar { Button("Done") { dismiss() } }
+            .confirmationDialog("Clear all shortcuts on this iPhone?", isPresented: $confirmClear,
+                                titleVisibility: .visible) {
+                Button("Clear recent sessions", role: .destructive) { workspace.clearSessions() }
+            } message: {
+                Text("Desktop terminals, apps and other viewers will stay connected.")
             }
         }
     }

@@ -6,7 +6,9 @@ struct TerminalKeyboard: View {
     @Binding var expanded: Bool
     @Binding var following: Bool
     let fullScreen: Bool
-    @State private var composing = false
+    @Binding var composing: Bool
+    @Binding var watched: WatchedCommand?
+    @State private var confirmWatch = false
     @State private var draft = ""
     @State private var queue: [Data] = []
     @State private var pending: Task<Void, Never>?
@@ -48,6 +50,12 @@ struct TerminalKeyboard: View {
         }
         .padding(.horizontal, 6).background(.bar)
         .privacySensitive()
+        .confirmationDialog("Run & notify", isPresented: $confirmWatch, titleVisibility: .visible) {
+            Button("Run in sh") { runWatched(powerShell: false) }
+            Button("Run in PowerShell") { runWatched(powerShell: true) }
+        } message: {
+            Text("Only continue at an empty prompt in the selected shell. The draft runs in a separate scope and prints a completion marker. Keep this terminal open.")
+        }
         .onDisappear {
             pending?.cancel()
             queue.removeAll()
@@ -55,6 +63,13 @@ struct TerminalKeyboard: View {
     }
 
     private var shortcuts: some View {
+        ViewThatFits(in: .horizontal) {
+            keys
+            ScrollView(.horizontal) { keys }.scrollIndicators(.hidden)
+        }
+    }
+
+    private var keys: some View {
         HStack(spacing: 0) {
             Button("Esc") { send([27]) }
             Menu("Ctrl") {
@@ -73,6 +88,12 @@ struct TerminalKeyboard: View {
                        systemImage: composing ? "keyboard" : "square.and.pencil") {
                     composing.toggle()
                 }.disabled(!draft.isEmpty)
+                if watched != nil {
+                    Button("Stop watching", systemImage: "bell.slash") { watched = nil }
+                } else if composing && UltimaAlerts.shared.enabled && UltimaAlerts.shared.commands {
+                    Button("Run & notify", systemImage: "bell") { confirmWatch = true }
+                        .disabled(draft.isEmpty || pending != nil)
+                }
                 Button("Ctrl-C") { send([3]) }
                 Button("Home") { send([27, 91, 72]) }
                 Button("End") { send([27, 91, 70]) }
@@ -85,7 +106,7 @@ struct TerminalKeyboard: View {
         }
         .labelStyle(.iconOnly).font(.subheadline.weight(.medium))
         .buttonStyle(TerminalKeyStyle())
-        .frame(height: 40)
+        .frame(minHeight: 44)
     }
 
     private var draftBar: some View {
@@ -111,6 +132,18 @@ struct TerminalKeyboard: View {
 
     private func arrow(_ direction: String, _ code: UInt8) -> some View {
         Button("Arrow \(direction)", systemImage: "arrow.\(direction)") { send([27, 91, code]) }
+    }
+
+    private func runWatched(powerShell: Bool) {
+        let command = WatchedCommand()
+        guard let bytes = command.input(draft, powerShell: powerShell) else {
+            warning = "Use a shorter, single-line command with straight quotes."
+            return
+        }
+        if send(bytes) {
+            watched = command
+            draft = ""
+        }
     }
 
     private func submit(enter: Bool) {
@@ -159,7 +192,7 @@ struct TerminalKeyboard: View {
 
 struct TerminalKeyStyle: ButtonStyle {
     func makeBody(configuration: Configuration) -> some View {
-        configuration.label.frame(maxWidth: .infinity, minHeight: 40)
+        configuration.label.frame(minWidth: 44, maxWidth: .infinity, minHeight: 44)
             .contentShape(Rectangle())
             .background(.tint.opacity(configuration.isPressed ? 0.18 : 0), in: RoundedRectangle(cornerRadius: 8))
     }

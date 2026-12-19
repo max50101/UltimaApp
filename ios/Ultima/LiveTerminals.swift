@@ -1,17 +1,34 @@
 import AVFoundation
 import SwiftUI
 
+// Never retain a connection, input grant or pending command in the presentation state.
+private struct ViewerLayout {
+    enum InputMode: String, CaseIterable {
+        case touch = "Touch", trackpad = "Trackpad", scroll = "Scroll"
+    }
+    var mode: InputMode = .touch
+    var zoom: CGFloat = 1
+    var pan = CGSize.zero
+    var direct = false
+    var composing = false
+    var sizing: TerminalDisplay.Mode = .mobile
+    var position = TerminalPosition()
+    var fullScreen = false
+}
+
 struct LiveTerminals: View {
     let computer: AccountDevice?
     @Environment(Workspace.self) private var workspace
 
-    init(computer: AccountDevice? = nil, initial: SharedTerminal? = nil) {
+    init(computer: AccountDevice? = nil, initial: ViewerTarget? = nil) {
         self.computer = computer
-        _selected = State(initialValue: initial.map(ViewerTarget.terminal))
+        _selected = State(initialValue: initial)
     }
 
     @Environment(\.dismiss) private var dismiss
     @Environment(\.scenePhase) private var phase
+    @State private var disconnected = false
+    @State private var browsingFiles = false
     @State private var editingTitle = false
     @State private var confirmEnd = false
     @State private var management: Task<Void, Never>?
@@ -26,12 +43,19 @@ struct LiveTerminals: View {
     @State private var launched: [String: SharedTerminal] = [:]
     @State private var frozen: TerminalScreen?
     @State private var keyboardOpen = false
-    @State private var fullScreen = false
+    @State private var layout = ViewerLayout()
+    @State private var resumeControl = false
+    @State private var latency: RelayLatency?
+    @State private var retryNumber = 0
+    private var fullScreen: Bool {
+        layout.fullScreen && phase == .active && (screen != nil || player != nil)
+    }
     @State private var showZoom = false
     @State private var appTyping = false
     @State private var following = true
     @State private var screen: TerminalScreen?
     @State private var stream: TerminalStream?
+    @State private var watched: WatchedCommand?
     @State private var inputEpoch: UUID?
     @State private var failure: String?
     @State private var reconnecting = false
@@ -72,12 +96,15 @@ struct LiveTerminals: View {
                     } description: {
                         Text(failure)
                     } actions: {
-                        Button("Reconnect") { restart() }.buttonStyle(.borderedProminent)
+                        Button("Reconnect") { restart(preservingLayout: true) }.buttonStyle(.borderedProminent)
                     }
                 } else if reconnecting {
                     VStack(spacing: 16) {
                         ProgressView("Reconnecting…")
-                        Button("Reconnect now") { restart() }
+                        if retryNumber > 0 {
+                            Text("Attempt \(retryNumber) · \(heading)").font(.subheadline).foregroundStyle(.secondary)
+                        }
+                        Button("Reconnect now") { restart(preservingLayout: true) }
                     }
                 } else if let player, phase == .active {
                     VStack(spacing: 0) {
@@ -87,7 +114,7 @@ struct LiveTerminals: View {
                                       systemImage: "lock.fill").font(.footnote)
                                 Spacer()
                                 if let controls {
-                                    Button("Stop control") { setControls(nil) }.disabled(controls.busy || operation != nil)
+                                    Button("Stop control") { resumeControl = false; setControls(nil) }.disabled(controls.busy || operation != nil)
                                 } else if let stream, let inputEpoch {
                                     Button("Enable control") {
                                         setControls(SharedAppControls(stream: stream, epoch: inputEpoch))
@@ -98,7 +125,8 @@ struct LiveTerminals: View {
                         SharedAppViewer(player: player, picture: pictureSize,
                                         controls: operation == nil ? controls : nil, typing: appTyping,
                                         showTools: !fullScreen || showZoom,
-                                        desktop: selected?.streamID.hasPrefix("app-") == true)
+                                        desktop: selected?.streamID.hasPrefix("app-") == true,
+                                        mode: $layout.mode, zoom: $layout.zoom, pan: $layout.pan)
                             .privacySensitive()
                         if operation != nil { ProgressView("Stopping emulator…") }
                         if let emulatorMessage { Text(emulatorMessage).font(.footnote) }
@@ -108,7 +136,7 @@ struct LiveTerminals: View {
                             } else {
                                 SharedAppToolbar(controls: controls, typing: $appTyping,
                                                  desktop: selected?.streamID.hasPrefix("app-") == true,
-                                                 fullScreen: fullScreen)
+                                                 fullScreen: fullScreen, direct: $layout.direct)
                                     .id(controls.epoch).disabled(operation != nil)
                             }
                         }
@@ -120,11 +148,12 @@ struct LiveTerminals: View {
                                         frozen: $frozen, keyboardOpen: $keyboardOpen,
                                         following: $following, fullScreen: fullScreen,
                                         original: activeTerminal.flatMap { launched[$0.id] },
-                                        resize: resizeTerminal)
+                                        resize: resizeTerminal, mode: $layout.sizing, position: layout.position)
                             .id(selected?.streamID)
                         if management == nil, let stream, let inputEpoch {
                             TerminalKeyboard(stream: stream, epoch: inputEpoch, expanded: $keyboardOpen,
-                                             following: $following, fullScreen: fullScreen).id(inputEpoch)
+                                             following: $following, fullScreen: fullScreen, composing: $layout.composing,
+                                             watched: $watched).id(inputEpoch)
                                 .disabled(frozen != nil)
                         }
                     }
@@ -138,7 +167,7 @@ struct LiveTerminals: View {
                 if fullScreen {
                     FullScreenControls(isApp: player != nil, canType: controls?.failed == false,
                                        typing: $appTyping, showZoom: $showZoom) {
-                        fullScreen = false
+                        layout.fullScreen = false
                         keyboardOpen = false
                         appTyping = false
                     }
@@ -150,16 +179,32 @@ struct LiveTerminals: View {
             .navigationTitle(heading)
             .toolbar(fullScreen || keyboardOpen || appTyping ? .hidden : .automatic, for: .navigationBar)
             .onChange(of: controls?.failed) { if controls?.failed == true { appTyping = false } }
-            .onChange(of: inputEpoch) { keyboardOpen = false }
+            .onChange(of: inputEpoch) { keyboardOpen = false; browsingFiles = false }
+            .sheet(isPresented: $browsingFiles) {
+                if let stream, let inputEpoch, let computer, case .connected(let directory) = workspace.status,
+                   directory.verifiedIDs.contains(computer.id) {
+                    DesktopFiles(screen: $screen, stream: stream, epoch: inputEpoch, directory: directory, computer: computer)
+                }
+            }
             .onChange(of: frozen != nil) {
                 if frozen != nil {
                     keyboardOpen = false
-                    fullScreen = false
+                    layout.fullScreen = false
                 }
             }
             .toolbar(screen == nil && player == nil ? .automatic : .hidden, for: .tabBar)
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
+                if let latency, screen != nil || player != nil || sources != nil {
+                    ToolbarItem(placement: .principal) {
+                        VStack(spacing: 0) {
+                            Text(heading).font(.headline).lineLimit(1)
+                            Text("Relay · \(latency.milliseconds) ms · \(latency.quality)")
+                                .font(.caption2.monospacedDigit()).foregroundStyle(.secondary)
+                                .lineLimit(1).minimumScaleFactor(0.75)
+                        }
+                    }
+                }
                 if selected != nil {
                     ToolbarItem(placement: .topBarLeading) {
                         Button("Back", systemImage: "chevron.left") {
@@ -168,11 +213,22 @@ struct LiveTerminals: View {
                         }
                     }
                 }
+                if computer != nil {
+                    ToolbarItem(placement: .topBarLeading) {
+                        Button("Disconnect", systemImage: "power") {
+                            disconnected = true
+                            selected = nil
+                            restart()
+                            workspace.disconnectViewer()
+                        }
+                        .accessibilityHint("Leave Remote on this iPhone. Desktop sessions keep running.")
+                    }
+                }
                 if (screen != nil && frozen == nil) || player != nil {
                     ToolbarItem(placement: .topBarTrailing) {
                         Button("Full screen", systemImage: "arrow.up.left.and.arrow.down.right") {
                             showZoom = false
-                            fullScreen = true
+                            layout.fullScreen = true
                         }
                         .disabled(controls?.touching == true || operation != nil || management != nil)
                     }
@@ -203,12 +259,21 @@ struct LiveTerminals: View {
         }
         .statusBarHidden(fullScreen)
         .persistentSystemOverlays(fullScreen ? .hidden : .automatic)
-        .onDisappear { restart() }
-        .onChange(of: phase) { connectionChanged() }
+        .onDisappear { restart(preservingLayout: true) }
+        .onChange(of: phase) {
+            connectionChanged()
+            // Viewing can reconnect automatically, but control requires a fresh
+            // user gesture after the phone locks or switches apps.
+            resumeControl = false
+        }
         .onChange(of: workspace.route) { connectionChanged() }
         .task(id: attempt) {
-            guard phase == .active, !workspace.route.offline, !interrupted else { return }
-            await connect(attempt)
+            guard !disconnected, phase == .active, !workspace.route.offline, !interrupted else { return }
+            let generation = attempt
+            if reconnecting {
+                do { try await Task.sleep(for: .milliseconds(300)) } catch { return }
+            }
+            await connect(generation)
         }
     }
 
@@ -224,6 +289,9 @@ struct LiveTerminals: View {
                     }
                     .disabled(item.id == terminal.id)
                 }
+            }
+            if inputEpoch != nil, computer != nil, frozen == nil {
+                Button("Desktop files", systemImage: "folder") { browsingFiles = true }
             }
             if starter != nil, inputEpoch != nil {
                 Button("Rename terminal", systemImage: "pencil") {
@@ -306,15 +374,20 @@ struct LiveTerminals: View {
         controls = value
     }
 
+    private func rememberControl() {
+        if let controls { resumeControl = !controls.failed && !controls.busy }
+    }
+
     private func updateGrant(_ epoch: UUID?) {
         guard epoch != inputEpoch else { return }
         setControls(nil)
+        resumeControl = false
         inputEpoch = epoch
     }
 
     private func resetStart() {
+        browsingFiles = false
         keyboardOpen = false
-        following = true
         frozen = nil
         management?.cancel()
         management = nil
@@ -369,15 +442,26 @@ struct LiveTerminals: View {
 
     private func connectionChanged() {
         let uncertain = interrupted || management != nil || startTask != nil || operation != nil || controls?.busy == true
-        restart()
+        restart(preservingLayout: true)
         if uncertain {
+            resumeControl = false
             interrupted = true
             failure = "Connection interrupted. Check the computer before repeating the action."
         }
     }
 
-    private func restart() {
-        fullScreen = false
+    private func restart(preservingLayout: Bool = false) {
+        if !preservingLayout { watched = nil }
+        if preservingLayout {
+            rememberControl()
+        } else {
+            layout = ViewerLayout()
+            following = true
+            resumeControl = false
+            workspace.remember(nil, computer: computer?.id)
+        }
+        retryNumber = 0
+        latency = nil
         interrupted = false
         editingTitle = false
         tabName = ""
@@ -391,7 +475,7 @@ struct LiveTerminals: View {
         screen = nil
         sources = nil
         failure = nil
-        reconnecting = false
+        reconnecting = preservingLayout && selected != nil
         attempt = UUID()
     }
 
@@ -589,8 +673,10 @@ struct LiveTerminals: View {
                 let current = TerminalStream()
                 stream = current
                 try await current.run(computerID: computer?.id, selected: selected) { event in
-                    guard generation == attempt, !Task.isCancelled else { return }
+                    guard generation == attempt, stream === current, !Task.isCancelled else { return }
                     switch event {
+                    case .latency(let sample):
+                        latency = sample
                     case .emulators(let grant, let target):
                         if grant != emulatorGrant {
                             resetEmulators()
@@ -601,11 +687,23 @@ struct LiveTerminals: View {
                     case .control(let epoch):
                         updateGrant(epoch)
                     case .video(let packet, let epoch):
+                        let restoring = player == nil && resumeControl
                         updateGrant(epoch)
                         let view = player ?? VideoPlayerView()
                         try view.display(packet)
                         if pictureSize != view.picture { pictureSize = view.picture }
-                        if player == nil { player = view }
+                        if player == nil {
+                            player = view
+                            reconnecting = false
+                            resumeControl = false
+                            if case .app(let app) = selected {
+                                workspace.history.viewed(app, verifiedID: computer?.id)
+                                workspace.remember(.app(app), computer: computer?.id)
+                            }
+                            if restoring, let epoch {
+                                setControls(SharedAppControls(stream: current, epoch: epoch))
+                            }
+                        }
                     case .sessions(let list, let grant):
                         if starter != grant {
                             resetStart()
@@ -620,13 +718,24 @@ struct LiveTerminals: View {
                             starter = grant
                             if interrupted { startMessage = "Access changed. Check the terminal list before trying again." }
                         }
+                        reconnecting = false
                         apps = shares
+                        workspace.history.reconcileApps(shares, computer: computer?.id)
                         sources = list
                         workspace.history.reconcile(list, computer: computer?.id)
                     case .screen(let value, let epoch):
                         inputEpoch = epoch
                         if screen == nil, case .terminal(let terminal) = selected {
-                            workspace.history.viewed(activeTerminal ?? terminal, verifiedID: computer?.id)
+                            reconnecting = false
+                            let item = activeTerminal ?? terminal
+                            workspace.history.viewed(item, verifiedID: computer?.id)
+                            workspace.remember(.terminal(item), computer: computer?.id)
+                        }
+                        if let success = watched?.result(in: value.recentLines) {
+                            watched = nil
+                            if UltimaAlerts.shared.commands {
+                                UltimaAlerts.shared.post(success ? "Command finished successfully." : "Command finished with an error.")
+                            }
                         }
                         screen = value
                     }
@@ -634,7 +743,11 @@ struct LiveTerminals: View {
                 return
             } catch {
                 guard generation == attempt, !Task.isCancelled else { return }
-                fullScreen = false
+                if player != nil || screen != nil || (selected == nil && sources != nil) {
+                    recovery.connected()
+                }
+                latency = nil
+                rememberControl()
                 let wasStopping = operation != nil && selected?.isVideo == true
                 let pending = management != nil || startTask != nil || operation != nil || controls?.busy == true
                 resetStart()
@@ -647,25 +760,41 @@ struct LiveTerminals: View {
                 screen = nil
                 sources = nil
                 if let delay = recovery.nextDelay(for: error, operationPending: pending) {
+                    retryNumber = recovery.failures
                     reconnecting = true
                     do { try await Task.sleep(for: delay) } catch { return }
                     guard generation == attempt, !Task.isCancelled else { return }
-                    reconnecting = false
                     continue
                 }
+                if !pending, error as? StreamError == .gap, retries < 2 {
+                    retries += 1
+                    retryNumber = retries
+                    reconnecting = true
+                    continue
+                }
+                resumeControl = false
+                reconnecting = false
                 switch error {
                 case is URLError where pending, StreamError.timeout where pending, StreamError.gap where pending:
                     interrupted = true
                     failure = "Connection interrupted. Check the computer before repeating the action."
-                case StreamError.gap where retries < 2:
-                    retries += 1
-                    continue
-                case StreamError.unpaired, StreamError.unverified:
+                case StreamError.unpaired, StreamError.unverified, PairingError.revoked, PairingError.identity, PairingError.changed:
+                    watched = nil
+                    selected = nil
+                    if let computer {
+                        workspace.history.forgetComputer(computer.id)
+                        workspace.remember(nil, computer: computer.id)
+                        await workspace.refresh()
+                    }
+                    guard generation == attempt, !Task.isCancelled else { return }
                     failure = computer == nil ? "Pair and verify a computer using + on Home first."
                         : "Go to Home and verify this computer again before reconnecting."
                 case StreamError.inputRefused:
                     failure = "The computer refused input. Reconnect to check access. No input will be retried."
                 case StreamError.withdrawn:
+                    watched = nil
+                    workspace.remember(nil, computer: computer?.id)
+                    if case .app(let app) = selected { workspace.history.withdrawnApp(app) }
                     if case .terminal(let terminal) = selected { workspace.history.withdrawn(terminal) }
                     failure = wasStopping
                         ? "Sharing ended before the stop was confirmed. Check the computer."
@@ -725,16 +854,13 @@ private struct SharedAppViewer: View {
     let typing: Bool
     let showTools: Bool
     let desktop: Bool
-    private enum InputMode: String, CaseIterable {
-        case touch = "Touch", trackpad = "Trackpad", scroll = "Scroll"
-    }
-    @State private var mode: InputMode = .touch
+    @Binding var mode: ViewerLayout.InputMode
+    @Binding var zoom: CGFloat
+    @Binding var pan: CGSize
     @State private var pointer = CGPoint(x: 0.5, y: 0.5)
     @State private var moving = false
     @State private var holding = false
     @State private var size = CGSize.zero
-    @State private var zoom: CGFloat = 1
-    @State private var pan = CGSize.zero
     @GestureState private var gestureRegion: SharedAppViewport?
 
     var body: some View {
@@ -771,7 +897,7 @@ private struct SharedAppViewer: View {
             .overlay(alignment: .bottomLeading) {
                 if desktop, let controls, !controls.failed, !moving, !typing, !showTools {
                     Menu {
-                        ForEach(InputMode.allCases, id: \.self) { item in
+                        ForEach(ViewerLayout.InputMode.allCases, id: \.self) { item in
                             Button(item.rawValue) { mode = item }
                         }
                     } label: {
@@ -788,7 +914,7 @@ private struct SharedAppViewer: View {
             }
             if showTools, desktop, let controls, !controls.failed, !typing {
                 Picker("Desktop input", selection: $mode) {
-                    ForEach(InputMode.allCases, id: \.self) { item in
+                    ForEach(ViewerLayout.InputMode.allCases, id: \.self) { item in
                         Text(item.rawValue).tag(item)
                     }
                 }
@@ -819,7 +945,7 @@ private struct SharedAppViewer: View {
             }
         }
         .sensoryFeedback(.impact(weight: .light), trigger: holding) { _, active in active }
-        .onChange(of: controls?.epoch) { moving = false; holding = false; mode = .touch }
+        .onChange(of: controls?.epoch) { moving = false; holding = false }
         .onChange(of: mode) { pointer = centeredPointer }
         .onChange(of: region(size).frame) { pointer = centeredPointer }
         .onChange(of: typing) { moving = false }

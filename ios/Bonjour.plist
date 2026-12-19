@@ -4,5 +4,9 @@
 <dict>
     <key>NSBonjourServices</key>
     <array><string>_ultima._tcp</string></array>
+    <key>BGTaskSchedulerPermittedIdentifiers</key>
+    <array><string>app.ultima.UltimaDemo.refresh</string></array>
+    <key>UIBackgroundModes</key>
+    <array><string>fetch</string></array>
 </dict>
 </plist>

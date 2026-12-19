@@ -75,7 +75,7 @@ struct SharedAppToolbar: View {
     let desktop: Bool
     let fullScreen: Bool
     @State private var draft = ""
-    @State private var direct = false
+    @Binding var direct: Bool
     @State private var warning: String?
     @FocusState private var focused: Bool
 

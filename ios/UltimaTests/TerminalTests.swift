@@ -3,6 +3,65 @@ import CryptoKit
 import XCTest
 
 final class TerminalTests: XCTestCase {
+    @MainActor
+    func testNotificationSettings() {
+        let app = XCUIApplication()
+        app.launch()
+        let bell = app.buttons["Notifications"]
+        XCTAssertTrue(bell.waitForExistence(timeout: 12))
+        bell.tap()
+        XCTAssertTrue(app.switches["Watched commands"].waitForExistence(timeout: 5))
+        XCTAssertTrue(app.switches["Inbox and file transfers"].exists)
+        XCTAssertTrue(app.switches["Desktop online or offline"].exists)
+        XCTAssertFalse(app.alerts.firstMatch.exists)
+        app.buttons["Done"].tap()
+        XCTAssertTrue(bell.waitForExistence(timeout: 5))
+    }
+
+    func testNotificationHistory() throws {
+        let phone = UUID(), desktop = UUID(), first = UUID(), second = UUID()
+        func directory(_ age: Int64?, verified: Bool = true) throws -> DeviceDirectory {
+            try DeviceDirectory(devices: [
+                AccountDevice(id: phone, name: "Phone", revoked: false, seenSecondsAgo: 0),
+                AccountDevice(id: desktop, name: "Private", revoked: false, seenSecondsAgo: age)
+            ], localID: phone, verifiedID: verified ? desktop : nil)
+        }
+        var state = AlertHistory()
+        XCTAssertNil(try state.desktops(directory(1)))
+        XCTAssertEqual(state.arrivals([first], device: phone), 0)
+        let data = try JSONEncoder().encode(state)
+        XCTAssertFalse(String(decoding: data, as: UTF8.self).contains("Private"))
+        state = try JSONDecoder().decode(AlertHistory.self, from: data)
+        XCTAssertNil(try state.desktops(directory(nil)))
+        XCTAssertEqual(try state.desktops(directory(45)), "A paired desktop is offline.")
+        XCTAssertNil(try state.desktops(directory(50)))
+        XCTAssertEqual(try state.desktops(directory(1)), "A paired desktop is online.")
+        XCTAssertNil(try state.desktops(directory(60, verified: false)))
+        XCTAssertNil(try state.desktops(directory(60)))
+        XCTAssertEqual(state.arrivals([first, second], device: phone), 1)
+        XCTAssertEqual(state.arrivals([second, first], device: phone), 0)
+        XCTAssertEqual(state.arrivals([second], device: phone), 0)
+        XCTAssertEqual(state.arrivals([first], device: UUID()), 0)
+    }
+
+    func testWatchedCommand() throws {
+        let command = WatchedCommand()
+        let sh = try XCTUnwrap(command.input("echo 'привет'", powerShell: false))
+        let ps = try XCTUnwrap(command.input("echo 'привет'", powerShell: true))
+        XCTAssertTrue(String(decoding: sh, as: UTF8.self).contains("'\\''привет'\\''"))
+        XCTAssertTrue(String(decoding: ps, as: UTF8.self).contains("echo ''привет''"))
+        XCTAssertNil(command.input("echo ‘test’", powerShell: true))
+        XCTAssertNil(command.input("a\nb", powerShell: false))
+        XCTAssertNil(command.input(String(repeating: "a", count: 4096), powerShell: true))
+        XCTAssertNil(command.result(in: [String(decoding: sh, as: UTF8.self), "[Ultima \(command.token) %d]"]))
+        let marker = "[Ultima \(command.token) 0]"
+        XCTAssertNil(WatchedCommand().result(in: [marker]))
+        XCTAssertEqual(command.result(in: ["[Ultima \(command.token) 42]"]), false)
+        var screen = try TerminalScreen(cols: 18, rows: 8)
+        try screen.apply(Data((marker + "\r\n$ ").utf8), seq: 1, snapshot: true)
+        XCTAssertEqual(command.result(in: screen.recentLines), true)
+    }
+
     // Fixed inputs and SHA-256 digests from SecureHandshakeTest.kt.
     func testDesktopHandshake() throws {
         func seed(_ n: UInt8) -> Data { Data(repeating: n, count: 32) }
@@ -106,7 +165,71 @@ final class TerminalTests: XCTestCase {
         XCTAssertEqual(recovery.nextDelay(for: loss, operationPending: false), .seconds(1))
         XCTAssertEqual(recovery.nextDelay(for: URLError(.timedOut), operationPending: false), .seconds(3))
         XCTAssertEqual(recovery.nextDelay(for: StreamError.timeout, operationPending: false), .seconds(7))
-        XCTAssertNil(recovery.nextDelay(for: loss, operationPending: false))
+        for _ in 0..<8 {
+            XCTAssertEqual(recovery.nextDelay(for: loss, operationPending: false), .seconds(15))
+        }
+        recovery.connected()
+        XCTAssertEqual(recovery.failures, 0)
+        XCTAssertEqual(recovery.nextDelay(for: loss, operationPending: false), .seconds(1))
+        XCTAssertNil(recovery.nextDelay(for: loss, operationPending: true))
+    }
+
+    func testRelayLatency() {
+        XCTAssertEqual(RelayLatency(.microseconds(20)).milliseconds, 1)
+        XCTAssertEqual(RelayLatency(.milliseconds(99)).quality, "Good")
+        XCTAssertEqual(RelayLatency(.milliseconds(100)).quality, "Fair")
+        XCTAssertEqual(RelayLatency(.milliseconds(250)).quality, "Slow")
+        XCTAssertEqual(RelayLatency(.milliseconds(1234)).milliseconds, 1234)
+    }
+
+    func testRecentSessionsIsolateHostsAndStreamTypes() throws {
+        let phone = UUID(), first = UUID(), second = UUID()
+        let app = SharedApp(sourceDeviceId: first.wireID, screenId: "same", title: "Video", width: 800, height: 600)
+        let shell = SharedTerminal(sourceDeviceId: first.wireID, sessionId: "same", sourceName: "One",
+                                   title: "Shell", cols: 80, rows: 24)
+        let other = SharedTerminal(sourceDeviceId: second.wireID, sessionId: "same", sourceName: "Two",
+                                   title: "Other", cols: 80, rows: 24)
+        let directory = try DeviceDirectory(devices: [phone, first, second].map {
+            AccountDevice(id: $0, name: "Device", revoked: false, seenSecondsAgo: 0)
+        }, localID: phone, verifiedID: first)
+        var history = TerminalHistory()
+        history.viewed(other, verifiedID: second)
+        history.viewed(shell, verifiedID: first)
+        history.viewed(app, verifiedID: first)
+        XCTAssertEqual(history.sessions, [.app(app), .terminal(shell), .terminal(other)])
+        XCTAssertEqual(Set(history.sessions.map(\.id)).count, 3)
+        XCTAssertNil(history.verifiedSession(.terminal(other), in: directory))
+        history.forget(.app(app))
+        XCTAssertNil(history.verifiedSession(.app(app), in: directory))
+        XCTAssertEqual(history.verifiedSession(.terminal(shell), in: directory), .terminal(shell))
+        history.viewed(app, verifiedID: first)
+        history.forgetComputer(first)
+        XCTAssertEqual(history.sessions, [.terminal(other)])
+        history.retainVerified(directory.verifiedIDs)
+        XCTAssertTrue(history.sessions.isEmpty)
+    }
+
+    func testRecentAppRequiresSameVerifiedDeviceAndShare() {
+        let host = UUID()
+        let other = UUID()
+        let app = SharedApp(sourceDeviceId: host.wireID, screenId: "app-original", title: "Test", width: 400, height: 800)
+        let replacement = SharedApp(sourceDeviceId: host.wireID, screenId: "app-new", title: "Test", width: 400, height: 800)
+        let terminal = SharedTerminal(sourceDeviceId: host.wireID, sessionId: app.screenId,
+                                      sourceName: "Computer", title: "Work", cols: 80, rows: 24)
+        var history = TerminalHistory()
+        history.viewed(app, verifiedID: other)
+        XCTAssertNil(history.recent)
+        history.viewed(terminal, verifiedID: host)
+        history.viewed(app, verifiedID: host)
+        history.reconcileApps([], computer: other)
+        XCTAssertEqual(history.recent, .app(app))
+        history.reconcileApps([replacement], computer: host)
+        XCTAssertEqual(history.recent, .terminal(terminal))
+        history.viewed(replacement, verifiedID: host)
+        history.withdrawnApp(app)
+        XCTAssertEqual(history.recent, .app(replacement))
+        history.retainVerified([other])
+        XCTAssertNil(history.recent)
     }
 
     func testTerminalStartPolicy() throws {
@@ -494,6 +617,40 @@ final class TerminalTests: XCTestCase {
         history.viewed(original, verifiedID: host)
         history.withdrawn(original)
         XCTAssertNil(history.last)
+    }
+
+    func testDesktopFilesOnNarrowTerminal() throws {
+        let listing = "\r\n\u{1b}[1;36mUltima Files\u{1b}[0m /work · write · page 1\r\n" +
+            "   1      folder  Проекты\r\n   2        17 B  a; $(test) файл.txt\r\n" +
+            "Number opens · d N downloads via Inbox · .. up · [ ] pages · Enter refresh · q quit\r\n" +
+            "u receive upload · n new folder · m N move/rename · x N delete\r\nFiles > "
+        var screen = try TerminalScreen(cols: 17, rows: 4)
+        try screen.apply(Data(listing.utf8), seq: 0, snapshot: true)
+        let lines = screen.promptLines
+        XCTAssertEqual(DesktopFilePage.parse(lines), .listing(path: "/work", writable: true, page: 1, entries: [
+            .init(id: 1, name: "Проекты", bytes: nil), .init(id: 2, name: "a; $(test) файл.txt", bytes: 17)
+        ]))
+        XCTAssertEqual(DesktopFilePage.input(.download(2), lines: lines), Data("d 2\r".utf8))
+        XCTAssertNil(DesktopFilePage.input(.download(1), lines: lines))
+        XCTAssertNil(DesktopFilePage.input(.open(3), lines: lines))
+        XCTAssertNil(DesktopFilePage.input(.start, lines: lines))
+        XCTAssertEqual(DesktopFilePage.input(.uploads, lines: lines), Data("u\r".utf8))
+        try screen.apply(Data("u\r\n1 photo.png 122 bytes\r\nSave number here (Enter cancels) > ".utf8),
+                         seq: Int64(listing.utf8.count), snapshot: false)
+        XCTAssertEqual(DesktopFilePage.input(.save(1), lines: screen.promptLines), Data("1\r".utf8))
+        XCTAssertNil(DesktopFilePage.input(.save(2), lines: screen.promptLines))
+        XCTAssertNil(DesktopFilePage.input(.download(2), lines: screen.promptLines))
+    }
+
+    func testDesktopFilesRejectUnexpectedPrompts() {
+        let lines = ["Ultima Files /work · read · page 1", "   1       100 B  report.pdf",
+                     "Number opens · d N downloads via Inbox · .. up · [ ] pages · Enter refresh · q quit", "Files > "]
+        XCTAssertNil(DesktopFilePage.input(.uploads, lines: lines))
+        XCTAssertNil(DesktopFilePage.input(.download(1), lines: lines + ["$ "]))
+        XCTAssertNil(DesktopFilePage.input(.open(1), lines: [lines[0], lines[1], lines[1], lines[2], lines[3]]))
+        XCTAssertNil(DesktopFilePage.input(.start, lines: []))
+        XCTAssertEqual(DesktopFilePage.input(.start, lines: ["$ "]), Data("ultima files\r".utf8))
+        XCTAssertEqual(DesktopFilePage.parse(["Files > 1", "hello", "Enter to return > "]), .preview("hello"))
     }
 
     func testScrollback() throws {

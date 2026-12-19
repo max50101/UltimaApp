@@ -3,11 +3,20 @@ import UniformTypeIdentifiers
 
 struct FileInbox: View {
     let directory: DeviceDirectory
+    let computer: AccountDevice?
+
+    init(directory: DeviceDirectory, computer: AccountDevice? = nil) {
+        self.directory = directory
+        self.computer = computer
+        _recipient = State(initialValue: computer?.id)
+    }
+
     @State private var files: [InboxFile]?
     @State private var recipient: UUID?
     @State private var selection: URL?
     @State private var picking = false
     @State private var export: StagedFile?
+    @State private var backgroundTask = UIBackgroundTaskIdentifier.invalid
     @State private var transfer: Task<Void, Never>?
     @State private var activity = ""
     @State private var fraction = 0.0
@@ -32,10 +41,14 @@ struct FileInbox: View {
                 if directory.others.isEmpty {
                     Text("Connect another device to send files.").foregroundStyle(.secondary)
                 } else {
-                    Picker("Send to", selection: $recipient) {
-                        Text("Choose device").tag(UUID?.none)
-                        ForEach(directory.others) { device in
-                            Text("\(device.name) · \(device.id.wireID.prefix(8))").tag(Optional(device.id))
+                    if let computer {
+                        LabeledContent("Send to", value: computer.name)
+                    } else {
+                        Picker("Send to", selection: $recipient) {
+                            Text("Choose device").tag(UUID?.none)
+                            ForEach(directory.others) { device in
+                                Text("\(device.name) · \(device.id.wireID.prefix(8))").tag(Optional(device.id))
+                            }
                         }
                     }
                     Button { picking = true } label: {
@@ -100,7 +113,10 @@ struct FileInbox: View {
         .sheet(item: $export) { staged in
             SaveToFiles(staged: staged) { completed in
                 export = nil
-                if completed { report(staged.file) }
+                if completed {
+                    UltimaAlerts.shared.transfer("File saved.")
+                    report(staged.file)
+                }
             }
         }
     }
@@ -113,11 +129,17 @@ struct FileInbox: View {
             let client = try await PairingClient().inbox(for: directory.local.id)
             let current = try await client.list()
             guard !Task.isCancelled else { return }
-            files = current
+            files = current.filter { computer == nil || $0.senderDeviceId == computer?.id }
             message = nil
         } catch {
             if !Task.isCancelled { message = "Couldn’t refresh Inbox. Check your connection and try again." }
         }
+    }
+
+    private func endBackgroundTime() {
+        guard backgroundTask != .invalid else { return }
+        UIApplication.shared.endBackgroundTask(backgroundTask)
+        backgroundTask = .invalid
     }
 
     private func run(_ title: String, work: @escaping @MainActor (InboxTransfer, @escaping InboxTransfer.Progress) async throws -> Void) {
@@ -126,13 +148,22 @@ struct FileInbox: View {
         fraction = 0
         message = nil
         transfer = Task {
-            defer { transfer = nil }
+            backgroundTask = UIApplication.shared.beginBackgroundTask(withName: "File transfer") {
+                transfer?.cancel()
+                endBackgroundTime()
+            }
+            defer {
+                endBackgroundTime()
+                transfer = nil
+            }
             do {
-                let client = try await PairingClient().inbox(for: directory.local.id)
+                let client = try await PairingClient().inbox(for: directory.local.id, verifiedRecipient: computer?.id)
                 try await work(client) { value in fraction = value }
             } catch let error as TransferError {
+                if !Task.isCancelled { UltimaAlerts.shared.transfer("File transfer needs attention.") }
                 message = error.rawValue
             } catch {
+                if !Task.isCancelled { UltimaAlerts.shared.transfer("File transfer needs attention.") }
                 message = Task.isCancelled ? "Transfer cancelled." : "Transfer failed. Check the file and your connection."
             }
         }
@@ -141,6 +172,7 @@ struct FileInbox: View {
     private func upload(_ url: URL, to device: AccountDevice) {
         run("Sending \(url.lastPathComponent)") { client, progress in
             try await client.upload(url, to: device.id, progress: progress)
+            UltimaAlerts.shared.transfer("File sent.")
             selection = nil
             message = "Sent \(url.lastPathComponent) to \(device.name)."
         }

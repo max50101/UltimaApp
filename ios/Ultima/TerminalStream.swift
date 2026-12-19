@@ -7,6 +7,7 @@ struct TerminalStartGrant: Equatable {
 }
 
 enum ViewerEvent {
+    case latency(RelayLatency)
     case sessions([SharedTerminal], TerminalStartGrant?)
     case directory([SharedTerminal], [SharedApp], TerminalStartGrant?)
     case video(VideoPacket, UUID?)
@@ -22,7 +23,7 @@ actor TerminalStream {
     private var sending = false
     private var welcomed = false
     private var receivedDirectory = false
-    private var awaitingPong = false
+    private var pingStarted: ContinuousClock.Instant?
     private var waitingForSession = false
     private var socket: URLSessionWebSocketTask?
     private var starter: (grant: TerminalStartGrant, account: Enrollment, peer: PeerKeys)?
@@ -68,6 +69,7 @@ actor TerminalStream {
                 jobs.addTask {
                     try await self.monitor(account, peer: peer, selected: selected != nil)
                 }
+                jobs.addTask { try await self.measureLatency(update) }
                 defer {
                     task.cancel(with: .goingAway, reason: nil)
                     jobs.cancelAll()
@@ -77,8 +79,31 @@ actor TerminalStream {
         } onCancel: { task.cancel(with: .goingAway, reason: nil) }
     }
 
-    private func pong(_ succeeded: Bool) {
-        if succeeded { awaitingPong = false }
+    private func measureLatency(_ update: @escaping @Sendable @MainActor (ViewerEvent) throws -> Void) async throws {
+        defer { pingStarted = nil }
+        while !Task.isCancelled {
+            try await Task.sleep(for: .seconds(1))
+            guard welcomed, let socket else { continue }
+            if let started = pingStarted {
+                if started.duration(to: .now) >= .seconds(10) { throw StreamError.timeout }
+                continue
+            }
+            let start = ContinuousClock.now
+            pingStarted = start
+            socket.sendPing { [weak self] error in
+                guard error == nil else { return }
+                let sample = RelayLatency(start.duration(to: .now))
+                Task { await self?.pong(start, sample: sample, update: update) }
+            }
+            try await Task.sleep(for: .seconds(4))
+        }
+    }
+
+    private func pong(_ start: ContinuousClock.Instant, sample: RelayLatency,
+                      update: @Sendable @MainActor (ViewerEvent) throws -> Void) async {
+        guard socket != nil, pingStarted == start else { return }
+        pingStarted = nil
+        try? await update(.latency(sample))
     }
 
     private func monitor(_ account: Enrollment, peer: PeerKeys, selected: Bool) async throws {
@@ -87,13 +112,6 @@ actor TerminalStream {
         guard receivedDirectory, !selected || channel?.hasPicture == true else { throw StreamError.timeout }
         var waiting = false
         while !Task.isCancelled {
-            // HTTPS verification alone does not detect a stalled WebSocket.
-            guard !awaitingPong, let socket else { throw StreamError.timeout }
-            awaitingPong = true
-            socket.sendPing { [weak self] error in
-                let succeeded = error == nil
-                Task { await self?.pong(succeeded) }
-            }
             if selected, channel?.hasPicture == false || channel?.awaitingSnapshot == true {
                 if waiting { throw StreamError.timeout }
                 waiting = true
@@ -119,6 +137,12 @@ actor TerminalStream {
             if channel?.screen?.width == cols, channel?.screen?.lines.count == rows { return }
         }
         throw StreamError.timeout
+    }
+
+    func submitFileAction(_ action: DesktopFilePage.Action, sequence: Int64, epoch: UUID) async throws {
+        guard let screen = channel?.screen, screen.expected == sequence, channel?.awaitingSnapshot == false,
+              let bytes = DesktopFilePage.input(action, lines: screen.promptLines) else { throw StreamError.inputRefused }
+        try await submit(bytes, epoch: epoch)
     }
 
     func submit(_ bytes: Data, epoch: UUID) async throws {
@@ -339,7 +363,11 @@ actor TerminalStream {
                         try await update(.sessions(sources, starter?.grant))
                         current = .terminal(item)
                     case .app(let app):
-                        guard let item = apps.first(where: { $0.id == app.id }) else { throw StreamError.withdrawn }
+                        guard let item = apps.first(where: { $0.id == app.id }) else {
+                            if !receivedDirectory { waitingForSession = true; continue }
+                            throw StreamError.withdrawn
+                        }
+                        waitingForSession = false
                         current = .app(item)
                     }
                     if !receivedDirectory {

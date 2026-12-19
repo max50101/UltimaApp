@@ -4,7 +4,9 @@ import Foundation
 
 // Retry only a fresh viewer connection. Commands belong to the old channel.
 struct ViewerRecovery {
-    private var failures = 0
+    private(set) var failures = 0
+
+    mutating func connected() { failures = 0 }
 
     static func transient(_ error: Error) -> Bool {
         guard let network = error as? URLError else { return false }
@@ -28,10 +30,28 @@ struct ViewerRecovery {
     }
 
     mutating func nextDelay(for error: Error, operationPending: Bool) -> Duration? {
-        guard !operationPending, failures < 3 else { return nil }
+        guard !operationPending else { return nil }
         guard Self.transient(error) || error as? StreamError == .timeout else { return nil }
         defer { failures += 1 }
-        return [.seconds(1), .seconds(3), .seconds(7)][failures]
+        return [.seconds(1), .seconds(3), .seconds(7), .seconds(15)][min(3, failures)]
+    }
+}
+
+// A WebSocket ping measures the path to the relay, not desktop rendering time.
+struct RelayLatency: Equatable, Sendable {
+    let milliseconds: Int
+
+    init(_ elapsed: Duration) {
+        let parts = elapsed.components
+        milliseconds = max(1, Int(parts.seconds * 1000 + parts.attoseconds / 1_000_000_000_000_000))
+    }
+
+    var quality: String {
+        switch milliseconds {
+        case ..<100: "Good"
+        case ..<250: "Fair"
+        default: "Slow"
+        }
     }
 }
 

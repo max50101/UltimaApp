@@ -1,6 +1,7 @@
 import SwiftUI
 
 struct PairingView: View {
+    @Environment(Workspace.self) private var workspace
     @Environment(\.dismiss) private var dismiss
     @Environment(\.scenePhase) private var phase
     @State private var client = PairingClient()
@@ -74,11 +75,12 @@ struct PairingView: View {
             .navigationTitle("Pair device")
             .toolbar { Button("Done") { dismiss() }.disabled(busy) }
             .interactiveDismissDisabled(busy)
-            .confirmationDialog("Remove local credentials? Revoke this iPhone separately on your computer.",
+            .confirmationDialog("Sign out and stop task reminders? Unsynced changes will stay on this iPhone and may become inaccessible. Revoke this device separately on your computer.",
                                 isPresented: $confirmLogout, titleVisibility: .visible) {
                 Button("Sign out locally", role: .destructive) {
                     perform {
                         try await client.forget()
+                        workspace.signedOut()
                         account = nil
                         clear()
                     }

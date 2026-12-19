@@ -91,6 +91,47 @@ struct SharedTerminal: Decodable, Identifiable, Hashable {
 struct TerminalHistory {
     private(set) var tabs: [SharedTerminal] = []
     var last: SharedTerminal? { tabs.last }
+    private var lastApp: SharedApp?
+    var recent: ViewerTarget? { lastApp.map(ViewerTarget.app) ?? last.map(ViewerTarget.terminal) }
+
+    // A terminal and an app may share an identifier, even on the same host.
+    var sessions: [ViewerTarget] {
+        var items = tabs.reversed().map(ViewerTarget.terminal)
+        if let lastApp { items.insert(.app(lastApp), at: 0) }
+        return items
+    }
+
+    mutating func forget(_ target: ViewerTarget) {
+        switch target {
+        case .terminal(let terminal): withdrawn(terminal)
+        case .app(let app): withdrawnApp(app)
+        }
+    }
+
+    mutating func forgetComputer(_ id: UUID) {
+        if lastApp?.sourceDeviceId == id.wireID { lastApp = nil }
+        tabs.removeAll { $0.sourceDeviceId == id.wireID }
+    }
+
+    func verifiedSession(_ target: ViewerTarget, in directory: DeviceDirectory) -> ViewerTarget? {
+        guard let host = UUID(uuidString: target.sourceDeviceId),
+              directory.verifiedIDs.contains(host) else { return nil }
+        return sessions.first { $0.id == target.id }
+    }
+
+    mutating func viewed(_ app: SharedApp, verifiedID: UUID?) {
+        guard let verifiedID, app.sourceDeviceId == verifiedID.wireID else { return }
+        lastApp = app
+    }
+
+    mutating func reconcileApps(_ apps: [SharedApp], computer: UUID?) {
+        guard let lastApp, lastApp.sourceDeviceId == computer?.wireID else { return }
+        self.lastApp = apps.first { $0.id == lastApp.id }
+    }
+
+    mutating func withdrawnApp(_ app: SharedApp) {
+        if lastApp?.id == app.id { lastApp = nil }
+    }
 
     static func validTitle(_ text: String) -> Bool {
         let trimmed = text.trimmingCharacters(in: .whitespaces)
@@ -101,6 +142,7 @@ struct TerminalHistory {
     mutating func viewed(_ terminal: SharedTerminal, verifiedID: UUID?) {
         guard let verifiedID, terminal.sourceDeviceId == verifiedID.wireID else { return }
         tabs.removeAll { $0.id == terminal.id }
+        lastApp = nil
         tabs.append(terminal)
     }
 
@@ -113,6 +155,7 @@ struct TerminalHistory {
 
     mutating func retainVerified(_ devices: Set<UUID>) {
         let trusted = Set(devices.map(\.wireID))
+        if let lastApp, !trusted.contains(lastApp.sourceDeviceId) { self.lastApp = nil }
         tabs.removeAll { !trusted.contains($0.sourceDeviceId) }
     }
 
@@ -132,9 +175,16 @@ struct SharedApp: Decodable, Identifiable, Hashable {
     var id: String { sourceDeviceId + "/" + screenId }
 }
 
-enum ViewerTarget {
+enum ViewerTarget: Equatable, Identifiable {
     case terminal(SharedTerminal)
     case app(SharedApp)
+
+    var id: String {
+        switch self {
+        case .terminal(let terminal): "terminal/" + terminal.id
+        case .app(let app): "app/" + app.id
+        }
+    }
 
     var sourceDeviceId: String {
         switch self {

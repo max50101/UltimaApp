@@ -1,6 +1,11 @@
 import SwiftUI
 import UIKit
 
+// Shared across grid lifetimes without publishing a SwiftUI update on every scroll.
+final class TerminalPosition {
+    var offset = CGPoint.zero
+}
+
 struct TerminalDisplay: View {
     let screen: TerminalScreen
     let writable: Bool
@@ -13,8 +18,9 @@ struct TerminalDisplay: View {
     let fullScreen: Bool
     let original: SharedTerminal?
     let resize: (Int, Int) async throws -> Void
-    private enum Mode { case mobile, original, fit }
-    @State private var mode: Mode = .mobile
+    enum Mode { case mobile, original, fit }
+    @Binding var mode: Mode
+    let position: TerminalPosition
     @State private var resizeFailed = false
     @State private var viewport = CGSize.zero
     private var fit: Bool { mode == .fit }
@@ -58,16 +64,18 @@ struct TerminalDisplay: View {
                         Button("Smaller text", systemImage: "minus") { if fit { mode = .original }; size = max(8, size - 2) }
                         Button("Reset zoom") { if fit { mode = .original }; size = 14 }
                     } label: { Text(fit ? "Fit" : mode == .mobile && original != nil ? "Mobile" : "\(Int(points)) pt").monospacedDigit() }
+                    .accessibilityLabel("Terminal size")
+                    .accessibilityValue(fit ? "Fit width" : "\(Int(points)) points")
                 }
                 .font(.footnote.weight(.medium)).padding(.horizontal, 12)
-                .frame(height: vertical == .compact ? 30 : 40)
+                .frame(minHeight: vertical == .compact ? 34 : 44)
                 .background(.white.opacity(0.06))
             }
 
             if let frozen {
                 SelectableOutput(text: frozen.transcript, points: max(12, points))
             } else {
-                TerminalGrid(screen: screen, points: points, following: $following) {
+                TerminalGrid(screen: screen, points: points, following: $following, position: position) {
                     guard writable else { return }
                     following = true
                     keyboardOpen = true
@@ -120,11 +128,13 @@ private struct TerminalGrid: UIViewRepresentable {
     let points: CGFloat
     @Binding var following: Bool
 
+    let position: TerminalPosition
     let tap: () -> Void
     let select: () -> Void
 
     func makeUIView(context: Context) -> Grid {
         let grid = Grid()
+        grid.position = position
         let tap = UITapGestureRecognizer(target: grid, action: #selector(Grid.tapped))
         let hold = UILongPressGestureRecognizer(target: grid, action: #selector(Grid.held))
         tap.require(toFail: hold)
@@ -156,6 +166,10 @@ private struct TerminalGrid: UIViewRepresentable {
         private var labels: [Int: UILabel] = [:]
         private var trackingCursor = true
         private var lastSize = CGSize.zero
+        var position: TerminalPosition?
+        private var restored = false
+
+        private var recycled: [UILabel] = []
 
         @objc func tapped() { tap?() }
         @objc func held(_ gesture: UILongPressGestureRecognizer) {
@@ -207,6 +221,17 @@ private struct TerminalGrid: UIViewRepresentable {
         override func layoutSubviews() {
             super.layoutSubviews()
             guard let screen else { return }
+            guard bounds.width > 0, bounds.height > 0 else { return }
+            if !restored {
+                restored = true
+                if !trackingCursor, let position {
+                    contentOffset = CGPoint(x: min(max(0, contentSize.width - bounds.width), position.offset.x),
+                                            y: min(max(0, contentSize.height - bounds.height), position.offset.y))
+                }
+            }
+            if !trackingCursor {
+                position?.offset = CGPoint(x: max(0, contentOffset.x), y: max(0, contentOffset.y))
+            }
             if lastSize != bounds.size {
                 lastSize = bounds.size
                 revealCursor()
@@ -215,10 +240,12 @@ private struct TerminalGrid: UIViewRepresentable {
             let end = max(first, min(screen.history.count + screen.lines.count, Int(bounds.maxY / rowHeight) + 1))
             for (row, label) in labels where !(first..<end).contains(row) {
                 label.removeFromSuperview()
+                label.attributedText = nil
+                if recycled.count < 64 { recycled.append(label) }
                 labels[row] = nil
             }
             for row in first..<end where labels[row] == nil {
-                let label = UILabel()
+                let label = recycled.popLast() ?? UILabel()
                 labels[row] = label
                 configure(label, row, screen)
                 addSubview(label)

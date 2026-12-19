@@ -1,5 +1,6 @@
 import SwiftUI
 import Network
+import UserNotifications
 
 enum Computer: CaseIterable, Identifiable {
     case workstation, laptop
@@ -46,18 +47,79 @@ final class Demo {
 @Observable @MainActor
 final class Workspace {
     enum Tab { case home, tasks, remote, inbox }
-    var tab = Tab.home {
-        didSet { if tab != .remote { requested = nil } }
+    var tab = Tab.home
+    private(set) var board: TaskBoardStore?
+    private(set) var boardIssue: String?
+
+    func signedOut() {
+        clearSessions()
+        board?.invalidate()
+        board = nil
+        boardIssue = nil
+    }
+
+    private func loadBoard(_ account: Enrollment?, verified: Bool = false) {
+        let owner = account?.identity.accountId.wireID ?? "demo"
+        let device = account?.identity.deviceId.wireID ?? "demo"
+        let defaults = UserDefaults.standard
+        if defaults.string(forKey: TaskBoardStore.blockedDeviceKey) == device {
+            guard verified else {
+                signedOut()
+                boardIssue = "Verify device access on Home to reopen tasks."
+                return
+            }
+            defaults.removeObject(forKey: TaskBoardStore.blockedDeviceKey)
+        }
+        guard board?.state.device != device || board?.state.account != owner || board?.active != true else { return }
+        signedOut()
+        do {
+            board = try TaskBoardStore(account: owner, device: device, temporary: account == nil)
+            board?.reconcileReminders()
+        } catch { boardIssue = "Couldn’t open tasks. Unlock iPhone and retry from Home." }
     }
     var history = TerminalHistory()
-    private(set) var requested: SharedTerminal?
+    private(set) var requested: ViewerTarget?
+
+    func clearSessions() {
+        history = TerminalHistory()
+        requested = nil
+        computerID = nil
+    }
+
+    func forgetSession(_ target: ViewerTarget) {
+        history.forget(target)
+        if requested?.id == target.id { requested = nil }
+    }
+
+    func resumeSession(_ target: ViewerTarget) {
+        guard case .connected(let directory) = status,
+              let current = history.verifiedSession(target, in: directory),
+              let host = UUID(uuidString: current.sourceDeviceId) else { return }
+        computerID = host
+        requested = current
+        tab = .remote
+    }
+
+    func disconnectViewer() {
+        requested = nil
+        computerID = nil
+        tab = .home
+    }
+
+    func remember(_ target: ViewerTarget?, computer: UUID?) {
+        guard let computer, computer == computerID || computerID == nil else { return }
+        guard let target else { requested = nil; return }
+        guard target.sourceDeviceId == computer.wireID else { return }
+        computerID = computer
+        requested = target
+    }
 
     private(set) var computerID: UUID?
     var verifying: AccountDevice?
 
     func openRemote(computer: UUID? = nil, resume: Bool = false) {
         computerID = computer
-        requested = resume ? history.last : nil
+        requested = resume && history.recent?.sourceDeviceId == computer?.wireID ? history.recent : nil
         tab = .remote
     }
 
@@ -100,8 +162,13 @@ final class Workspace {
         let result: Status
         var temporary = false
         do {
-            if let enrollment = try await client.load() {
+            let enrollment = try await client.load()
+            guard generation == request, !Task.isCancelled else { return }
+            loadBoard(enrollment)
+            if let enrollment {
                 result = .connected(try await client.devices(for: enrollment))
+                guard generation == request, !Task.isCancelled else { return }
+                loadBoard(enrollment, verified: true)
             } else {
                 result = .demo
             }
@@ -116,6 +183,12 @@ final class Workspace {
             result = .failed("Could not refresh devices. Check the server and your network.")
         }
         guard !Task.isCancelled, generation == request else { return }
+        if case .failed(let reason) = result,
+           [PairingError.revoked, .identity, .changed].contains(where: { $0.rawValue == reason }) {
+            board?.lock()
+            board = nil
+            boardIssue = reason
+        }
         if temporary, case .connected = status, case .failed(let reason) = result {
             // Keep the selected host through a transient directory outage.
             // TerminalStream independently checks the credential and pinned keys.
@@ -128,23 +201,29 @@ final class Workspace {
             history.retainVerified(directory.verifiedIDs)
             if let computerID, !directory.verifiedIDs.contains(computerID) { requested = nil }
         } else {
-            computerID = nil
-            history = TerminalHistory()
-            requested = nil
+            clearSessions()
         }
+        if case .connected(let directory) = result { UltimaAlerts.shared.observe(directory) }
         status = result
     }
 }
 
 @main
 struct UltimaApp: App {
+    init() { UNUserNotificationCenter.current().delegate = UltimaAlerts.shared }
+
     var body: some Scene {
         WindowGroup { WorkspaceTabs() }
+            .backgroundTask(.appRefresh(UltimaAlerts.refreshID)) {
+                await UltimaAlerts.shared.backgroundRefresh()
+            }
     }
 }
 
 private struct WorkspaceTabs: View {
     @Environment(\.scenePhase) private var phase
+    @State private var showingNotifications = false
+    private let alerts = UltimaAlerts.shared
     @State private var demo = Demo()
     @State private var workspace = Workspace()
 
@@ -162,6 +241,9 @@ private struct WorkspaceTabs: View {
                     }
                 }
                 .toolbar {
+                    ToolbarItem(placement: .topBarTrailing) {
+                        Button("Notifications", systemImage: "bell") { showingNotifications = true }
+                    }
                     ToolbarItem(placement: .topBarLeading) {
                         Button("Pair", systemImage: "plus") { workspace.pairing = true }
                             .accessibilityLabel("Pair device")
@@ -169,7 +251,17 @@ private struct WorkspaceTabs: View {
                 }
             }
             .tabItem { Label("Home", systemImage: "house") }.tag(Workspace.Tab.home)
-            placeholder("Tasks", "checkmark.circle").tag(Workspace.Tab.tasks)
+            NavigationStack {
+                if let board = workspace.board {
+                    TaskBoardView(board: board).id(board.state.device)
+                } else if let reason = workspace.boardIssue {
+                    ContentUnavailableView("Tasks unavailable", systemImage: "lock", description: Text(reason))
+                } else {
+                    ContentUnavailableView("Tasks unavailable", systemImage: "checkmark.circle",
+                                           description: Text("Check your connection on Home."))
+                }
+            }
+            .tabItem { Label("Tasks", systemImage: "checkmark.circle") }.tag(Workspace.Tab.tasks)
             Group {
                 switch workspace.status {
                 case .demo:
@@ -206,14 +298,21 @@ private struct WorkspaceTabs: View {
         .environment(demo)
         .environment(workspace)
         .tint(.brand)
+        .sheet(isPresented: $showingNotifications) { NotificationPreferencesView() }
         .sheet(isPresented: $workspace.pairing, onDismiss: { workspace.verifying = nil }) {
             if let device = workspace.verifying {
                 NavigationStack { NumberPairingView(target: device) }
-            } else { PairingView() }
+            } else { PairingView().environment(workspace) }
         }
         .onChange(of: workspace.pairing) {
             if workspace.pairing {
                 workspace.invalidate()
+            }
+        }
+        .onChange(of: workspace.route) { previous, current in
+            if case .available = previous, case .available = current,
+               phase == .active, !workspace.pairing, let board = workspace.board {
+                Task { await board.sync() }
             }
         }
         .onChange(of: workspace.tab) { _, tab in
@@ -222,6 +321,32 @@ private struct WorkspaceTabs: View {
             }
         }
         .task { await workspace.monitorNetwork() }
+        .task(id: phase) {
+            if phase == .active {
+                await alerts.checkPermission()
+                workspace.board?.reconcileReminders()
+            }
+        }
+        .onChange(of: alerts.enabled && alerts.reminders) { workspace.board?.reconcileReminders() }
+        .task(id: boardDevice) {
+            guard boardDevice != nil, let board = workspace.board else { return }
+            while !Task.isCancelled && board.active {
+                await board.sync()
+                let delay = board.state.refreshInterval(visible: workspace.tab == .tasks,
+                                                        lowPower: ProcessInfo.processInfo.isLowPowerModeEnabled)
+                do { try await Task.sleep(for: delay, tolerance: .seconds(1)) } catch { return }
+            }
+        }
+        .task(id: inboxDevice) {
+            guard let device = inboxDevice else { return }
+            while !Task.isCancelled {
+                await alerts.checkInbox(device)
+                do { try await Task.sleep(for: .seconds(60)) } catch { return }
+            }
+        }
+        .onChange(of: alerts.enabled && alerts.desktops) {
+            if case .connected(let directory) = workspace.status { alerts.observe(directory) }
+        }
         .task(id: phase == .active && !workspace.pairing ? workspace.route : nil) {
             guard phase == .active, !workspace.pairing, workspace.route != .checking else { return }
             await workspace.refresh()
@@ -229,10 +354,25 @@ private struct WorkspaceTabs: View {
                 do { try await Task.sleep(for: .seconds(15)) } catch { return }
                 if case .demo = workspace.status { return }
                 if workspace.route.offline { continue }
-                if workspace.tab == .remote, case .connected = workspace.status { continue }
+                if workspace.tab == .remote, case .connected = workspace.status {
+                    if alerts.enabled && alerts.desktops { await alerts.checkDesktops() }
+                    continue
+                }
                 await workspace.refresh()
             }
         }
+    }
+
+    private var boardDevice: String? {
+        guard phase == .active, !workspace.pairing, case .available = workspace.route,
+              let board = workspace.board, !board.demo, board.active else { return nil }
+        return board.state.device + (workspace.tab == .tasks ? "/tasks" : "/idle")
+    }
+
+    private var inboxDevice: UUID? {
+        guard phase == .active, alerts.enabled, alerts.files, !workspace.pairing, !workspace.route.offline,
+              case .connected(let directory) = workspace.status else { return nil }
+        return directory.local.id
     }
 
     private func failure(_ message: String) -> some View {
@@ -243,13 +383,5 @@ private struct WorkspaceTabs: View {
         } actions: {
             Button("Retry") { Task { await workspace.refresh() } }.buttonStyle(.borderedProminent)
         }
-    }
-
-    private func placeholder(_ title: String, _ symbol: String) -> some View {
-        NavigationStack {
-            ContentUnavailableView("Coming soon", systemImage: symbol,
-                                   description: Text("This feature is still in development."))
-                .navigationTitle(title)
-        }.tabItem { Label(title, systemImage: symbol) }
     }
 }
