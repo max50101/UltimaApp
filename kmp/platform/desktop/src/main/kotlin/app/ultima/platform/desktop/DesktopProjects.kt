@@ -13,6 +13,7 @@ class DesktopProjects(
     private val home: Path = Path.of(System.getProperty("user.home")),
     private val codex: CodexChats = CodexChats(),
 ) {
+    private val git = ProjectGit()
     private val index = workspace.resolve("projects.json")
     private val entries by lazy {
         if (Files.notExists(index)) linkedMapOf() else
@@ -83,8 +84,9 @@ class DesktopProjects(
 
     @Synchronized private fun snapshot() = entries.toList()
 
-    suspend fun page(request: ProjectRequest, remote: Boolean): ProjectPage = withContext(Dispatchers.IO) {
+    suspend fun page(request: ProjectRequest, remote: Boolean, allowed: suspend () -> Boolean = { true }): ProjectPage = withContext(Dispatchers.IO) {
         require(request.valid())
+        if (request.op.git) return@withContext git.run(request, resolve(request.id), allowed)
         val rows = when (request.op) {
             ProjectOp.CREATE, ProjectOp.IMPORT -> listOf(register(request, remote))
             ProjectOp.LIST -> snapshot().drop(request.offset).take(16).map { (id, path) -> row(id, path) }

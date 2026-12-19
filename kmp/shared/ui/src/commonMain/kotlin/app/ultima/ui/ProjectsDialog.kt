@@ -76,7 +76,27 @@ internal fun ProjectsDialog(state: TerminalsState, send: (TerminalsIntent) -> Un
                     }
                     if (page?.rows?.isEmpty() == true) Text("No projects registered yet.")
                 } else {
-                    Text(project.detail)
+                    val report = state.gitReports[device to project.id]
+                    var confirming by remember(device, project.id, report) { mutableStateOf(false) }
+                    Text(report?.title ?: "Git · ${project.detail}", style = MaterialTheme.typography.titleSmall)
+                    report?.let { Text(it.summary, style = MaterialTheme.typography.bodyMedium) }
+                    val token = report?.pull
+                    if (confirming && token != null) {
+                        Text("Fast-forward ${project.name} on ${remote?.name ?: "this computer"} to the fetched commit? This updates project files.")
+                        Row {
+                            TextButton({ confirming = false }) { Text("Cancel") }
+                            Button({ confirming = false; request(ProjectOp.GIT_PULL, token) }, enabled = enabled) {
+                                Text("Confirm pull")
+                            }
+                        }
+                    } else {
+                        Row {
+                            TextButton({ request(ProjectOp.GIT_STATUS) }, enabled = enabled) { Text("Status") }
+                            TextButton({ request(ProjectOp.GIT_FETCH) }, enabled = enabled) { Text("Fetch") }
+                            if (token != null) TextButton({ confirming = true }, enabled = enabled) { Text("Pull") }
+                        }
+                    }
+                    HorizontalDivider()
                     Button({ request(ProjectOp.SHELL) }, enabled = enabled) { Text("Start in Terminal") }
                     Row {
                         TextButton({ request(ProjectOp.NEW) }, enabled = enabled) { Text("New Codex chat") }

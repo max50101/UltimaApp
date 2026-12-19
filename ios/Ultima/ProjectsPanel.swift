@@ -48,6 +48,7 @@ struct ProjectsPanel: View {
     let grant: TerminalStartGrant?
     let projects: ProjectResults
     let chats: ProjectResults
+    let gitReports: [String: ProjectGitReport]
     let sources: [SharedTerminal]
     let busy: Bool
     let message: String?
@@ -66,6 +67,7 @@ struct ProjectsPanel: View {
     @State private var folder = ""
     @State private var secret = ""
     @State private var resume: ProjectItem?
+    @State private var confirmingPull = false
 
     private struct PasswordRequest: Identifiable {
         let id: UUID
@@ -98,6 +100,9 @@ struct ProjectsPanel: View {
             case .new: title = "Start a new chat"
             case .latest: title = "Continue latest chat"
             case .resume: title = "Resume chat"
+            case .gitStatus: title = "Check Git status"
+            case .gitFetch: title = "Fetch from upstream"
+            case .gitPull: title = "Confirm fast-forward"
             case .create, .register: return
             }
             secret = ""
@@ -202,6 +207,7 @@ struct ProjectsPanel: View {
         .task(id: grant?.id) {
             secret = ""
             pending = nil
+            confirmingPull = false
             adding = false
             if grant?.password == false && selected == nil { send(.list) }
         }
@@ -318,10 +324,36 @@ struct ProjectsPanel: View {
         }.font(.subheadline.bold())
     }
 
+    private func gitControls(_ item: ProjectItem) -> some View {
+        let report = gitReports[item.id]
+        return VStack(alignment: .leading, spacing: 10) {
+            Label(report?.title ?? "Git", systemImage: "arrow.triangle.branch")
+                .font(.headline).lineLimit(2)
+            Text(report?.summary ?? "Fetch checks the upstream branch without changing project files.")
+                .font(.subheadline).foregroundStyle(.secondary)
+            HStack {
+                Button("Status") { send(.gitStatus) }
+                Button("Fetch") { send(.gitFetch) }
+                if let token = report?.pull {
+                    Button("Pull") { confirmingPull = true }
+                        .buttonStyle(.borderedProminent)
+                        .confirmationDialog("Update \(item.title) on \(host.name)?", isPresented: $confirmingPull,
+                                            titleVisibility: .visible) {
+                            Button("Fast-forward") { send(.gitPull, token) }
+                            Button("Cancel", role: .cancel) {}
+                        } message: {
+                            Text("This updates project files to the fetched commit. Local edits or a changed branch will block the update.")
+                        }
+                }
+            }.buttonStyle(.bordered).disabled(!allowed)
+        }.frame(maxWidth: .infinity, alignment: .leading).projectCard()
+    }
+
     @ViewBuilder private func detail(_ item: ProjectItem) -> some View {
         let sessions = live(item)
         identity(item, compact: false)
         shortcuts(item, quick: false)
+        gitControls(item)
         if !sessions.isEmpty {
             Text("Active sessions").font(.title3.bold())
             ForEach(sessions) { visit in

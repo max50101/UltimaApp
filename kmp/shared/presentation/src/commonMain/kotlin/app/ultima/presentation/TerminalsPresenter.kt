@@ -3,6 +3,7 @@ package app.ultima.presentation
 import app.ultima.domain.ProjectRequest
 import app.ultima.domain.ProjectOp
 import app.ultima.domain.ProjectPage
+import app.ultima.domain.ProjectGitReport
 import app.ultima.domain.TerminalFolder
 import app.ultima.domain.TerminalCommands
 import app.ultima.domain.ApplicationWindows
@@ -165,6 +166,7 @@ data class TerminalsState(
     val connectionWarning: String? = null,
     val disconnectNotice: String? = null,
     val projectsOpen: Boolean = false,
+    val gitReports: Map<Pair<String?, String>, ProjectGitReport> = emptyMap(),
     val projects: Map<String?, ProjectPage> = emptyMap(),
     val chats: Map<Pair<String?, String>, ProjectPage> = emptyMap(),
 ) {
@@ -747,6 +749,8 @@ class TerminalsPresenter(
         val request = intent.request
         val device = intent.device
         if (!request.valid()) throw SyncFailure("Check the project name or folder.")
+        val key = device to request.id
+        if (request.op.git) mutable.update { it.copy(gitReports = it.gitReports - key) }
         val relay = if (device != null) {
             lastProjectRequest?.let {
                 val wait = 5200 - it.elapsedNow().inWholeMilliseconds
@@ -762,11 +766,11 @@ class TerminalsPresenter(
             if (request.launch) {
                 if (device != null) {
                     val opened = checkNotNull(relay).startProject(device, intent.password, request)
-                    mutable.update { it.copy(viewing = opened, pane = it.pane.copy(tiled = false), projectsOpen = false, chats = emptyMap()) }
+                    mutable.update { it.copy(viewing = opened, pane = it.pane.copy(tiled = false), projectsOpen = false, chats = emptyMap(), gitReports = emptyMap()) }
                 } else {
                     val opened = host.startProject(request)
                     mutable.update { it.copy(selected = opened.id, viewing = null, pane = it.pane.copy(tiled = false),
-                        projectsOpen = false, chats = emptyMap()) }
+                        projectsOpen = false, chats = emptyMap(), gitReports = emptyMap()) }
                     if (!opened.reused) shareNew(opened.id)
                 }
                 return
@@ -784,8 +788,9 @@ class TerminalsPresenter(
                 return ProjectPage(rows.distinctBy { it.id }, if (registering) old?.more == true else page.more)
             }
             mutable.update { state ->
-                if (request.op == ProjectOp.CHATS) {
-                    val key = device to request.id
+                if (request.op.git) {
+                    state.copy(gitReports = state.gitReports + (key to ProjectGitReport.read(page, request)))
+                } else if (request.op == ProjectOp.CHATS) {
                     state.copy(chats = state.chats + (key to merged(state.chats[key])))
                 } else state.copy(projects = state.projects + (device to merged(state.projects[device])))
             }
@@ -1048,7 +1053,7 @@ class TerminalsPresenter(
             mutable.update { it.copy(busy = true, error = null, projectsOpen = it.projectsOpen || intent is TerminalsIntent.Project) }
             try {
                 when (intent) {
-                    TerminalsIntent.CloseProjects -> mutable.update { it.copy(projectsOpen = false, chats = emptyMap()) }
+                    TerminalsIntent.CloseProjects -> mutable.update { it.copy(projectsOpen = false, chats = emptyMap(), gitReports = emptyMap()) }
                     is TerminalsIntent.Project -> project(intent)
                     TerminalsIntent.DisconnectAll -> disconnectAll()
                     is TerminalsIntent.StartRemote -> {
@@ -1084,6 +1089,7 @@ class TerminalsPresenter(
                     it.copy(
                         error =
                             if (failure is SyncFailure) failure.message
+                            else if (intent is TerminalsIntent.Project && intent.request.op.git) "Check Git and the project folder on the host."
                             else if (intent is TerminalsIntent.Project) "Check the folder, available terminals and Codex installation."
                             else if (!it.canStart)
                                 "At most $TERMINAL_SESSION_LIMIT terminals can be open. Close one first."

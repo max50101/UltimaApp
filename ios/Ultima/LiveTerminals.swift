@@ -68,6 +68,7 @@ struct LiveTerminals: View {
     @State private var showStart = false
     @State private var projectPage: ProjectResults = .init()
     @State private var chatPage: ProjectResults = .init()
+    @State private var gitReports: [String: ProjectGitReport] = [:]
     @State private var password = ""
     @State private var startTask: Task<Void, Never>?
     @State private var startMessage: String?
@@ -164,9 +165,11 @@ struct LiveTerminals: View {
                     }
                 } else if let sources, selected == nil {
                     if projects, let computer {
-                        ProjectsPanel(host: computer, grant: starter, projects: projectPage, chats: chatPage, sources: sources,
+                        ProjectsPanel(host: computer, grant: starter, projects: projectPage, chats: chatPage,
+                                      gitReports: gitReports, sources: sources,
                                       busy: startTask != nil, message: startMessage) { query, secret in
                             guard let starter else { return }
+                            if query.git { gitReports[query.id] = nil }
                             if query.op == .chats && query.argument.isEmpty { chatPage = .init() }
                             password = secret
                             startTerminal(starter, action: .project(query))
@@ -414,6 +417,7 @@ struct LiveTerminals: View {
     }
 
     private func resetStart() {
+        gitReports = [:]
         chatPage = .init()
         browsingFiles = false
         keyboardOpen = false
@@ -451,7 +455,9 @@ struct LiveTerminals: View {
                 guard !Task.isCancelled, starter == grant else { return }
                 workspace.nextProjectRequest = ContinuousClock.now.advanced(by: .milliseconds(5200))
                 if case .project(let query) = action, !query.launch {
-                    if query.op == .chats {
+                    if query.git {
+                        gitReports[query.id] = try ProjectGitReport(result, for: query)
+                    } else if query.op == .chats {
                         try chatPage.apply(result, query)
                     } else if let computer {
                         try projectPage.apply(result, query)
@@ -485,6 +491,14 @@ struct LiveTerminals: View {
                 startMessage = "Terminal started. Open it when it appears in the list."
             } catch {
                 guard !Task.isCancelled, starter == grant else { return }
+                if case .project(let query) = action, query.git {
+                    switch error {
+                    case StartError.denied: startMessage = "Git access refused. Check the password and desktop settings."
+                    case StartError.busy: startMessage = "The computer is busy. Try again shortly."
+                    default: startMessage = "Couldn’t confirm the Git result. Check status and update Ultima on the computer."
+                    }
+                    return
+                }
                 switch error {
                 case StartError.projectActive: startMessage = "This chat is open in another terminal. Ask the host to share it."
                 case StartError.projectUnavailable: startMessage = "Check the folder, selected chat and Codex installation on the computer."

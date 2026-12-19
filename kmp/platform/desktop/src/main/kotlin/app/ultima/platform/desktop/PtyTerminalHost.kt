@@ -53,8 +53,8 @@ class PtyTerminalHost(
     // publication without holding the session monitor while the OS opens the PTY.
     override suspend fun start(): String = starting.withLock { startSession() }
 
-    override suspend fun projects(request: ProjectRequest, remote: Boolean): ProjectPage =
-        projects?.page(request, remote) ?: throw SyncFailure("Projects unavailable.")
+    override suspend fun projects(request: ProjectRequest, remote: Boolean, allowed: suspend () -> Boolean): ProjectPage =
+        projects?.page(request, remote, allowed) ?: throw SyncFailure("Projects unavailable.")
 
     override suspend fun startProject(request: ProjectRequest, allowed: () -> Boolean): ProjectSession = starting.withLock {
         val launch = projects?.prepare(request, command) ?: throw SyncFailure("Projects unavailable.")

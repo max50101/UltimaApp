@@ -2,7 +2,11 @@ package app.ultima.domain
 
 data class ProjectSession(val id: String, val reused: Boolean = false)
 
-enum class ProjectOp { LIST, IMPORT, CREATE, CHATS, SHELL, NEW, LATEST, RESUME }
+enum class ProjectOp {
+    LIST, IMPORT, CREATE, CHATS, SHELL, NEW, LATEST, RESUME, GIT_STATUS, GIT_FETCH, GIT_PULL;
+
+    val git get() = this == GIT_STATUS || this == GIT_FETCH || this == GIT_PULL
+}
 
 data class ProjectRequest(val op: ProjectOp, val id: String = ROOT, val argument: String = "") {
     val launch get() = op in setOf(ProjectOp.SHELL, ProjectOp.NEW, ProjectOp.LATEST, ProjectOp.RESUME)
@@ -11,7 +15,8 @@ data class ProjectRequest(val op: ProjectOp, val id: String = ROOT, val argument
     fun valid(): Boolean {
         if (!uuid.matches(id) || (id == ROOT) != (op in setOf(ProjectOp.LIST, ProjectOp.IMPORT, ProjectOp.CREATE))) return false
         return when (op) {
-            ProjectOp.SHELL, ProjectOp.NEW, ProjectOp.LATEST -> argument.isEmpty()
+            ProjectOp.SHELL, ProjectOp.NEW, ProjectOp.LATEST, ProjectOp.GIT_STATUS, ProjectOp.GIT_FETCH -> argument.isEmpty()
+            ProjectOp.GIT_PULL -> argument != ROOT && uuid.matches(argument)
             ProjectOp.RESUME -> uuid.matches(argument)
             ProjectOp.LIST, ProjectOp.CHATS -> argument.isEmpty() || (argument.toIntOrNull() ?: -1) in 0..10000
             ProjectOp.IMPORT, ProjectOp.CREATE -> argument.isNotBlank() && argument.encodeToByteArray().size <= 384 &&
@@ -43,6 +48,23 @@ data class ProjectPage(val rows: List<ProjectRow>, val more: Boolean = false) {
                 ProjectRow(fields[0], fields[1], fields[2])
             }
             return ProjectPage(rows, lines.first() == "more")
+        }
+    }
+}
+
+/** One project-scoped row. Only a successful fetch can offer a pull confirmation. */
+data class ProjectGitReport(val title: String, val summary: String, val pull: String? = null) {
+    fun page(id: String) = ProjectPage(listOf(ProjectRow(id, title, "${pull ?: "-"} $summary")))
+
+    companion object {
+        fun read(page: ProjectPage, request: ProjectRequest): ProjectGitReport {
+            val row = page.rows.single()
+            require(request.op.git && !page.more && row.id == request.id)
+            val (token, summary) = row.detail.split(' ', limit = 2)
+            require(summary.isNotBlank())
+            if (token != "-") require(request.op == ProjectOp.GIT_FETCH &&
+                ProjectRequest(ProjectOp.GIT_PULL, row.id, token).valid())
+            return ProjectGitReport(row.name, summary, token.takeUnless { it == "-" })
         }
     }
 }

@@ -257,6 +257,22 @@ final class TerminalTests: XCTestCase {
         XCTAssertNil(visit.terminal(on: host, in: []))
     }
 
+    func testGitPreviewIsScopedToTheFetchedProject() throws {
+        let project = UUID().wireID
+        let token = UUID().wireID
+        let fetch = ProjectQuery(.gitFetch, project)
+        let response = ["done", "\(project)\tmain\t\(token) Clean · 1 behind"]
+        let report = try ProjectGitReport(response, for: fetch)
+        XCTAssertEqual(report.pull, token)
+        XCTAssertEqual(report.title, "main")
+        XCTAssertThrowsError(try ProjectGitReport(response, for: ProjectQuery(.gitFetch, UUID().wireID)))
+        XCTAssertThrowsError(try ProjectGitReport(response, for: ProjectQuery(.gitStatus, project)))
+        XCTAssertThrowsError(try ProjectQuery(.gitPull, project, argument: "main").encode(password: ""))
+        XCTAssertThrowsError(try ProjectQuery(.gitFetch, project, argument: "origin").encode(password: ""))
+        let pull = StartAction.project(ProjectQuery(.gitPull, project, argument: token))
+        XCTAssertEqual(try pull.request(), "project\n\(project)\nGIT_PULL\t\(token)\n")
+    }
+
     func testProjectQueriesAndChatPicker() throws {
         let project = UUID().wireID
         let chat = UUID().wireID

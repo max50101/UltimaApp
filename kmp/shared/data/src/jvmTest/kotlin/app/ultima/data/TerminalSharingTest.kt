@@ -561,7 +561,7 @@ class TerminalSharingTest {
                         val launches = AtomicInteger()
                         val project = ProjectRow(UUID.randomUUID().toString(), "Private project", "main")
                         val host = object : TerminalHost by base {
-                            override suspend fun projects(request: ProjectRequest, remote: Boolean): ProjectPage {
+                            override suspend fun projects(request: ProjectRequest, remote: Boolean, allowed: suspend () -> Boolean): ProjectPage {
                                 check(remote && request == ProjectRequest(ProjectOp.LIST))
                                 return ProjectPage(listOf(project))
                             }

@@ -95,6 +95,8 @@ internal class SecureStarts(
                 val value = plain?.decodeToString()
                 when {
                     emulator -> value ?: throw SyncFailure("Could not verify the emulator response.")
+                    value == "project_error" && edit?.project?.op?.git == true ->
+                        throw SyncFailure("Check Git and the registered folder on the host.")
                     value == "project_error" -> throw SyncFailure("Check the project folder, Codex installation and selected chat on the host.")
                     value == "project_active" -> throw SyncFailure("This chat is open in another terminal. Ask the host to share it.")
                     edit?.project?.launch == false && value?.startsWith("page/") == true -> value.drop(5)

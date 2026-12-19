@@ -5,6 +5,7 @@ import app.ultima.domain.TerminalIo
 import app.ultima.domain.ProjectRequest
 import app.ultima.domain.ProjectOp
 import app.ultima.domain.ProjectPage
+import app.ultima.domain.ProjectGitReport
 import app.ultima.domain.SyncFailure
 import java.nio.file.Files
 import java.io.ByteArrayOutputStream
@@ -18,6 +19,77 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 
 class PtyTerminalHostTest {
+    @Test
+    fun projectGitOnlyAppliesACleanConfirmedFastForward() = runBlocking {
+        val work = Files.createTempDirectory("ultima-git-test")
+        val source = Files.createDirectory(work.resolve("source"))
+        val checkout = work.resolve("checkout")
+        fun git(dir: java.nio.file.Path, vararg args: String) {
+            val command = ProcessBuilder(listOf("git", "-c", "user.name=Test", "-c", "user.email=test@example.com",
+                "-c", "commit.gpgsign=false", "-c", "core.hooksPath=/dev/null") + args).directory(dir.toFile())
+                .redirectErrorStream(true).start()
+            val output = command.inputStream.bufferedReader().readText()
+            assertEquals(0, command.waitFor(), output)
+        }
+        fun commit(dir: java.nio.file.Path, value: String) {
+            Files.writeString(dir.resolve("example"), value)
+            git(dir, "add", "example")
+            git(dir, "commit", "-m", value)
+        }
+        try {
+            git(source, "init", "-b", "main")
+            commit(source, "initial")
+            git(work, "clone", source.toString(), checkout.toString())
+            val projects = DesktopProjects(work, work)
+            val id = projects.page(ProjectRequest(ProjectOp.IMPORT, argument = checkout.toString()), false).rows.single().id
+            suspend fun action(op: ProjectOp, arg: String = "", allowed: Boolean = true): ProjectGitReport {
+                val request = ProjectRequest(op, id, arg)
+                val response = projects.page(request, true) { allowed }
+                return ProjectGitReport.read(ProjectPage.decode(response.encode()), request)
+            }
+            assertEquals("main", action(ProjectOp.GIT_STATUS).title)
+            assertFalse(ProjectRequest(ProjectOp.GIT_FETCH, id, "origin").valid())
+            assertFalse(ProjectRequest(ProjectOp.GIT_PULL, id, "main").valid())
+            assertFalse(ProjectRequest(ProjectOp.GIT_STATUS).valid())
+            assertFailsWith<SyncFailure> { action(ProjectOp.GIT_FETCH, allowed = false) }
+            commit(source, "updated")
+            val preview = action(ProjectOp.GIT_FETCH)
+            assertContains(preview.summary, "1 behind")
+            val token = assertNotNull(preview.pull)
+            val file = checkout.resolve("example")
+            assertEquals("initial", Files.readString(file))
+            Files.writeString(file, "local edits")
+            assertContains(action(ProjectOp.GIT_PULL, token).summary, "Fetch again")
+            assertEquals("local edits", Files.readString(file))
+            assertNull(action(ProjectOp.GIT_FETCH).pull)
+            Files.writeString(file, "initial")
+            assertContains(action(ProjectOp.GIT_PULL, token).summary, "Fetch again")
+            val oldBranch = assertNotNull(action(ProjectOp.GIT_FETCH).pull)
+            git(checkout, "checkout", "-b", "other", "main")
+            git(checkout, "branch", "--set-upstream-to=origin/main")
+            assertContains(action(ProjectOp.GIT_PULL, oldBranch).summary, "Fetch again")
+            assertEquals("initial", Files.readString(file))
+            git(checkout, "checkout", "main")
+            val revoked = assertNotNull(action(ProjectOp.GIT_FETCH).pull)
+            var accessChecks = 0
+            assertFailsWith<SyncFailure> {
+                projects.page(ProjectRequest(ProjectOp.GIT_PULL, id, revoked), true) { ++accessChecks == 1 }
+            }
+            assertEquals("initial", Files.readString(file))
+            val fresh = assertNotNull(action(ProjectOp.GIT_FETCH).pull)
+            assertContains(action(ProjectOp.GIT_PULL, fresh).summary, "Fast-forward complete")
+            assertEquals("updated", Files.readString(file))
+            commit(checkout, "local")
+            commit(source, "remote")
+            val diverged = action(ProjectOp.GIT_FETCH)
+            assertNull(diverged.pull)
+            assertContains(diverged.summary, "diverged")
+            assertEquals("local", Files.readString(file))
+        } finally {
+            work.toFile().deleteRecursively()
+        }
+    }
+
     @Test
     fun projectFolderRegistrationAndPtyStart() = runBlocking {
         val work = Files.createTempDirectory("ultima-project-test")

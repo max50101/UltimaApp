@@ -355,7 +355,7 @@ class DesktopTerminalSharing(
                         if (!permitted()) "not_allowed"
                         else if (project.launch) startHere(viewer, identity, ::current, project)
                         else {
-                            val page = host.projects(project, remote = true)
+                            val page = host.projects(project, remote = true) { permitted() }
                             if (permitted()) "page/" + page.encode() else "not_allowed"
                         }
                     }

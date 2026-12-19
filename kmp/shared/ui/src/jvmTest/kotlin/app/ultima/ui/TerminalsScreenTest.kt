@@ -46,6 +46,32 @@ class TerminalsScreenTest {
         }
 
     @org.junit.Test(timeout = 30000)
+    fun projectGitPullRequiresConfirmationForTheSelectedHost() =
+        runDesktopComposeUiTest(width = 1200, height = 900) {
+            val events = mutableListOf<TerminalsIntent>()
+            val project = ProjectRow("10000000-0000-0000-0000-000000000000", "Ultima", "main")
+            val token = "20000000-0000-0000-0000-000000000000"
+            var state by mutableStateOf(TerminalsState(projectsOpen = true,
+                sharing = TerminalSharingStatus(starters = listOf(RemoteStarter("pc", "PC", false))),
+                projects = mapOf("pc" to ProjectPage(listOf(project)))))
+            setContent { WorkspaceTheme { ProjectsDialog(state, events::add) } }
+            onNodeWithText("PC").performClick()
+            onNodeWithText("Ultima  ·  main").performClick()
+            onNodeWithText("Pull").assertDoesNotExist()
+            onNodeWithText("Fetch").performClick()
+            assertEquals(ProjectRequest(ProjectOp.GIT_FETCH, project.id), assertIs<TerminalsIntent.Project>(events.last()).request)
+            state = state.copy(gitReports = mapOf(("pc" to project.id) to ProjectGitReport("main", "1 behind", token)))
+            onNodeWithText("Pull").performClick()
+            onNodeWithText("Cancel").performClick()
+            assertEquals(2, events.size)
+            onNodeWithText("Pull").performClick()
+            onNodeWithText("Confirm pull").performClick()
+            val pull = assertIs<TerminalsIntent.Project>(events.last())
+            assertEquals("pc", pull.device)
+            assertEquals(ProjectRequest(ProjectOp.GIT_PULL, project.id, token), pull.request)
+        }
+
+    @org.junit.Test(timeout = 30000)
     fun projectPickerStartsOnlyTheSelectedComputersChat() =
         runDesktopComposeUiTest(width = 1200, height = 850) {
             val events = mutableListOf<TerminalsIntent>()

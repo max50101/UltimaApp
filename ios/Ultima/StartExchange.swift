@@ -13,6 +13,7 @@ struct ProjectQuery: Equatable {
     enum Operation: String {
         case list = "LIST", create = "CREATE", register = "IMPORT", chats = "CHATS"
         case shell = "SHELL", new = "NEW", latest = "LATEST", resume = "RESUME"
+        case gitStatus = "GIT_STATUS", gitFetch = "GIT_FETCH", gitPull = "GIT_PULL"
     }
     static let root = "00000000-0000-0000-0000-000000000000"
     let op: Operation
@@ -25,6 +26,7 @@ struct ProjectQuery: Equatable {
         self.argument = argument
     }
 
+    var git: Bool { [.gitStatus, .gitFetch, .gitPull].contains(op) }
     var launch: Bool { [.shell, .new, .latest, .resume].contains(op) }
 
     func encode(password: String) throws -> String {
@@ -35,8 +37,8 @@ struct ProjectQuery: Equatable {
         switch op {
         case .register, .create:
             guard !argument.isEmpty, !argument.hasPrefix("."), !argument.contains("/") else { throw StartError.invalid }
-        case .resume:
-            guard UUID(uuidString: argument)?.wireID == argument else { throw StartError.invalid }
+        case .resume, .gitPull:
+            guard (op != .gitPull || argument != Self.root), UUID(uuidString: argument)?.wireID == argument else { throw StartError.invalid }
         case .list, .chats:
             guard argument.isEmpty || (0...10000).contains(Int(argument) ?? -1) else { throw StartError.invalid }
         default: guard argument.isEmpty else { throw StartError.invalid }
@@ -57,6 +59,27 @@ struct ProjectItem: Identifiable, Equatable {
         id = fields[0]
         title = fields[1]
         detail = fields[2]
+    }
+}
+
+struct ProjectGitReport {
+    let title: String
+    let summary: String
+    let pull: String?
+
+    init(_ lines: [String], for query: ProjectQuery) throws {
+        guard query.git, lines.count == 2, lines[0] == "done" else { throw StartError.invalid }
+        let row = try ProjectItem(line: lines[1])
+        let fields = row.detail.split(separator: " ", maxSplits: 1)
+        guard row.id == query.id, fields.count == 2 else { throw StartError.invalid }
+        let token = String(fields[0])
+        if token != "-" {
+            guard query.op == .gitFetch, token != ProjectQuery.root, UUID(uuidString: token)?.wireID == token
+            else { throw StartError.invalid }
+        }
+        title = row.title
+        summary = String(fields[1])
+        pull = token == "-" ? nil : token
     }
 }
 

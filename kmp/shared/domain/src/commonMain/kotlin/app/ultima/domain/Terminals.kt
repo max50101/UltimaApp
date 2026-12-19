@@ -120,7 +120,8 @@ interface TerminalIo {
 
 /** Shell sessions started and owned by this application; nothing here uses the network. */
 interface TerminalHost {
-    suspend fun projects(request: ProjectRequest, remote: Boolean): ProjectPage = throw SyncFailure("Projects unavailable.")
+    suspend fun projects(request: ProjectRequest, remote: Boolean, allowed: suspend () -> Boolean = { true }): ProjectPage =
+        throw SyncFailure("Projects unavailable.")
     suspend fun startProject(request: ProjectRequest, allowed: () -> Boolean = { true }): ProjectSession =
         throw SyncFailure("Projects unavailable.")
 
