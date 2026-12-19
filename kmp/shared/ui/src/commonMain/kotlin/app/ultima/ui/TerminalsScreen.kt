@@ -96,6 +96,7 @@ fun TerminalsScreen(
     embedded: Boolean = false,
     toggleWindow: (() -> Unit)? = null,
     openInboxFiles: (() -> Unit)? = null,
+    workspaceSidebarVisible: Boolean = false,
 ) {
     TerminalTheme {
         var prompt by remember(state.sharing.starters) { mutableStateOf<RemoteStarter?>(null) }
@@ -155,6 +156,14 @@ fun TerminalsScreen(
             val canExpand = maxWidth >= 760.dp
             val tiled = state.pane.open && state.pane.tiled
             var devicesExpanded by remember(terminalFullscreen) { mutableStateOf(!terminalFullscreen) }
+            val sharedApps = state.pane.items.filter { it.application }
+            val appKeys = sharedApps.map { it.key }.toSet()
+            LaunchedEffect(appKeys, state.sharedWindow, tiled, canExpand, terminalFullscreen, workspaceSidebarVisible, compact) {
+                if (canExpand && !terminalFullscreen && (appKeys.isNotEmpty() || state.sharedWindow != null)) {
+                    if (tiled) devicesExpanded = true
+                    else if (!workspaceSidebarVisible) expanded = true
+                }
+            }
             val sidebar = canExpand && if (tiled) devicesExpanded else expanded
             Row(Modifier.fillMaxSize()) {
                 if (sidebar) TerminalSidebar(state, onIntent, start, showEmulatorWindow) {
@@ -180,7 +189,6 @@ fun TerminalsScreen(
                         }
                         Text(if (tiled && !compact) "$host   /   Emulators" else host, Modifier.weight(1f).padding(horizontal = 10.dp),
                             style = MaterialTheme.typography.titleMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                        val sharedApps = state.pane.items.filter { it.application }
                         if ((!compact && state.canShareWindow) || sharedApps.isNotEmpty()) {
                             TextButton(onClick = { menu = "Apps" }) {
                                 if (!compact) {

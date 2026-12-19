@@ -79,6 +79,7 @@ fun DesktopWorkspaceScreen(
                             emulatorPicture, showEmulatorWindow, terminalFullscreen, toggleTerminalFullscreen,
                             terminalClipboard, allowHd, onAllowHd,
                             embedded = !detached,
+                            workspaceSidebarVisible = !detached && wide && !immersive,
                             toggleWindow = toggleTerminalWindow,
                             openInboxFiles = if (WorkspaceDestination.INBOX in activity.hidden) null else ({
                                 openFiles = true
@@ -100,6 +101,7 @@ fun DesktopWorkspaceScreen(
                                     },
                                 workspaceActions,
                                 activity.hidden,
+                                sharedApps = { SharedAppsSection(terminals, onTerminals, showEmulatorWindow, workspace = true) },
                             )
                         Column(Modifier.weight(1f).fillMaxHeight()) {
                             if (!immersive) WorkspaceTopbar(

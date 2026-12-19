@@ -542,6 +542,30 @@ class TerminalsScreenTest {
         }
 
     @org.junit.Test(timeout = 30000)
+    fun workspaceListsNewSharesBeforeOpeningTerminalsAndRemovesWithdrawnApps() =
+        runDesktopComposeUiTest(width = 1400, height = 900) {
+            val app = RemoteScreen("pc", "PC", "app-1", "Telegram", 1024, 768, false)
+            val key = remoteKey(app)
+            var pane by mutableStateOf(EmulatorPaneState())
+            val events = mutableListOf<TerminalsIntent>()
+            val raised = mutableListOf<String>()
+            setContent {
+                DesktopWorkspaceScreen(TaskBoardState(loading = false), ActivityState(loading = false), {}, {},
+                    terminals = TerminalsState(pane = pane), onTerminals = events::add,
+                    showEmulatorWindow = { raised += it })
+            }
+            onNodeWithText("SHARED APPS").assertDoesNotExist()
+            pane = pane.copy(remote = listOf(app))
+            onNodeWithTag("workspace-app-$key").assertIsDisplayed().performClick()
+            assertEquals(TerminalsIntent.DetachScreen(key), events.single())
+            pane = pane.copy(windows = listOf(key))
+            onNodeWithTag("workspace-app-$key").performClick()
+            assertEquals(key, raised.single())
+            pane = EmulatorPaneState()
+            onNodeWithText("SHARED APPS").assertDoesNotExist()
+        }
+
+    @org.junit.Test(timeout = 30000)
     fun sharedAppOpensAndRaisesWithoutReplacingEitherEmulator() =
         runDesktopComposeUiTest(width = 1400, height = 900) {
             val app = RemoteScreen("pc", "PC", "app-1", "Telegram", 1024, 768, false)

@@ -61,6 +61,54 @@ private fun Section(label: String) {
 }
 
 @Composable
+internal fun SharedAppsSection(
+    state: TerminalsState,
+    onIntent: (TerminalsIntent) -> Unit,
+    raise: (String) -> Unit,
+    workspace: Boolean = false,
+) {
+    val apps = state.pane.items.filter { it.application }
+    if (apps.isEmpty() && state.sharedWindow == null) return
+    val accent = if (workspace) MaterialTheme.colorScheme.primary else ShellAccent
+    val muted = if (workspace) WorkspaceStyle.muted else ShellMuted
+    if (workspace) NavigationSectionLabel("SHARED APPS") else Section("Shared apps")
+    state.sharedWindow?.let { title ->
+        SharedAppRow(title, "Sharing from this computer", "Stop", accent, muted, Modifier.testTag("stop-shared-app")) {
+            onIntent(TerminalsIntent.StopWindow)
+        }
+    }
+    apps.forEach { app ->
+        val open = app.key in state.pane.windows
+        val tag = if (workspace) "workspace-app" else "show-window"
+        SharedAppRow(app.title, app.owner.orEmpty(), if (open) "Show" else "Open", accent, muted,
+            Modifier.testTag("$tag-${app.key}")) {
+            if (open) raise(app.key) else onIntent(TerminalsIntent.DetachScreen(app.key))
+        }
+        if (open && !workspace) TextButton(onClick = { onIntent(TerminalsIntent.AttachScreen(app.key)) },
+            modifier = Modifier.testTag("return-window-${app.key}")) { Text("Back to pane") }
+    }
+}
+
+@Composable
+private fun SharedAppRow(
+    title: String, owner: String, action: String, accent: Color, muted: Color,
+    modifier: Modifier, click: () -> Unit,
+) {
+    Row(
+        modifier.fillMaxWidth().clickable(onClick = click).padding(horizontal = 12.dp, vertical = 7.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(10.dp),
+    ) {
+        WorkspaceIcon(WorkspaceDestination.TASKS, accent)
+        Column(Modifier.weight(1f)) {
+            Text(title, maxLines = 1, overflow = TextOverflow.Ellipsis, fontWeight = FontWeight.SemiBold)
+            Text(owner, color = muted, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+        }
+        Text(action, color = accent, fontSize = 13.sp)
+    }
+}
+
+@Composable
 internal fun TerminalSidebar(
     state: TerminalsState, onIntent: (TerminalsIntent) -> Unit, start: (RemoteStarter) -> Unit,
     raise: (String) -> Unit, collapse: () -> Unit,
@@ -87,29 +135,7 @@ internal fun TerminalSidebar(
         }
         Column(Modifier.weight(1f).verticalScroll(rememberScrollState())) {
             val pane = state.pane
-            val apps = pane.items.filter { it.application }
-            if (pane.tiled && apps.isNotEmpty()) {
-                Section("Shared apps")
-                apps.forEach { app ->
-                    val open = app.key in pane.windows
-                    Row(
-                        Modifier.fillMaxWidth().testTag("show-window-${app.key}").clickable {
-                            if (open) raise(app.key) else onIntent(TerminalsIntent.DetachScreen(app.key))
-                        }.padding(horizontal = 12.dp, vertical = 7.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(10.dp),
-                    ) {
-                        WorkspaceIcon(WorkspaceDestination.TASKS, ShellAccent)
-                        Column(Modifier.weight(1f)) {
-                            Text(app.title, maxLines = 1, overflow = TextOverflow.Ellipsis, fontWeight = FontWeight.SemiBold)
-                            Text(app.owner.orEmpty(), color = ShellMuted, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                        }
-                        Text(if (open) "Show" else "Open", color = ShellAccent, fontSize = 13.sp)
-                    }
-                    if (open) TextButton(onClick = { onIntent(TerminalsIntent.AttachScreen(app.key)) },
-                        modifier = Modifier.testTag("return-window-${app.key}")) { Text("Back to pane") }
-                }
-            }
+            SharedAppsSection(state, onIntent, raise)
             Section("This computer")
             state.sessions.forEachIndexed { index, session ->
                 SideEntry("${index + 1}   ${session.title}", !state.pane.tiled && state.viewing == null && state.selected == session.id,
@@ -139,7 +165,7 @@ internal fun TerminalSidebar(
                 }
             }
             val detached = pane.windows.mapNotNull { key -> pane.items.find { it.key == key } }
-                .filterNot { pane.tiled && it.application }
+                .filterNot { it.application }
             if (detached.isNotEmpty() || pane.tiles.isNotEmpty()) Section("Open windows")
             pane.tiles.forEach { screen ->
                 SideEntry(screen.title.replace('_', ' '), true, { onIntent(TerminalsIntent.ChooseScreen(screen.key)) },

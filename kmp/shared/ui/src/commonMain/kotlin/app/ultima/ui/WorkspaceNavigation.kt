@@ -40,6 +40,7 @@ internal fun WorkspaceSidebar(
     inboxCount: Int = 0,
     workspaceActions: @Composable () -> Unit = {},
     hidden: Set<WorkspaceDestination> = emptySet(),
+    sharedApps: @Composable () -> Unit = {},
 ) {
     Column(
         Modifier.width(232.dp)
@@ -78,6 +79,7 @@ internal fun WorkspaceSidebar(
             Modifier.weight(1f).verticalScroll(rememberScrollState()),
             verticalArrangement = Arrangement.spacedBy(5.dp),
         ) {
+            if (WorkspaceDestination.TERMINALS !in hidden) sharedApps()
             NavigationSectionLabel("WORKSPACE")
             primaryDestinations.filterNot { it in hidden }.forEach { destination ->
                 NavigationItem(
@@ -161,7 +163,7 @@ internal fun WorkspaceSidebar(
 }
 
 @Composable
-private fun NavigationSectionLabel(text: String) {
+internal fun NavigationSectionLabel(text: String) {
     Text(
         text,
         style = MaterialTheme.typography.labelSmall,
