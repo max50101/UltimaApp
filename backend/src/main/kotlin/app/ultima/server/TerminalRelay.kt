@@ -25,6 +25,8 @@ internal fun interface TerminalAccess {
 internal class TerminalConnection(val principal: Principal, val protocol: Int = TERMINAL_PROTOCOL, val address: String? = null) {
     val deviceId = principal.deviceId.toString()
     val secure = protocol == TERMINAL_PROTOCOL_SECURE
+    var resultWindow = Long.MIN_VALUE
+    var resultOffers = 0
     var starter: TerminalStarter? = null
     var emulatorHost: TerminalStarter? = null
 
@@ -139,7 +141,7 @@ internal class TerminalRelay(
         gate.withLock {
             connections[connection.deviceId]?.let { remove(it, "source_offline") }
             connections[connection.deviceId] = connection
-            send(connection, Hello(protocol, emulatorStarts = connection.secure))
+            send(connection, Hello(protocol, emulatorStarts = connection.secure, results = connection.secure))
             send(connection, directory(connection))
         }
         return connection
@@ -312,31 +314,41 @@ internal class TerminalRelay(
 
     /** The source authorizes starts. The relay binds each step to the live pair and request. */
     private fun startExchange(connection: TerminalConnection, frame: StartExchange) {
-        val fromViewer = when (frame.kind) {
+        val results = frame.kind.startsWith("files_")
+        val kind = frame.kind.removePrefix("files_")
+        if (results && frame.emulator) return send(connection, Failure("invalid_frame"))
+        val fromViewer = when (kind) {
             "offer", "request" -> true
             "answer", "result" -> false
             else -> return send(connection, Failure("invalid_frame"))
         }
         if (!connection.secure || frame.requestId.length != 36 ||
             runCatching { UUID.fromString(frame.requestId).toString() }.getOrNull() != frame.requestId ||
-            terminalPayloadBytes(frame.data) !in 1..START_MAX_BYTES ||
+            terminalPayloadBytes(frame.data) !in 1..(if (results && kind == "result") 270000 else START_MAX_BYTES) ||
             runCatching { Base64.getDecoder().decode(frame.data) }.isFailure
         ) return send(connection, Failure("invalid_frame"))
         val source = connections[frame.sourceDeviceId]
         val viewer = connections[frame.viewerDeviceId]
         if (source == null || viewer == null || source === viewer || !viewer.secure ||
-            (if (frame.emulator) source.emulatorHost else source.starter) == null ||
+            (!results && (if (frame.emulator) source.emulatorHost else source.starter) == null) ||
             source.principal.accountId != viewer.principal.accountId ||
             connection !== (if (fromViewer) viewer else source)
-        ) return send(connection, Failure(if (frame.emulator) "avd_unavailable" else "start_unavailable"))
+        ) return send(connection, Failure(if (results) "files_unavailable" else if (frame.emulator) "avd_unavailable" else "start_unavailable"))
 
-        val id = if (frame.emulator) "avd/${viewer.deviceId}" else viewer.deviceId
+        val id = if (results) "files/${viewer.deviceId}" else if (frame.emulator) "avd/${viewer.deviceId}" else viewer.deviceId
         val timeout = if (frame.emulator) EMULATOR_TIMEOUT_MILLIS else START_TIMEOUT_MILLIS
         val at = now()
         val previous = startTimes[id]
-        if (frame.kind == "offer") {
+        if (kind == "offer") {
+            if (results) {
+                if (at - viewer.resultWindow !in 0L..999L) {
+                    viewer.resultWindow = at
+                    viewer.resultOffers = 0
+                }
+                if (++viewer.resultOffers > 64) return send(viewer, Failure("files_unavailable"))
+            }
             val cooldown = if (frame.emulator) previousAvdOffers[id] else previous
-            if (cooldown != null && at - cooldown in 0 until (if (frame.emulator) 1_000L else START_INTERVAL_MILLIS))
+            if (!results && cooldown != null && at - cooldown in 0 until (if (frame.emulator) 1_000L else START_INTERVAL_MILLIS))
                 return send(connection, Failure(if (frame.emulator) "avd_busy" else "start_busy"))
             if (frame.emulator && previous != null) previousAvdOffers[id] = previous
             startTimes[id] = at
@@ -344,9 +356,9 @@ internal class TerminalRelay(
         } else {
             val start = starts[id]
             if (start == null || start.source != source.deviceId || start.id != frame.requestId ||
-                start.expected != frame.kind || previous == null || at - previous !in 0 until timeout
-            ) return send(connection, Failure(if (frame.emulator) "avd_unavailable" else "start_unavailable"))
-            when (frame.kind) {
+                start.expected != kind || previous == null || at - previous !in 0 until timeout
+            ) return send(connection, Failure(if (results) "files_unavailable" else if (frame.emulator) "avd_unavailable" else "start_unavailable"))
+            when (kind) {
                 "answer" -> start.expected = "request"
                 "request" -> start.expected = "result"
                 "result" -> starts.remove(id)
@@ -777,6 +789,7 @@ internal class TerminalRelay(
         connections.remove(connection.deviceId)
         starts.remove(connection.deviceId)
         starts.remove("avd/${connection.deviceId}")
+        starts.remove("files/${connection.deviceId}")
         starts.values.removeAll { it.source == connection.deviceId }
         val published = sessions.filterKeys { it.sourceDeviceId == connection.deviceId }
         published.keys.forEach(sessions::remove)

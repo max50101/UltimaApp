@@ -120,6 +120,9 @@ interface TerminalIo {
 
 /** Shell sessions started and owned by this application; nothing here uses the network. */
 interface TerminalHost {
+    suspend fun folderFiles(folder: SharedFolder, query: String): String = error("Files unavailable")
+    /** Read explicitly published outputs. Never interprets a viewer-supplied path. */
+    suspend fun results(project: Boolean, id: String, query: String): String = error("Results unavailable")
     suspend fun projects(request: ProjectRequest, remote: Boolean, allowed: suspend () -> Boolean = { true }): ProjectPage =
         throw SyncFailure("Projects unavailable.")
     suspend fun startProject(request: ProjectRequest, allowed: () -> Boolean = { true }): ProjectSession =
@@ -177,7 +180,14 @@ data class TerminalShare(
 )
 
 /** A confirmed computer that offers remote starts on the current encrypted connection. */
-data class RemoteStarter(val deviceId: String, val name: String, val password: Boolean)
+data class RemoteStarter(
+    val deviceId: String, val name: String, val password: Boolean, val remembered: Boolean = false,
+) {
+    val needsPassword get() = password && !remembered
+}
+
+/** Local to this workspace. Only the id and last path component go to the recipient. */
+data class SharedFolder(val id: String, val path: String, val name: String, val key: String, val viewer: String)
 
 data class TerminalSharingStatus(
     val linked: Boolean = false,
@@ -203,6 +213,8 @@ data class TerminalSharingStatus(
     val startedFrom: Map<String, String> = emptyMap(),
     val startLocked: Boolean = false,
     val startUnavailable: Boolean = false,
+    val filePeers: Set<String> = emptySet(),
+    val folders: List<SharedFolder> = emptyList(),
 )
 
 /**
@@ -210,6 +222,9 @@ data class TerminalSharingStatus(
  * Output leaves this device only while at least one viewer is watching.
  */
 interface TerminalSharing {
+    suspend fun shareFolder(folder: SharedFolder) { throw SyncFailure("Files unavailable.") }
+    suspend fun stopFolder(id: String? = null) {}
+    suspend fun results(source: String, scope: String, query: String): String = error("Results unavailable")
     /** Owns the server stream; returns only on cancellation. */
     suspend fun run()
 

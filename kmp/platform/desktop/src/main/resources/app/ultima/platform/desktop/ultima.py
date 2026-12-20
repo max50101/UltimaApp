@@ -100,12 +100,68 @@ def browse(path):
                 input('Enter to return > ')
 
 
+def publish(paths):
+    import stat
+    import tempfile
+    import unicodedata
+    root = os.getenv('ULTIMA_OUTPUT_DIR')
+    if not root or not os.path.isdir(root) or os.path.realpath(root) != root:
+        sys.exit('Results unavailable. Open a new Ultima terminal.')
+    for path in paths:
+        name = os.path.basename(path)
+        if (name.startswith('.') or len(name.encode()) > 200 or
+                any(unicodedata.category(c) in ('Cc', 'Cf', 'Zp', 'Zl') or c in '\\:' for c in name) or
+                not stat.S_ISREG(os.lstat(path).st_mode)):
+            sys.exit('Publish visible regular files only. Links are not supported.')
+        with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), 'rb') as source:
+            meta = os.fstat(source.fileno())
+            if not stat.S_ISREG(meta.st_mode) or not 0 < meta.st_size <= 67108864:
+                sys.exit('Publish files between 1 byte and 64 MiB.')
+            if os.path.dirname(os.path.realpath(path)) == root:
+                print('Already in Results:', name)
+                continue
+            with tempfile.NamedTemporaryFile(dir=root, prefix='.publishing-') as staged:
+                left = meta.st_size
+                while left:
+                    block = source.read(min(left, 262144))
+                    if not block:
+                        sys.exit('File changed while publishing.')
+                    staged.write(block)
+                    left -= len(block)
+                staged.flush()
+                stem, ext = os.path.splitext(name)
+                for index in range(1000):
+                    label = name if not index else f'{stem}-{index}{ext}'
+                    if len(label.encode()) > 200:
+                        sys.exit('Use a shorter filename.')
+                    try:
+                        os.link(staged.name, os.path.join(root, label))
+                        break
+                    except FileExistsError:
+                        continue
+                else:
+                    sys.exit('Too many files with the same name.')
+            print('Published to Results:', label)
+
+
 def main(args):
     if args in (['initialize', 'project'], ['project', 'init']):
         reply = request('project', os.getcwd())
         print(reply)
         if not reply.startswith('Registered '):
             sys.exit(1)
+    elif args == ['install-skill']:
+        skill = request('results-skill')
+        root = os.path.expanduser('~/.agents/skills/ultima-results')
+        os.makedirs(root, mode=0o700, exist_ok=True)
+        try:
+            with open(os.path.join(root, 'SKILL.md'), 'x', encoding='utf-8') as target:
+                target.write(skill)
+        except FileExistsError:
+            sys.exit('The ultima-results skill already exists. No files changed.')
+        print('Installed ultima-results for this user. Start a new Codex session to use it.')
+    elif len(args) > 1 and args[0] == 'publish':
+        publish(args[1:])
     elif args == ['files'] or (len(args) == 2 and args[0] == 'files'):
         browse(os.path.abspath(args[1]) if len(args) == 2 else '')
     elif len(args) == 2 and args[0] in ('preview', 'send', 'download'):
@@ -121,7 +177,7 @@ def main(args):
         if args[0] == 'open' and not reply.startswith('Sharing '):
             sys.exit(1)
     else:
-        sys.exit('Usage: ultima initialize project | ultima files [folder] | ultima preview|send|download FILE | ultima apps | ultima open telegram|chrome|chromium|studio | ultima stop')
+        sys.exit('Usage: ultima initialize project | ultima publish FILE... | ultima install-skill | ultima files [folder] | ultima preview|send|download FILE | ultima apps | ultima open telegram|chrome|chromium|studio | ultima stop')
 
 
 try:

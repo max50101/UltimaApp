@@ -55,6 +55,19 @@ class PtyTerminalHost(
     // publication without holding the session monitor while the OS opens the PTY.
     override suspend fun start(): String = starting.withLock { startSession() }
 
+    override suspend fun folderFiles(folder: app.ultima.domain.SharedFolder, query: String) = withContext(Dispatchers.IO) {
+        checkNotNull(projects).results.browse(folder, query)
+    }
+
+    override suspend fun results(project: Boolean, id: String, query: String): String = withContext(Dispatchers.IO) {
+        val registry = checkNotNull(projects)
+        val owner = if (project) {
+            registry.resolve(id)
+            id
+        } else synchronized(lock) { checkNotNull(open[id]).project ?: ProjectRequest.ROOT }
+        registry.results.read(owner, if (project) null else id, query)
+    }
+
     override suspend fun projects(request: ProjectRequest, remote: Boolean, allowed: suspend () -> Boolean): ProjectPage {
         val registry = projects ?: throw SyncFailure("Projects unavailable.")
         require(request.valid())
@@ -106,7 +119,13 @@ class PtyTerminalHost(
                     ++started
                 }
             val id = UUID.randomUUID().toString()
-            val argv = launch?.command ?: command
+            // An unavailable Results folder must never prevent an ordinary terminal launch.
+            val output = try {
+                projects?.results?.create(request?.id ?: ProjectRequest.ROOT, id)
+            } catch (_: IOException) { null } catch (_: IllegalArgumentException) { null }
+            val argv = if (output != null && launch != null && request?.op != ProjectOp.SHELL) {
+                launch.command.take(1) + listOf("--add-dir", output.toString()) + launch.command.drop(1)
+            } else launch?.command ?: command
             val bin = if (launch != null && argv != command) java.nio.file.Path.of(argv.first()).parent.toString() + ":" else ""
             val tools = appCommands?.invoke()
             val path = (tools?.let { "$it:" } ?: "") + bin + (System.getenv("PATH") ?: "/usr/bin:/bin")
@@ -116,8 +135,9 @@ class PtyTerminalHost(
                     // The launcher may suppress its own colours. The interactive PTY and
                     // remote viewer both support indexed and full RGB escape sequences.
                     .setEnvironment(
-                        (System.getenv() - "NO_COLOR") +
+                        (System.getenv() - "NO_COLOR" - "ULTIMA_OUTPUT_DIR" - "ULTIMA_SESSION_ID") +
                             mapOf("PATH" to path) +
+                            (if (output == null) emptyMap() else mapOf("ULTIMA_OUTPUT_DIR" to output.toString())) +
                             mapOf("TERM" to "xterm-256color", "COLORTERM" to "truecolor") +
                             (if (tools == null) emptyMap() else mapOf("ULTIMA_SESSION_ID" to id))
                     )

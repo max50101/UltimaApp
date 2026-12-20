@@ -68,6 +68,96 @@ class TerminalFilesTest {
     }
 
     @Test
+    fun approvedFoldersUseScopedIdentifiersAndRejectLinksMovesAndTraversal() {
+        val temp = Files.createTempDirectory("ultima-browse").toRealPath()
+        try {
+            val store = DesktopResults(temp)
+            val root = Files.createDirectory(temp.resolve("Screenshots"))
+            val grant = selectedFolder(root)
+            val nested = Files.createDirectory(root.resolve("Login"))
+            val image = Files.writeString(nested.resolve("sample.txt"), "hello")
+            Files.writeString(root.resolve(".secret"), "secret")
+            val outside = Files.writeString(temp.resolve("outside"), "private")
+            Files.createSymbolicLink(root.resolve("escape"), outside)
+            Files.createSymbolicLink(root.resolve("loop"), temp)
+            Files.createLink(root.resolve("hardlink"), outside)
+            val list = store.browse(grant, "list ${grant.id} 0")
+            assertEquals("Login", list.lines().single().substringAfterLast('\t'))
+            val folder = list.substringBefore('\t')
+            val file = store.browse(grant, "list $folder 0").substringBefore('\t')
+            val query = "read $file 0"
+            assertEquals("aGVsbG8=", store.browse(grant, query))
+            assertFails { store.browse(selectedFolder(root), query) }
+            assertFails { store.browse(grant, "list ../ 0") }
+            assertFails { store.browse(grant, "read $folder 0") }
+            Files.move(image, temp.resolve("moved"))
+            Files.createSymbolicLink(image, outside)
+            assertFails { store.browse(grant, query) }
+            repeat(202) { Files.writeString(root.resolve("item-$it.txt"), "ok") }
+            assertEquals(201, store.browse(grant, "list ${grant.id} 0").lines().size)
+            assertEquals(3, store.browse(grant, "list ${grant.id} 200").lines().size)
+            Files.move(root, temp.resolve("renamed"))
+            Files.createDirectory(root)
+            assertFails { store.browse(grant, "list ${grant.id} 0") }
+        } finally { temp.toFile().deleteRecursively() }
+    }
+
+    @Test
+    fun publishedResultsStayInsideTheChosenSession() = runBlocking {
+        val temp = Files.createTempDirectory("ultima-results-test").toRealPath()
+        val commands = TerminalAppCommands()
+        val server = launch { commands.serve({ TerminalFolder() }) { error("Unexpected command") } }
+        try {
+            val store = DesktopResults(temp)
+            val project = java.util.UUID.randomUUID().toString()
+            val session = java.util.UUID.randomUUID().toString()
+            val folder = store.create(project, session)
+            val other = java.util.UUID.randomUUID().toString()
+            store.create(project, other)
+            withTimeout(5000) { while (commands.directory == null) delay(10) }
+            fun cli(vararg args: String): Int {
+                val process = ProcessBuilder("${commands.directory}/ultima", *args).apply {
+                    environment()["ULTIMA_OUTPUT_DIR"] = folder.toString()
+                    environment()["HOME"] = temp.toString()
+                }.start()
+                return process.waitFor()
+            }
+            val image = temp.resolve("login screen.png")
+            javax.imageio.ImageIO.write(java.awt.image.BufferedImage(900, 600, 1), "png", image.toFile())
+            val file = Files.write(temp.resolve("build.zip"), ByteArray(210000) { it.toByte() })
+            assertEquals(0, cli("publish", image.toString(), file.toString()))
+            assertEquals(0, cli("publish", image.toString()))
+            assertEquals(0, withContext(Dispatchers.IO) { cli("install-skill") })
+            assertContains(Files.readString(temp.resolve(".agents/skills/ultima-results/SKILL.md")), "ultima publish")
+            Files.createSymbolicLink(folder.resolve("link"), image)
+            Files.createLink(folder.resolve("hardlink"), image)
+            Files.writeString(folder.resolve(".hidden"), "private")
+            assertNotEquals(0, cli("publish", folder.resolve("link").toString()))
+            val rows = store.read(project, session, "list").lines()
+            assertEquals(3, rows.size)
+            assertTrue(rows.any { it.endsWith("login screen-1.png") })
+            assertEquals("", store.read(project, other, "list"))
+            assertEquals(rows, DesktopResults(temp).read(project, null, "list").lines())
+            val id = rows.single { it.endsWith("login screen.png") }.substringBefore('\t')
+            val decoder = java.util.Base64.getDecoder()
+            val thumb = decoder.decode(store.read(project, session, "thumb $id 0"))
+            assertTrue(javax.imageio.ImageIO.read(thumb.inputStream()).width <= 400)
+            val zip = rows.single { it.endsWith("build.zip") }.substringBefore('\t')
+            val blocks = decoder.decode(store.read(project, session, "read $zip 0")) +
+                decoder.decode(store.read(project, session, "read $zip 196608"))
+            assertContentEquals(Files.readAllBytes(file), blocks)
+            assertFails { store.read(project, other, "read $zip 0") }
+            assertFails { store.read(project, session, "read ../build.zip 0") }
+            Files.writeString(folder.resolve("build.zip"), "changed")
+            assertFails { store.read(project, session, "read $zip 0") }
+            Unit
+        } finally {
+            server.cancelAndJoin()
+            temp.toFile().deleteRecursively()
+        }
+    }
+
+    @Test
     fun pythonBrowserAndDownloadUseTheWorkspaceSocket() = runBlocking {
         val temp = Files.createTempDirectory("ultima-browser-test").toRealPath()
         val transfers = Transfers()

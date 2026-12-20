@@ -44,6 +44,48 @@ class TerminalsPresenterTest {
     }
 
     @Test
+    fun localProjectOverviewKeepsSessionsAndGitWhenCodexIsMissing() = runBlocking {
+        val project = "10000000-0000-0000-0000-000000000001"
+        val shell = ProjectRow("t1", "Terminal 1", "shell")
+        val host = object : TerminalHost by Host() {
+            override suspend fun projects(request: ProjectRequest, remote: Boolean, allowed: suspend () -> Boolean): ProjectPage {
+                assertFalse(remote)
+                assertEquals(project, request.id)
+                return when (request.op) {
+                    ProjectOp.GIT_STATUS -> ProjectGitReport("main", "Clean").page(project)
+                    ProjectOp.SESSIONS -> ProjectPage(listOf(shell))
+                    ProjectOp.CHATS -> throw SyncFailure("Codex is not installed")
+                    else -> error("Overview must be read only")
+                }
+            }
+        }
+        val presenter = TerminalsPresenter(host)
+        presenter.handle(TerminalsIntent.Project(null, ProjectRequest(ProjectOp.OVERVIEW, project)))
+        val state = presenter.state.value
+        assertNull(state.error)
+        assertEquals("Clean", state.gitReports[null to project]?.summary)
+        assertEquals(listOf(shell), state.projectSessions[null to project]?.rows)
+        assertNull(state.chats[null to project])
+    }
+
+    @Test
+    fun remoteProjectOverviewSeparatesSharedSessionsFromSavedChats() {
+        val project = "10000000-0000-0000-0000-000000000001"
+        val chat = ProjectRow("20000000-0000-0000-0000-000000000002", "Project chat", "100")
+        val session = ProjectRow("30000000-0000-0000-0000-000000000003", "Codex", chat.id)
+        val marker = ProjectRow(ProjectRequest.ROOT, "CHATS", "available")
+        val status = ProjectRow(project, "main", "- Clean")
+        val page = ProjectPage(listOf(status, session, marker, chat), more = true)
+        val result = ProjectOverview.read(ProjectPage.decode(page.encode()), project)
+        assertEquals("main", result.git.title)
+        assertEquals(ProjectPage(listOf(session)), result.sessions)
+        assertEquals(ProjectPage(listOf(chat), more = true), result.chats)
+        assertFailsWith<IllegalArgumentException> { ProjectOverview.read(page, chat.id) }
+        assertFailsWith<IllegalArgumentException> { ProjectOverview.read(ProjectPage(listOf(status, marker, session)), project) }
+        assertFailsWith<IllegalArgumentException> { ProjectOverview.read(ProjectPage(listOf(status, session)), project) }
+    }
+
+    @Test
     fun newTerminalIsSelectedAndClosingFallsBackToTheRemainingOne() = runBlocking {
         val host = Host()
         val presenter = TerminalsPresenter(host)

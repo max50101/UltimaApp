@@ -151,7 +151,7 @@ sealed interface TerminalFrame {
     /** Relay to client: accepted. */
     @Serializable
     @SerialName("hello")
-    data class Hello(val protocol: Int, val limits: TerminalLimits = TerminalLimits(), val emulatorStarts: Boolean = false) :
+    data class Hello(val protocol: Int, val limits: TerminalLimits = TerminalLimits(), val emulatorStarts: Boolean = false, val results: Boolean = false) :
         TerminalFrame
 
     /** Relay to client: every session this device may view; sent again on each change. */

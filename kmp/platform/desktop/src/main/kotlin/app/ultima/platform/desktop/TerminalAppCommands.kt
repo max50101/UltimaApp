@@ -39,7 +39,9 @@ class TerminalAppCommands : TerminalCommands {
                             try {
                                 client.configureBlocking(false)
                                 val command = readCommand(client) ?: return@clientSession
-                                val reply = if (command.startsWith("file\t")) {
+                                val reply = if (command == "results-skill") {
+                                    checkNotNull(TerminalAppCommands::class.java.getResource("SKILL.md")).readText()
+                                } else if (command.startsWith("file\t")) {
                                     files?.execute(folder(), command) ?: "File access unavailable."
                                 } else handle(command)
                                 val response = ByteBuffer.wrap((reply + "\n").encodeToByteArray())

@@ -21,6 +21,7 @@ internal class SecureStarts(
     private val account: LinkedAccount,
     private val identity: StreamIdentity,
     private val emulator: Boolean = false,
+    private val results: Boolean = false,
     private val send: (StartExchange) -> Unit,
 ) {
     private val self = account.deviceId
@@ -37,7 +38,7 @@ internal class SecureStarts(
         if (!identity.active() || source == viewer) return null
         val host = if (self == source) identity.own else peer
         val client = if (self == viewer) identity.own else peer
-        val purpose = if (management) "manage" else if (emulator) "avd" else "start"
+        val purpose = if (results) "results" else if (management) "manage" else if (emulator) "avd" else "start"
         val context = "Ultima/4/$purpose/${account.accountId}/$source/$viewer/$id".encodeToByteArray() +
             host.signingKey + host.agreementKey + client.signingKey + client.agreementKey
         return SecureHandshake(crypto, context, peer.signingKey) { checkNotNull(identity.sign(it)) }
@@ -48,7 +49,7 @@ internal class SecureStarts(
     }
 
     private fun StartExchange.bytes(): ByteArray? = try {
-        if (data.length > 2048) null else Base64.getDecoder().decode(data)
+        if (data.length > (if (results && kind == "result") 360000 else 2048)) null else Base64.getDecoder().decode(data)
     } catch (_: IllegalArgumentException) {
         null
     }
@@ -64,7 +65,9 @@ internal class SecureStarts(
         pending.get()?.replies?.close()
     }
 
-    suspend fun request(source: String, password: String, edit: SessionEdit? = null): String {
+    suspend fun request(
+        source: String, password: String, edit: SessionEdit? = null, onDenied: suspend () -> Unit = {},
+    ): String {
         require(edit == null || !emulator)
         if (password.length > 256) throw SyncFailure("The password is too long.")
         val action = if (emulator) "emulator request" else "terminal start"
@@ -94,6 +97,8 @@ internal class SecureStarts(
                     result.bytes()?.let { crypto.open(session.toViewer, 0, RESULT, it) } else null
                 val value = plain?.decodeToString()
                 when {
+                    results -> value?.takeIf { it.startsWith("ok/") }?.drop(3)
+                        ?: throw SyncFailure("Results unavailable. Check access or reopen the gallery.")
                     emulator -> value ?: throw SyncFailure("Could not verify the emulator response.")
                     value == "project_error" && edit?.project?.op?.git == true ->
                         throw SyncFailure("Check Git and the registered folder on the host.")
@@ -101,7 +106,10 @@ internal class SecureStarts(
                     value == "project_active" -> throw SyncFailure("This chat is open in another terminal. Ask the host to share it.")
                     edit?.project?.launch == false && value?.startsWith("page/") == true -> value.drop(5)
                     value == "limit" -> throw SyncFailure("Close a terminal on that computer first. Six are already open.")
-                    value == "not_allowed" -> throw SyncFailure("Start refused. Check the password and the computer's settings.")
+                    value == "not_allowed" -> {
+                        onDenied()
+                        throw SyncFailure("Start refused. Check the password and the computer's settings.")
+                    }
                     value == "busy" -> throw SyncFailure("That computer is busy. Try again in five seconds.")
                     value != null && value.startsWith("ok/") && value.length in 4..67 -> value.drop(3)
                     else -> throw SyncFailure("Could not verify the result. Check the terminal list before trying again.")
@@ -132,7 +140,7 @@ internal class SecureStarts(
             "offer" -> {
                 // Legacy hosts require a 96-byte offer. The distinct signed purpose
                 // also prevents a relay from stripping the marker to start a shell.
-                val management = !emulator && bytes.size == 97 && bytes.first() == MANAGEMENT[0]
+                val management = !emulator && !results && bytes.size == 97 && bytes.first() == MANAGEMENT[0]
                 val session = session(self, viewer, id, management) ?: return
                 val answer = session.answer(if (management) bytes.copyOfRange(1, bytes.size) else bytes) ?: return
                 challenges[viewer] = Challenge(id, session, System.nanoTime(), management)

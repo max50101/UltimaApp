@@ -32,6 +32,8 @@ struct LiveTerminals: View {
     @Environment(\.scenePhase) private var phase
     @State private var disconnected = false
     @State private var browsingFiles = false
+    @State private var gallery: ResultScope?
+    @State private var publishedCount = 0
     @State private var editingTitle = false
     @State private var confirmEnd = false
     @State private var management: Task<Void, Never>?
@@ -152,6 +154,18 @@ struct LiveTerminals: View {
                 } else if let screen, phase == .active {
                     VStack(spacing: 0) {
                         if management != nil { ProgressView("Updating terminal…") }
+                        if publishedCount > 0, let terminal = activeTerminal, inputEpoch != nil,
+                           !fullScreen, !keyboardOpen {
+                            Button {
+                                gallery = ResultScope(id: "S:" + terminal.sessionId)
+                            } label: {
+                                HStack {
+                                    Label("Results (\(publishedCount))", systemImage: "photo.stack")
+                                    Spacer()
+                                    Image(systemName: "chevron.right")
+                                }.padding(.horizontal).frame(minHeight: 44)
+                            }
+                        }
                         TerminalDisplay(screen: screen, writable: inputEpoch != nil && management == nil,
                                         frozen: $frozen, keyboardOpen: $keyboardOpen,
                                         following: $following, fullScreen: fullScreen,
@@ -214,6 +228,25 @@ struct LiveTerminals: View {
             .onChange(of: controls?.failed) { if controls?.failed == true { appTyping = false } }
             .onChange(of: inputEpoch) { keyboardOpen = false; browsingFiles = false }
             .sheet(isPresented: $showingAlerts) { NotificationPreferencesView() }
+            .sheet(item: $gallery) { target in
+                if let stream { ResultsGallery(stream: stream, scope: target.id) }
+            }
+            .task(id: ResultPoll(session: activeTerminal?.sessionId, epoch: inputEpoch, paused: gallery != nil || phase != .active)) {
+                publishedCount = 0
+                guard let stream, let terminal = activeTerminal, inputEpoch != nil, phase == .active, gallery == nil else { return }
+                while !Task.isCancelled {
+                    do {
+                        let text = try await stream.results("S:" + terminal.sessionId, "list")
+                        try Task.checkCancellation()
+                        publishedCount = try PublishedResult.parse(text).count
+                        try await Task.sleep(for: .seconds(5))
+                    } catch {
+                        do { try await Task.sleep(for: .seconds(20)) } catch { return }
+                    }
+                }
+            }
+            .onChange(of: inputEpoch) { if gallery?.id.hasPrefix("S:") == true { gallery = nil } }
+            .onChange(of: starter?.id) { if gallery?.id.hasPrefix("P:") == true { gallery = nil } }
             .sheet(isPresented: $browsingFiles) {
                 if let stream, let inputEpoch, let computer, case .connected(let directory) = workspace.status,
                    directory.verifiedIDs.contains(computer.id) {
@@ -339,6 +372,7 @@ struct LiveTerminals: View {
                 Button("Codex notifications", systemImage: "bell") { showingAlerts = true }
             }
             if inputEpoch != nil, computer != nil, frozen == nil {
+                Button("Results", systemImage: "photo.stack") { gallery = ResultScope(id: "S:" + terminal.sessionId) }
                 Button("Desktop files", systemImage: "folder") { browsingFiles = true }
             }
             if starter != nil, inputEpoch != nil {
@@ -371,12 +405,14 @@ struct LiveTerminals: View {
         } message: { Text("This closes the desktop shell for everyone. Running work may be lost. Use Close tab to disconnect only this iPhone.") }
     }
 
+    private var needsPassword: Bool { workspace.startPasswords.needsEntry(starter) }
+
     private var invalidPassword: Bool {
-        starter?.password == true && (password.isEmpty || password.utf16.count > 256)
+        needsPassword && (password.isEmpty || password.utf16.count > 256)
     }
 
     @ViewBuilder private var editPassword: some View {
-        if starter?.password == true {
+        if needsPassword {
             SecureField("Remote start password", text: $password)
                 .textInputAutocapitalization(.never).autocorrectionDisabled()
         }
@@ -389,6 +425,20 @@ struct LiveTerminals: View {
         restart()
     }
 
+    private func performStart(_ action: StartAction, stream: TerminalStream, grant: TerminalStartGrant,
+                              entered: String) async throws -> [String] {
+        let secret = try workspace.startPasswords.password(for: grant, entered: entered)
+        do {
+            let result = try await stream.perform(action, grant: grant.id, password: secret)
+            guard !Task.isCancelled, starter == grant else { throw CancellationError() }
+            workspace.startPasswords.accepted(grant, entered: entered)
+            return result
+        } catch StartError.denied {
+            if starter == grant { workspace.startPasswords.forget(grant) }
+            throw StartError.denied
+        }
+    }
+
     private func manage(_ terminal: SharedTerminal, title: String?) {
         defer { password = "" }
         guard let stream, let starter, let inputEpoch, management == nil else { return }
@@ -396,8 +446,8 @@ struct LiveTerminals: View {
         management = Task { [password] in
             defer { if attempt == generation { management = nil } }
             do {
-                _ = try await stream.perform(.manage(terminal, title: title, epoch: inputEpoch),
-                                             grant: starter.id, password: password)
+                _ = try await performStart(.manage(terminal, title: title, epoch: inputEpoch),
+                                           stream: stream, grant: starter, entered: password)
                 guard !Task.isCancelled, generation == attempt else { return }
                 if title == nil { closeTab(terminal) }
             } catch {
@@ -468,11 +518,16 @@ struct LiveTerminals: View {
                     try await Task.sleep(until: deadline, clock: .continuous)
                 }
                 guard !Task.isCancelled, starter == grant else { return }
-                let result = try await stream.perform(action, grant: grant.id, password: password)
+                let result = try await performStart(action, stream: stream, grant: grant, entered: password)
                 guard !Task.isCancelled, starter == grant else { return }
                 workspace.nextProjectRequest = ContinuousClock.now.advanced(by: .milliseconds(5200))
                 if case .project(let query) = action, !query.launch {
-                    if query.op == .overview {
+                    if query.op == .results {
+                        guard result.count == 2, result.first == "done" else { throw StartError.invalid }
+                        let token = try ProjectItem(line: result[1])
+                        guard token.title == "Results" else { throw StartError.invalid }
+                        gallery = ResultScope(id: "P:" + token.id)
+                    } else if query.op == .overview {
                         guard let computer else { throw StartError.invalid }
                         let overview = try ProjectOverview(result, project: query.id, on: computer.id,
                             sources: sources ?? [], previous: workspace.projectVisits[computer.id] ?? [])
@@ -717,15 +772,12 @@ struct LiveTerminals: View {
                         .disabled(operation != nil)
                         .accessibilityIdentifier("newTerminal")
                         .alert("New terminal on \(computer?.name ?? "this computer")?", isPresented: $showStart) {
-                            if starter.password {
-                                SecureField("Remote start password", text: $password)
-                                    .textInputAutocapitalization(.never).autocorrectionDisabled()
-                            }
+                            editPassword
                             Button("Start") { startTerminal(starter) }
-                                .disabled(starter.password && (password.isEmpty || password.utf16.count > 256))
+                                .disabled(invalidPassword)
                             Button("Cancel", role: .cancel) { password = "" }
                         } message: {
-                            Text(starter.password ? "Enter the desktop remote start password. Five wrong attempts disable remote starts." :
+                            Text(needsPassword ? "Ultima remembers this password until you quit. Five wrong attempts disable remote starts." :
                                 "This opens a shell on the computer. It stays open when you leave the viewer.")
                         }
                     }
@@ -832,6 +884,7 @@ struct LiveTerminals: View {
                         }
                     case .sessions(let list, let grant):
                         if starter != grant {
+                            workspace.startPasswords.update(from: starter, to: grant)
                             resetStart()
                             starter = grant
                         }
@@ -839,6 +892,7 @@ struct LiveTerminals: View {
                         workspace.history.reconcile(list, computer: computer?.id)
                     case .directory(let list, let shares, let grant):
                         if starter != grant {
+                            workspace.startPasswords.update(from: starter, to: grant)
                             let interrupted = startTask != nil
                             resetStart()
                             starter = grant

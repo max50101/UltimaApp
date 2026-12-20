@@ -3,6 +3,7 @@ package app.ultima.presentation
 import app.ultima.domain.ProjectRequest
 import app.ultima.domain.ProjectOp
 import app.ultima.domain.ProjectPage
+import app.ultima.domain.ProjectOverview
 import app.ultima.domain.ProjectGitReport
 import app.ultima.domain.ProjectLink
 import app.ultima.domain.KeyTrust
@@ -168,6 +169,7 @@ data class TerminalsState(
     val connectionWarning: String? = null,
     val disconnectNotice: String? = null,
     val projectsOpen: Boolean = false,
+    val projectResults: Pair<String?, String>? = null,
     val projectSessions: Map<Pair<String?, String>, ProjectPage> = emptyMap(),
     val gitLinks: Map<Pair<String?, String>, ProjectLink> = emptyMap(),
     val gitReports: Map<Pair<String?, String>, ProjectGitReport> = emptyMap(),
@@ -181,6 +183,7 @@ data class TerminalsState(
 sealed interface TerminalsIntent {
     data object DisconnectAll : TerminalsIntent
     data object CloseProjects : TerminalsIntent
+    data object CloseResults : TerminalsIntent
     class Project(val device: String?, val request: ProjectRequest, val password: String = "") : TerminalsIntent
     data class FileAccess(val folder: TerminalFolder) : TerminalsIntent
     data class TerminalAppAccess(val app: DesktopApp, val access: AppAccess) : TerminalsIntent
@@ -749,6 +752,20 @@ class TerminalsPresenter(
 
     private var lastProjectRequest: kotlin.time.TimeMark? = null
 
+    private suspend fun localOverview(id: String): ProjectOverview {
+        val status = ProjectRequest(ProjectOp.GIT_STATUS, id)
+        val git = ProjectGitReport.read(host.projects(status, false), status)
+        val sessions = host.projects(ProjectRequest(ProjectOp.SESSIONS, id), false)
+        val chats = try {
+            host.projects(ProjectRequest(ProjectOp.CHATS, id), false)
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            null // A folder can still be opened when Codex isn't installed.
+        }
+        return ProjectOverview(git, sessions, chats)
+    }
+
     private suspend fun project(intent: TerminalsIntent.Project) {
         val request = intent.request
         val device = intent.device
@@ -767,7 +784,7 @@ class TerminalsPresenter(
             val connected = sharing ?: throw SyncFailure("Connect to the host computer.")
             val target = connected.status.value.starters.find { it.deviceId == device }
                 ?: throw SyncFailure("This computer is offline or remote starts are disabled.")
-            if (target.password != intent.password.isNotEmpty()) throw SyncFailure("Check the remote start password.")
+            if (target.needsPassword != intent.password.isNotEmpty()) throw SyncFailure("Check the remote start password.")
             connected
         } else null
         try {
@@ -780,6 +797,24 @@ class TerminalsPresenter(
                     mutable.update { it.copy(selected = opened.id, viewing = null, pane = it.pane.copy(tiled = false),
                         projectsOpen = false, chats = emptyMap(), gitReports = emptyMap(), projectSessions = emptyMap()) }
                     if (!opened.reused) shareNew(opened.id)
+                }
+                return
+            }
+            if (request.op == ProjectOp.RESULTS) {
+                val token = if (device == null) request.id
+                    else checkNotNull(relay).projects(device, intent.password, request).rows.single().id
+                mutable.update { it.copy(projectResults = device to "P:$token") }
+                return
+            }
+            if (request.op == ProjectOp.OVERVIEW) {
+                val overview = if (device == null) localOverview(request.id) else ProjectOverview.read(
+                    checkNotNull(relay).projects(device, intent.password, request), request.id)
+                mutable.update { state ->
+                    state.copy(
+                        gitReports = state.gitReports + (key to overview.git),
+                        projectSessions = state.projectSessions + (key to overview.sessions),
+                        chats = overview.chats?.let { state.chats + (key to it) } ?: (state.chats - key),
+                    )
                 }
                 return
             }
@@ -823,6 +858,7 @@ class TerminalsPresenter(
 
     suspend fun handle(intent: TerminalsIntent) {
         when (intent) {
+            TerminalsIntent.CloseResults -> return mutable.update { it.copy(projectResults = null) }
             is TerminalsIntent.AllowEmulatorStarts -> {
                 paneGate.withLock {
                     val enabled = intent.enabled && mutable.value.pane.offer && sharing != null
@@ -1065,14 +1101,14 @@ class TerminalsPresenter(
             mutable.update { it.copy(busy = true, error = null, projectsOpen = it.projectsOpen || intent is TerminalsIntent.Project) }
             try {
                 when (intent) {
-                    TerminalsIntent.CloseProjects -> mutable.update { it.copy(projectsOpen = false, chats = emptyMap(), gitReports = emptyMap(), projectSessions = emptyMap()) }
+                    TerminalsIntent.CloseProjects -> mutable.update { it.copy(projectsOpen = false, projectResults = null, chats = emptyMap(), gitReports = emptyMap(), projectSessions = emptyMap()) }
                     is TerminalsIntent.Project -> project(intent)
                     TerminalsIntent.DisconnectAll -> disconnectAll()
                     is TerminalsIntent.StartRemote -> {
                         val relay = sharing ?: throw SyncFailure("Connect to a server to start a remote terminal.")
                         val target = relay.status.value.starters.find { it.deviceId == intent.deviceId }
                             ?: throw SyncFailure("This computer is no longer offering remote terminals.")
-                        if (target.password && intent.password.isBlank())
+                        if (target.needsPassword && intent.password.isBlank())
                             throw SyncFailure("Enter the password set on that computer.")
                         val opened = relay.startRemote(target.deviceId, intent.password)
                         mutable.update { it.copy(pane = it.pane.copy(tiled = false), viewing = opened) }
@@ -1144,6 +1180,7 @@ class TerminalsPresenter(
                     pane = it.pane.copy(offer = false, control = false, allowStarts = false),
                     disconnectNotice = null)
             }
+            attempt { sharing?.stopFolder() }
             attempt { sharing?.allowEmulatorStarts(false) }
             attempt { handle(TerminalsIntent.StopWindow) }
             attempt { screenSharing?.disconnectAll() }

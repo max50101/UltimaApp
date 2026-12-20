@@ -237,7 +237,14 @@ internal fun DesktopApplication(controller: DesktopController, exit: () -> Unit)
                             remember(session) {
                                 session.terminalState.map { it.preferences.fontSize }.distinctUntilChanged()
                             }
+                        val locations = remember(session) { FileLocations() }
+                        val resultButton: @Composable (String?, String, (() -> Unit)?) -> Unit = { device, scope, close ->
+                            key(session, device, scope) {
+                                ResultsButton(close) { query -> session.results(device, scope, query) }
+                            }
+                        }
                         key(state.directory) {
+                            androidx.compose.runtime.CompositionLocalProvider(app.ultima.ui.LocalResults provides resultButton) {
                             DesktopWorkspaceScreen(
                                 boardState,
                                 activityState,
@@ -270,6 +277,9 @@ internal fun DesktopApplication(controller: DesktopController, exit: () -> Unit)
                                     )
                                 },
                                 terminals = terminalState,
+                                fileBrowser = { transfers, projects ->
+                                    FilesWorkspace(session, locations, terminalState.sharing, transfers, projects)
+                                },
                                 onTerminals = controller::sendTerminals,
                                 terminalSurface = { terminal, modifier ->
                                     TerminalSurface(
@@ -347,6 +357,7 @@ internal fun DesktopApplication(controller: DesktopController, exit: () -> Unit)
                                     )
                                 },
                             )
+                            }
                         }
                     }
                 }

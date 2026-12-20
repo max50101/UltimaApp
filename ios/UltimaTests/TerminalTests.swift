@@ -185,6 +185,7 @@ final class TerminalTests: XCTestCase {
 
     func testStartExchangeIsBoundToOneHostAndAction() throws {
         try checkStart(.list, password: "", expected: "list")
+        try checkStart(.terminal, password: "", expected: "S:" + UUID().wireID + " list", files: true)
         try checkStart(.terminal, password: "", expected: "")
         let unicode = String(repeating: "界", count: 256)
         try checkStart(.terminal, password: unicode, expected: unicode)
@@ -363,6 +364,41 @@ final class TerminalTests: XCTestCase {
         XCTAssertEqual(try pull.request(), "project\n\(project)\nGIT_PULL\t\(token)\n")
     }
 
+    func testRemoteStartPasswordIsScopedToTheVerifiedComputerAndAppSession() throws {
+        let account = UUID(), viewer = UUID(), host = UUID()
+        func offer(_ id: UUID, key: UInt8 = 1, protected: Bool = true) -> TerminalStartGrant {
+            let peer = PeerKeys(deviceId: id, signingKey: Data(repeating: key, count: 32),
+                                agreementKey: Data(repeating: 2, count: 32))
+            return TerminalStartGrant(account: account, viewer: viewer, peer: peer, password: protected)
+        }
+        let first = offer(host), reconnected = offer(host), other = offer(UUID())
+        var session = RemoteStartPasswords()
+        XCTAssertTrue(session.needsEntry(first))
+        XCTAssertEqual(try session.password(for: first, entered: "test"), "test")
+        XCTAssertTrue(session.needsEntry(first))
+        session.accepted(first, entered: "test")
+        XCTAssertNotEqual(first.id, reconnected.id)
+        XCTAssertFalse(session.needsEntry(reconnected))
+        XCTAssertEqual(try session.password(for: reconnected, entered: ""), "test")
+        XCTAssertThrowsError(try session.password(for: other, entered: ""))
+        XCTAssertThrowsError(try session.password(for: offer(host, key: 3), entered: ""))
+        let differentUser = TerminalStartGrant(account: UUID(), viewer: viewer, peer: first.peer, password: true)
+        XCTAssertThrowsError(try session.password(for: differentUser, entered: ""))
+        session.accepted(other, entered: "second")
+        session.forget(first)
+        XCTAssertTrue(session.needsEntry(reconnected))
+        XCTAssertFalse(session.needsEntry(other))
+        session.accepted(first, entered: "test")
+        session.update(from: first, to: nil)
+        XCTAssertTrue(session.needsEntry(first))
+        session.accepted(first, entered: "test")
+        session.update(from: first, to: offer(host, protected: false))
+        XCTAssertTrue(session.needsEntry(first))
+        session.retainVerified([host])
+        XCTAssertTrue(session.needsEntry(other))
+        XCTAssertTrue(RemoteStartPasswords().needsEntry(reconnected))
+    }
+
     func testProjectQueriesAndChatPicker() throws {
         let project = UUID().wireID
         let chat = UUID().wireID
@@ -414,7 +450,7 @@ final class TerminalTests: XCTestCase {
     }
 
     private func checkStart(_ basic: StartAction, password: String, expected: String,
-                            editID: String? = nil, title: String? = nil) throws {
+                            editID: String? = nil, title: String? = nil, files: Bool = false) throws {
         let signer = Curve25519.Signing.PrivateKey()
         let host = Curve25519.Signing.PrivateKey()
         func peer(_ key: Curve25519.Signing.PrivateKey) -> PeerKeys {
@@ -429,10 +465,10 @@ final class TerminalTests: XCTestCase {
             action = .manage(item, title: title, epoch: UUID())
             XCTAssertThrowsError(try action.result("ok/other"))
         } else { action = basic }
-        var exchange = try StartExchange(action: action, account: account, own: own, peer: source, signer: signer)
+        var exchange = try StartExchange(action: action, account: account, own: own, peer: source, signer: signer, fileRequest: files ? expected : nil)
         var frame = exchange.offer
         XCTAssertEqual(frame.emulator, action.emulator)
-        let purpose = editID != nil ? "manage" : action == .terminal ? "start" : "avd"
+        let purpose = files ? "results" : editID != nil ? "manage" : action == .terminal ? "start" : "avd"
         XCTAssertEqual(frame.type, "start_exchange")
         let viewer = own.deviceId.wireID, computer = source.deviceId.wireID
         let context = Data("Ultima/4/\(purpose)/\(account.wireID)/\(computer)/\(viewer)/\(exchange.id)".utf8)
@@ -453,7 +489,7 @@ final class TerminalTests: XCTestCase {
         let signature = try host.signature(for: Data("Ultima-v4-source".utf8) + transcript)
         let answer = try ChaChaPoly.seal(signature, using: SymmetricKey(data: mixed.suffix(32)),
                                         nonce: RecordReader.nonce(0), authenticating: transcript)
-        frame.kind = "answer"
+        frame.kind = files ? "files_answer" : "answer"
         frame.data = eph.publicKey.rawRepresentation + answer.ciphertext + answer.tag
         var wrong = frame
         wrong.requestId = UUID().wireID
@@ -475,10 +511,10 @@ final class TerminalTests: XCTestCase {
         let length = expected.utf8.count
         let header = Data([UInt8(length >> 8), UInt8(length & 255)])
         XCTAssertEqual(block, header + Data(expected.utf8) + Data(count: capacity - length))
-        let response = editID ?? "Pixel"
+        let response = files ? String(repeating: "A", count: 262144) : (editID ?? "Pixel")
         let result = try ChaChaPoly.seal(Data(("ok/" + response).utf8), using: SymmetricKey(data: keys.suffix(32)),
                                         nonce: RecordReader.nonce(0), authenticating: Data("start-result".utf8))
-        frame.kind = "result"
+        frame.kind = files ? "files_result" : "result"
         frame.data = result.ciphertext + result.tag
         var corrupt = exchange
         var altered = frame

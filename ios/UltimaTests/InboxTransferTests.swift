@@ -152,8 +152,11 @@ final class InboxTransferTests: XCTestCase {
     func testInboxTab() {
         let app = XCUIApplication()
         app.launch()
-        app.tabBars.buttons["Inbox"].tap()
+        app.tabBars.buttons["Files"].tap()
         if app.staticTexts["Pair a device"].waitForExistence(timeout: 3) { return }
+        let transfers = app.buttons["fileTransfers"]
+        XCTAssertTrue(transfers.waitForExistence(timeout: 15))
+        transfers.tap()
         XCTAssertTrue(app.buttons["Refresh Inbox"].waitForExistence(timeout: 15))
         let ready = app.buttons["Refresh Inbox"]
         let predicate = NSPredicate(format: "enabled == true")

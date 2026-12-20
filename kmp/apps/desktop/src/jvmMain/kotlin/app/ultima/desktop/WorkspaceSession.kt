@@ -1,6 +1,7 @@
 package app.ultima.desktop
 
 import app.ultima.domain.RemoteTerminal
+import app.ultima.domain.SharedFolder
 import app.ultima.domain.TerminalIo
 import app.ultima.presentation.*
 import java.nio.file.Path
@@ -35,6 +36,10 @@ internal interface WorkspaceSession {
     suspend fun handleTerminals(intent: TerminalsIntent)
 
     /** Byte stream for the terminal widget; null once that session is closed. */
+    suspend fun shareFolder(folder: SharedFolder) { error("Unavailable") }
+    suspend fun stopFolder(id: String) {}
+    suspend fun localFiles(folder: SharedFolder, query: String): String = error("Unavailable")
+    suspend fun results(device: String?, scope: String, query: String): String = error("Results unavailable")
     fun terminalIo(id: String): TerminalIo?
 
     /** Read-only stream of a session another device shares with this one. */

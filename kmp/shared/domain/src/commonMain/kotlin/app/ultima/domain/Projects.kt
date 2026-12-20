@@ -3,7 +3,7 @@ package app.ultima.domain
 data class ProjectSession(val id: String, val reused: Boolean = false)
 
 enum class ProjectOp {
-    LIST, IMPORT, CREATE, CHATS, OVERVIEW, SESSIONS, SHELL, NEW, LATEST, RESUME, GIT_SESSION, GIT_STATUS, GIT_FETCH, GIT_PULL,
+    LIST, IMPORT, CREATE, CHATS, RESULTS, OVERVIEW, SESSIONS, SHELL, NEW, LATEST, RESUME, GIT_SESSION, GIT_STATUS, GIT_FETCH, GIT_PULL,
     GIT_CHANGES, GIT_DIFF, GIT_STAGE, GIT_UNSTAGE, GIT_COMMIT, GIT_BRANCHES, GIT_CREATE, GIT_SWITCH, GIT_SYNC, GIT_PUSH;
 
     val git get() = name.startsWith("GIT_")
@@ -23,7 +23,7 @@ data class ProjectRequest(val op: ProjectOp, val id: String = ROOT, val argument
                 session != ROOT && uuid.matches(session) && (':' !in argument ||
                     (argument.substringAfter(':').toIntOrNull() ?: -1) in 1..10000)
             }
-            ProjectOp.OVERVIEW, ProjectOp.SESSIONS, ProjectOp.SHELL, ProjectOp.NEW, ProjectOp.LATEST, ProjectOp.GIT_STATUS, ProjectOp.GIT_FETCH, ProjectOp.GIT_SYNC -> argument.isEmpty()
+            ProjectOp.RESULTS, ProjectOp.OVERVIEW, ProjectOp.SESSIONS, ProjectOp.SHELL, ProjectOp.NEW, ProjectOp.LATEST, ProjectOp.GIT_STATUS, ProjectOp.GIT_FETCH, ProjectOp.GIT_SYNC -> argument.isEmpty()
             ProjectOp.GIT_PULL, ProjectOp.GIT_DIFF, ProjectOp.GIT_STAGE, ProjectOp.GIT_UNSTAGE,
             ProjectOp.GIT_SWITCH, ProjectOp.GIT_PUSH -> argument != ROOT && uuid.matches(argument)
             ProjectOp.GIT_CREATE, ProjectOp.GIT_COMMIT -> {
@@ -65,6 +65,36 @@ data class ProjectPage(val rows: List<ProjectRow>, val more: Boolean = false) {
                 ProjectRow(fields[0], fields[1], fields[2])
             }
             return ProjectPage(rows, lines.first() == "more")
+        }
+    }
+}
+
+/** Decodes the bounded overview sent by DesktopTerminalSharing. No action tokens are accepted here. */
+data class ProjectOverview(val git: ProjectGitReport, val sessions: ProjectPage, val chats: ProjectPage?) {
+    companion object {
+        fun read(page: ProjectPage, id: String): ProjectOverview {
+            val rows = page.rows
+            val marker = rows.indexOfFirst { it.id == ProjectRequest.ROOT }
+            require(marker in 1..(TERMINAL_SESSION_LIMIT + 1) && rows[marker].name == "CHATS")
+            val git = ProjectGitReport.read(ProjectPage(rows.take(1)), ProjectRequest(ProjectOp.GIT_STATUS, id))
+            val sessions = rows.subList(1, marker)
+            require(sessions.distinctBy { it.id }.size == sessions.size && sessions.all {
+                it.detail == "new" || it.detail == "shell" || ProjectRequest.uuid.matches(it.detail)
+            })
+            val previews = rows.drop(marker + 1)
+            val chats = when (rows[marker].detail) {
+                "available" -> {
+                    require(previews.size <= 3 && previews.distinctBy { it.id }.size == previews.size && previews.all {
+                        it.id != ProjectRequest.ROOT && (it.detail.isEmpty() || it.detail.toLongOrNull() != null)
+                    })
+                    ProjectPage(previews, page.more)
+                }
+                else -> {
+                    require(rows[marker].detail == "unavailable" && previews.isEmpty() && !page.more)
+                    null
+                }
+            }
+            return ProjectOverview(git, ProjectPage(sessions), chats)
         }
     }
 }

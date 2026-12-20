@@ -5,6 +5,61 @@ enum StartError: Error {
     case unavailable, busy, denied, invalid, timeout, limit, projectUnavailable, projectActive
 }
 
+struct TerminalStartGrant: Equatable {
+    let id = UUID()
+    let account: UUID
+    let viewer: UUID
+    let peer: PeerKeys
+    let password: Bool
+}
+
+// The signed-in workspace owns this only in memory. A new stream gets a new
+// grant ID, but reuse still requires the same account, viewer and verified keys.
+struct RemoteStartPasswords {
+    private struct Entry {
+        let grant: TerminalStartGrant
+        let password: String
+
+        func matches(_ current: TerminalStartGrant) -> Bool {
+            grant.account == current.account && grant.viewer == current.viewer && grant.peer == current.peer
+        }
+    }
+    private var entries: [UUID: Entry] = [:]
+
+    func needsEntry(_ grant: TerminalStartGrant?) -> Bool {
+        guard let grant, grant.password else { return false }
+        return entries[grant.peer.deviceId]?.matches(grant) != true
+    }
+
+    func password(for grant: TerminalStartGrant, entered: String) throws -> String {
+        guard grant.password else { return "" }
+        if !entered.isEmpty { return entered }
+        guard let entry = entries[grant.peer.deviceId], entry.matches(grant) else { throw StartError.denied }
+        return entry.password
+    }
+
+    mutating func accepted(_ grant: TerminalStartGrant, entered: String) {
+        guard grant.password, !entered.isEmpty else { return }
+        entries[grant.peer.deviceId] = Entry(grant: grant, password: entered)
+    }
+
+    mutating func forget(_ grant: TerminalStartGrant) {
+        if entries[grant.peer.deviceId]?.matches(grant) == true { entries[grant.peer.deviceId] = nil }
+    }
+
+    mutating func update(from previous: TerminalStartGrant?, to current: TerminalStartGrant?) {
+        if let current {
+            if !current.password || needsEntry(current) { entries[current.peer.deviceId] = nil }
+        } else if let previous {
+            forget(previous)
+        }
+    }
+
+    mutating func retainVerified(_ devices: Set<UUID>) {
+        entries = entries.filter { devices.contains($0.key) }
+    }
+}
+
 extension SharedApp {
     var isEmulator: Bool { screenId.wholeMatch(of: /emulator-[0-9]{4,5}/) != nil }
 }
@@ -12,7 +67,7 @@ extension SharedApp {
 struct ProjectQuery: Equatable {
     enum Operation: String {
         case list = "LIST", create = "CREATE", register = "IMPORT", chats = "CHATS"
-        case overview = "OVERVIEW", sessions = "SESSIONS", gitSession = "GIT_SESSION"
+        case results = "RESULTS", overview = "OVERVIEW", sessions = "SESSIONS", gitSession = "GIT_SESSION"
         case shell = "SHELL", new = "NEW", latest = "LATEST", resume = "RESUME"
         case gitStatus = "GIT_STATUS", gitFetch = "GIT_FETCH", gitPull = "GIT_PULL"
         case gitChanges = "GIT_CHANGES", gitDiff = "GIT_DIFF", gitStage = "GIT_STAGE", gitUnstage = "GIT_UNSTAGE"
@@ -337,17 +392,21 @@ struct StartExchange {
     private let viewer: String
     private var handshake: ViewerHandshake
     private var response: RecordReader?
+    private let fileRequest: String?
+    private var prefix: String { fileRequest == nil ? "" : "files_" }
 
     init(action: StartAction, account: UUID, own: PeerKeys, peer: PeerKeys,
-         signer: Curve25519.Signing.PrivateKey) throws {
+         signer: Curve25519.Signing.PrivateKey, fileRequest: String? = nil) throws {
         guard peer.deviceId != own.deviceId, signer.publicKey.rawRepresentation == own.signingKey
         else { throw StreamError.unverified }
         host = peer.deviceId.wireID
         viewer = own.deviceId.wireID
+        guard fileRequest == nil || action == .terminal else { throw StartError.invalid }
         self.action = action
+        self.fileRequest = fileRequest
         if case .stop(let app, _) = action, app.sourceDeviceId != host { throw StartError.invalid }
         if case .manage(let terminal, _, _) = action, terminal.sourceDeviceId != host { throw StartError.invalid }
-        let purpose = action.purpose
+        let purpose = fileRequest == nil ? action.purpose : "results"
         let prefix = "Ultima/4/\(purpose)/\(account.wireID)/\(host)/\(viewer)/\(id)"
         let context = Data(prefix.utf8) + peer.signingKey + peer.agreementKey + own.signingKey + own.agreementKey
         handshake = try ViewerHandshake(context: context, peer: peer.signingKey) { try signer.signature(for: $0) }
@@ -355,7 +414,7 @@ struct StartExchange {
 
     private func frame(_ kind: String, _ bytes: Data) -> RelayFrame {
         RelayFrame(type: "start_exchange", sourceDeviceId: host, viewerDeviceId: viewer,
-                   emulator: action.emulator, requestId: id, kind: kind, data: bytes)
+                   emulator: action.emulator, requestId: id, kind: prefix + kind, data: bytes)
     }
 
     var offer: RelayFrame {
@@ -363,16 +422,18 @@ struct StartExchange {
     }
 
     private func payload(_ frame: RelayFrame, kind: String) throws -> Data {
-        guard frame.type == "start_exchange", (frame.emulator ?? false) == action.emulator, frame.kind == kind,
+        guard frame.type == "start_exchange", (frame.emulator ?? false) == action.emulator, frame.kind == prefix + kind,
               frame.sourceDeviceId == host, frame.viewerDeviceId == viewer, frame.requestId == id,
-              let data = frame.data, data.count <= 1536 else { throw StartError.invalid }
+              let data = frame.data, data.count <= (fileRequest != nil && kind == "result" ? 270000 : 1536) else { throw StartError.invalid }
         return data
     }
 
     mutating func request(after answer: RelayFrame, password: String = "") throws -> RelayFrame {
         let bytes = try payload(answer, kind: "answer")
         let keys = try handshake.sessionKeys(bytes)
-        let text = try action.request(password: password)
+        let text: String
+        if let fileRequest { text = fileRequest }
+        else { text = try action.request(password: password) }
         var block = Data(count: action.purpose == "manage" ? 1282 : 1026)
         guard text.utf8.count <= block.count - 2 else { throw StartError.invalid }
         defer { block.resetBytes(in: 0..<block.count) }
@@ -391,6 +452,10 @@ struct StartExchange {
         response = nil
         let plain = try reader.open(bytes, counter: 0, aad: Data("start-result".utf8))
         guard let value = String(data: plain, encoding: .utf8) else { throw StartError.invalid }
+        if fileRequest != nil {
+            guard value.hasPrefix("ok/") else { throw StartError.unavailable }
+            return [String(value.dropFirst(3))]
+        }
         return try action.result(value)
     }
 }

@@ -134,6 +134,7 @@ internal class DesktopSession(
 
     override suspend fun handleActivity(intent: ActivityIntent) {
         activity.handle(intent)
+        if (WorkspaceDestination.INBOX in activity.state.value.hidden) terminalSharing.stopFolder()
         // Nothing may stay shared from a screen the user has hidden.
         if (WorkspaceDestination.TERMINALS in activity.state.value.hidden)
         {
@@ -154,6 +155,17 @@ internal class DesktopSession(
     override suspend fun handleFiles(intent: FileIntent) = files.handle(intent)
 
     override suspend fun handleTerminals(intent: TerminalsIntent) = terminals.handle(intent)
+
+    override suspend fun shareFolder(folder: SharedFolder) {
+        check(WorkspaceDestination.INBOX !in activity.state.value.hidden)
+        terminalSharing.shareFolder(folder)
+        if (WorkspaceDestination.INBOX in activity.state.value.hidden) terminalSharing.stopFolder(folder.id)
+    }
+    override suspend fun stopFolder(id: String) = terminalSharing.stopFolder(id)
+    override suspend fun localFiles(folder: SharedFolder, query: String) = terminalHost.folderFiles(folder, query)
+    override suspend fun results(device: String?, scope: String, query: String): String =
+        if (device == null) terminalHost.results(scope.startsWith("P:"), scope.drop(2), query)
+        else terminalSharing.results(device, scope, query)
 
     override fun terminalIo(id: String) = terminalHost.io(id)
 

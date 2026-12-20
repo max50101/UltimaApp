@@ -1,11 +1,6 @@
 import Foundation
 import CryptoKit
 
-struct TerminalStartGrant: Equatable {
-    let id = UUID()
-    let password: Bool
-}
-
 enum ViewerEvent {
     case latency(RelayLatency)
     case sessions([SharedTerminal], TerminalStartGrant?)
@@ -32,6 +27,53 @@ actor TerminalStream {
     private var stopTarget: SharedApp?
     private var pending: (id: String, emulator: Bool, replies: AsyncThrowingStream<RelayFrame, Error>.Continuation)?
     private var savedDevices: [String] = []
+    private var resultHost: (Enrollment, PeerKeys)?
+    private var resultPending: (id: String, replies: AsyncThrowingStream<RelayFrame, Error>.Continuation)?
+
+    func results(_ scope: String, _ query: String) async throws -> String {
+        try Task.checkCancellation()
+        guard let (account, peer) = resultHost, socket?.state == .running else { throw StartError.unavailable }
+        // A preview or save can replace the grid while its last thumbnail is being cancelled.
+        // Wait for that exchange to unwind without dropping the new user action.
+        let deadline = ContinuousClock.now.advanced(by: .seconds(15))
+        while resultPending != nil {
+            if ContinuousClock.now >= deadline { throw StartError.busy }
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        try Task.checkCancellation()
+        let epoch = channel?.inputEpoch
+        let grant = starter?.grant.id
+        func authorized() -> Bool {
+            guard resultHost != nil else { return false }
+            if scope.hasPrefix("F:") { return channel == nil }
+            if scope.hasPrefix("P:") { return channel == nil && grant != nil && starter?.grant.id == grant }
+            guard let channel, !channel.source.isVideo, epoch != nil, channel.inputEpoch == epoch else { return false }
+            return scope == "S:" + channel.source.streamID
+        }
+        guard authorized() else { throw StartError.denied }
+        var operation = try StartExchange(action: .terminal, account: account.identity.accountId,
+            own: account.publicKeys(), peer: peer, signer: .init(rawRepresentation: account.signing),
+            fileRequest: scope + " " + query)
+        let (responses, replies) = AsyncThrowingStream<RelayFrame, Error>.makeStream(bufferingPolicy: .bufferingOldest(2))
+        resultPending = (operation.id, replies)
+        let timeout = Task {
+            try await Task.sleep(for: .seconds(15))
+            replies.finish(throwing: StartError.timeout)
+        }
+        defer {
+            timeout.cancel()
+            replies.finish()
+            resultPending = nil
+        }
+        var iterator = responses.makeAsyncIterator()
+        try await send(operation.offer)
+        guard let answer = try await iterator.next(), authorized() else { throw StartError.unavailable }
+        try Task.checkCancellation()
+        try await send(operation.request(after: answer))
+        guard let result = try await iterator.next(), authorized(),
+              let value = try operation.finish(result).first else { throw StartError.unavailable }
+        return value
+    }
 
     func run(computerID: UUID?, selected: ViewerTarget?, update: @escaping @Sendable @MainActor (ViewerEvent) throws -> Void) async throws {
         guard let saved = try await client.load() else { throw StreamError.unpaired }
@@ -257,6 +299,8 @@ actor TerminalStream {
         defer {
             channel = nil
             withdrawEmulators()
+            resultHost = nil
+            resultPending?.replies.finish(throwing: StartError.unavailable)
             starter = nil
             pending?.replies.finish(throwing: StartError.unavailable)
         }
@@ -287,10 +331,15 @@ actor TerminalStream {
             if !welcomed {
                 guard frame.type == "hello", frame.protocol == 4 else { throw StreamError.protocolMismatch }
                 emulatorStarts = frame.emulatorStarts == true
+                if frame.results == true { resultHost = (account, peer) }
                 welcomed = true
                 continue
             }
             switch frame.type {
+            case "failure" where frame.code == "files_unavailable":
+                resultPending?.replies.finish(throwing: StartError.unavailable)
+            case "start_exchange" where frame.kind?.hasPrefix("files_") == true:
+                if let resultPending, resultPending.id == frame.requestId { resultPending.replies.yield(frame) }
             case "start_exchange":
                 if let pending, (frame.emulator ?? false) == pending.emulator, frame.requestId == pending.id {
                     pending.replies.yield(frame)
@@ -342,7 +391,10 @@ actor TerminalStream {
                     let password = hosts.count == 1 ? hosts.first?.password : nil
                     if starter?.grant.password != password {
                         if pending?.emulator == false { pending?.replies.finish(throwing: StartError.unavailable) }
-                        starter = password.map { (TerminalStartGrant(password: $0), account, peer) }
+                        starter = password.map {
+                            (TerminalStartGrant(account: account.identity.accountId, viewer: account.identity.deviceId,
+                                                peer: peer, password: $0), account, peer)
+                        }
                     }
                 }
                 if let selected {

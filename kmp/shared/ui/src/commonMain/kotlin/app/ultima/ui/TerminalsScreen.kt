@@ -1,6 +1,7 @@
 package app.ultima.ui
 
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.clickable
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.foundation.Canvas
@@ -18,6 +19,7 @@ import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -79,6 +81,8 @@ import kotlin.time.TimeSource
  * never overlaps it; in a narrow window the two take turns instead. [emulatorPicture] draws the
  * latest picture of an emulator and is supplied by the application as well.
  */
+val LocalResults = staticCompositionLocalOf<(@Composable (String?, String, (() -> Unit)?) -> Unit)?> { null }
+
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun TerminalsScreen(
@@ -96,8 +100,18 @@ fun TerminalsScreen(
     embedded: Boolean = false,
     toggleWindow: (() -> Unit)? = null,
     openInboxFiles: (() -> Unit)? = null,
+    browseFiles: (() -> Unit)? = null,
     workspaceSidebarVisible: Boolean = false,
 ) {
+    if (state.projectsOpen) {
+        state.projectResults?.let { (device, scope) ->
+            LocalResults.current?.invoke(device, scope) { onIntent(TerminalsIntent.CloseResults) }
+        }
+        // Remove the native terminal surface while browsing, but keep the shell itself alive.
+        if (isSystemInDarkTheme()) TerminalTheme { ProjectsWorkspace(state, onIntent) }
+        else WorkspaceTheme { ProjectsWorkspace(state, onIntent) }
+        return
+    }
     TerminalTheme {
         var prompt by remember(state.sharing.starters) { mutableStateOf<RemoteStarter?>(null) }
         prompt?.let { target ->
@@ -106,7 +120,6 @@ fun TerminalsScreen(
                 onIntent(TerminalsIntent.StartRemote(target.deviceId, password))
             }
         }
-        if (state.projectsOpen) ProjectsDialog(state, onIntent)
         var settingsOpen by remember { mutableStateOf(false) }
         var appSettings by remember { mutableStateOf(false) }
         var fileSettings by remember { mutableStateOf(false) }
@@ -146,7 +159,7 @@ fun TerminalsScreen(
         var lastClick by remember { mutableStateOf<Pair<String, TimeMark>?>(null) }
         var menu by remember { mutableStateOf<String?>(null) }
         val start: (RemoteStarter) -> Unit = { target ->
-            if (target.password) prompt = target else onIntent(TerminalsIntent.StartRemote(target.deviceId))
+            if (target.needsPassword) prompt = target else onIntent(TerminalsIntent.StartRemote(target.deviceId))
         }
         BoxWithConstraints(Modifier.fillMaxSize().testTag("terminals-screen")) {
             val compact = maxWidth < 1040.dp
@@ -190,6 +203,10 @@ fun TerminalsScreen(
                         }
                         Text(if (tiled && !compact) "$host   /   Emulators" else host, Modifier.weight(1f).padding(horizontal = 10.dp),
                             style = MaterialTheme.typography.titleMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        val resultSession = viewing?.takeIf { it.input }?.id ?: current?.id
+                        if (!tiled && resultSession != null) {
+                            LocalResults.current?.invoke(viewing?.sourceDeviceId, "S:$resultSession", null)
+                        }
                         TextButton(onClick = { onIntent(openProjects()) }, enabled = !state.busy) { Text("Projects") }
                         if ((!compact && state.canShareWindow) || sharedApps.isNotEmpty()) {
                             TextButton(onClick = { menu = "Apps" }) {
@@ -276,6 +293,8 @@ fun TerminalsScreen(
                                                 Modifier.width(275.dp).padding(12.dp))
                                     }
                                     "Files" -> {
+                                        if (browseFiles != null) DropdownMenuItem(text = { Text("Browse files…") },
+                                            onClick = { menu = null; browseFiles() })
                                         Text("Run ultima files in the remote shell to browse its approved folder. Downloads arrive in Inbox.",
                                             Modifier.width(280.dp).padding(16.dp))
                                         if (openInboxFiles != null)
@@ -475,7 +494,7 @@ fun TerminalsScreen(
                         )
                     val terminal: @Composable (Modifier) -> Unit = { modifier ->
                         // Swing draws above Compose popups. The desktop keeps the widget and shell alive.
-                        if (state.projectsOpen || prompt != null || appSettings || fileSettings || menu != null) Box(modifier)
+                        if (prompt != null || appSettings || fileSettings || menu != null) Box(modifier)
                         else if (settingsOpen && (viewing != null || current != null))
                             Box(
                                 modifier.background(ShellSurface, RoundedCornerShape(14.dp)),
@@ -781,9 +800,9 @@ internal fun StartPasswordDialog(
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
                 if (target == null) {
-                    Text("Use a unique password. Each remote start will require it. This computer stores a verifier in its system key store.")
+                    Text("Use a unique password. Other devices remember it until they quit Ultima. This computer stores a verifier in its system key store.")
                 } else {
-                    Text("Check the device ID before entering the password set on that computer.")
+                    Text("Check the device ID. Ultima remembers this password in memory until you quit.")
                     Text(target.deviceId, style = MaterialTheme.typography.labelMedium)
                 }
                 val focus = remember { FocusRequester() }

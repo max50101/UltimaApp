@@ -43,11 +43,20 @@ fun DesktopWorkspaceScreen(
     onAllowHd: (Boolean) -> Unit = {},
     toggleTerminalWindow: (() -> Unit)? = null,
     showTerminalWindow: () -> Unit = {},
+    fileBrowser: (@Composable (transfers: () -> Unit, projects: (() -> Unit)?) -> Unit)? = null,
     terminalWindow: (@Composable (@Composable () -> Unit) -> Unit)? = null,
 ) {
+    var browsing by remember { mutableStateOf(false) }
+    val browseFiles: (() -> Unit)? = if (fileBrowser == null || WorkspaceDestination.INBOX in activity.hidden) null else ({
+        browsing = true
+        onActivity(ActivityIntent.Navigate(WorkspaceDestination.INBOX))
+    })
     var openFiles by remember { mutableStateOf(false) }
     LaunchedEffect(activity.destination) {
-        if (activity.destination != WorkspaceDestination.TERMINALS) openFiles = false
+        if (activity.destination != WorkspaceDestination.INBOX) {
+            openFiles = false
+            browsing = false
+        }
     }
     WorkspaceTheme {
         Surface(Modifier.fillMaxSize(), color = WorkspaceStyle.canvas) {
@@ -73,6 +82,16 @@ fun DesktopWorkspaceScreen(
                     val wide = maxWidth >= 1000.dp
                     val detached = terminalWindow != null
                     val immersive = !detached && terminalFullscreen && activity.destination == WorkspaceDestination.TERMINALS
+                    val projectsOpen = !detached && terminals.projectsOpen && activity.destination == WorkspaceDestination.TERMINALS
+                    val navigate: (ActivityIntent) -> Unit = { intent ->
+                        if (intent is ActivityIntent.Navigate) {
+                            browsing = false
+                            openFiles = false
+                        }
+                        if (!detached && terminals.projectsOpen && intent == ActivityIntent.Navigate(WorkspaceDestination.TERMINALS))
+                            onTerminals(TerminalsIntent.CloseProjects)
+                        onActivity(intent)
+                    }
                     val terminalContent: @Composable () -> Unit = {
                         TerminalsScreen(
                             terminals, onTerminals, terminalSurface, remoteTerminalSurface,
@@ -81,7 +100,9 @@ fun DesktopWorkspaceScreen(
                             embedded = !detached,
                             workspaceSidebarVisible = !detached && wide && !immersive,
                             toggleWindow = toggleTerminalWindow,
+                            browseFiles = browseFiles,
                             openInboxFiles = if (WorkspaceDestination.INBOX in activity.hidden) null else ({
+                                browsing = false
                                 openFiles = true
                                 onActivity(ActivityIntent.Navigate(WorkspaceDestination.INBOX))
                             }),
@@ -92,7 +113,7 @@ fun DesktopWorkspaceScreen(
                         if (wide && !immersive)
                             WorkspaceSidebar(
                                 activity.destination,
-                                onActivity,
+                                navigate,
                                 server,
                                 board.tasks.count { !it.completed },
                                 inbox.status.items.size +
@@ -101,22 +122,27 @@ fun DesktopWorkspaceScreen(
                                     },
                                 workspaceActions,
                                 activity.hidden,
-                                sharedApps = {
-                                    if (!detached) TextButton(onClick = {
+                                filesOpen = browsing && activity.destination == WorkspaceDestination.INBOX,
+                                onFiles = browseFiles,
+                                projectsOpen = projectsOpen,
+                                onProjects = if (detached) null else ({
+                                    if (!terminals.busy && !projectsOpen) {
                                         onActivity(ActivityIntent.Navigate(WorkspaceDestination.TERMINALS))
-                                        onTerminals(openProjects())
-                                    }, enabled = !terminals.busy) { Text("Projects") }
+                                        if (!terminals.projectsOpen) onTerminals(openProjects())
+                                    }
+                                }),
+                                sharedApps = {
                                     SharedAppsSection(terminals, onTerminals, showEmulatorWindow, workspace = true)
                                 },
                             )
                         Column(Modifier.weight(1f).fillMaxHeight()) {
                             if (!immersive) WorkspaceTopbar(
-                                activity.destination,
+                                if (projectsOpen) "Projects" else if (browsing && activity.destination == WorkspaceDestination.INBOX) "Files" else activity.destination.label(),
                                 server,
                                 if (wide) ({}) else workspaceActions,
                             )
                             if (!wide && !immersive)
-                                WorkspaceNavigation(onActivity, activity.destination, activity.hidden)
+                                WorkspaceNavigation(navigate, activity.destination, activity.hidden, browseFiles)
                             if (!immersive) WorkspaceStatus(activity, onActivity, server, onServer)
                             Box(Modifier.weight(1f)) {
                                 when (activity.destination) {
@@ -148,8 +174,13 @@ fun DesktopWorkspaceScreen(
                                         RemindersScreen(activity, onActivity)
                                     WorkspaceDestination.SERVER -> ServerScreen(server, onServer)
                                     WorkspaceDestination.FOCUS -> FocusScreen(focus, onFocus)
-                                    WorkspaceDestination.INBOX ->
-                                        InboxScreen(
+                                    WorkspaceDestination.INBOX -> if (browsing && fileBrowser != null) {
+                                        fileBrowser({ openFiles = true; browsing = false },
+                                            if (detached || WorkspaceDestination.TERMINALS in activity.hidden) null else ({
+                                                onActivity(ActivityIntent.Navigate(WorkspaceDestination.TERMINALS))
+                                                if (!terminals.projectsOpen) onTerminals(openProjects())
+                                            }))
+                                    } else InboxScreen(
                                             inbox,
                                             onInbox,
                                             files,
@@ -246,7 +277,7 @@ internal fun WorkspaceDestination.label() =
 
 @Composable
 private fun WorkspaceTopbar(
-    destination: WorkspaceDestination,
+    title: String,
     server: ServerState,
     actions: @Composable () -> Unit,
 ) {
@@ -272,7 +303,7 @@ private fun WorkspaceTopbar(
                             style = MaterialTheme.typography.bodySmall,
                             color = WorkspaceStyle.muted,
                         )
-                        Text(destination.label(), style = MaterialTheme.typography.labelMedium)
+                        Text(title, style = MaterialTheme.typography.labelMedium)
                     }
                     if (showStatus)
                         Text(

@@ -78,6 +78,7 @@ struct ProjectsPanel: View {
     @State private var gitInput = ""
 
     private var allowed: Bool { grant != nil && !busy }
+    private var needsPassword: Bool { workspace.startPasswords.needsEntry(grant) }
     private var validSecret: Bool { !secret.isEmpty && secret.utf16.count <= 256 }
 
     private var needsFirstLoad: Bool {
@@ -93,10 +94,11 @@ struct ProjectsPanel: View {
                       label: String? = nil) {
         guard let grant, !busy else { return }
         let query = ProjectQuery(op, project?.id ?? selected?.id ?? ProjectQuery.root, argument: argument)
-        if op.needsConfirmation || (grant.password && op != .create && op != .register && !(op == .list && needsFirstLoad)) {
+        if op.needsConfirmation || (needsPassword && op != .create && op != .register && !(op == .list && needsFirstLoad)) {
             let title: String
             switch op {
             case .list: title = "Refresh projects"
+            case .results: title = "Open Results"
             case .overview: title = "Load project overview"
             case .chats: title = "Load Codex chats"
             case .sessions: title = "Refresh active sessions"
@@ -120,8 +122,8 @@ struct ProjectsPanel: View {
             pending = PasswordRequest(id: grant.id, query: query, title: title)
             return
         }
-        guard !grant.password || validSecret else { return }
-        perform(query, grant.password ? secret : "")
+        guard !needsPassword || validSecret else { return }
+        perform(query, needsPassword ? secret : "")
         secret = ""
     }
 
@@ -172,8 +174,8 @@ struct ProjectsPanel: View {
                         Button("Reconnect", systemImage: "arrow.clockwise", action: reconnect)
                             .buttonStyle(.bordered)
                     }.projectCard()
-                } else if grant?.password == true && selected == nil && needsFirstLoad {
-                    Text("Enter this computer’s remote start password to load its projects.")
+                } else if needsPassword && selected == nil && needsFirstLoad {
+                    Text("Enter this computer’s remote start password. Ultima remembers it until you quit.")
                         .font(.subheadline)
                     SecureField("Remote start password", text: $secret)
                         .autocorrectionDisabled().textInputAutocapitalization(.never).textFieldStyle(.roundedBorder)
@@ -188,7 +190,7 @@ struct ProjectsPanel: View {
                 if let message { Text(message).font(.footnote).foregroundStyle(.secondary) }
                 if let selected {
                     if picker { chatPicker(selected) } else { detail(selected) }
-                } else if !needsFirstLoad || grant?.password == false { catalog }
+                } else if !needsFirstLoad || (grant != nil && !needsPassword) { catalog }
             }
             .padding(.horizontal, 18).padding(.bottom, 30)
         }
@@ -212,13 +214,13 @@ struct ProjectsPanel: View {
                                     .font(.footnote).foregroundStyle(.secondary)
                             }
                         }
-                        if grant?.password == true {
+                        if needsPassword {
                             SecureField("Remote start password", text: $secret)
                                 .autocorrectionDisabled().textInputAutocapitalization(.never)
                                 .onSubmit { if !request.query.op.needsConfirmation { confirm(request) } }
                         }
                         Button(request.query.op.needsConfirmation ? "Confirm" : request.title) { confirm(request) }
-                            .disabled(!allowed || (grant?.password == true && !validSecret) || confirmedQuery(request) == nil)
+                            .disabled(!allowed || (needsPassword && !validSecret) || confirmedQuery(request) == nil)
                     }
                 }
                 .navigationTitle(request.query.op.needsConfirmation ? "Review Git action" : request.title)
@@ -237,7 +239,7 @@ struct ProjectsPanel: View {
             pending = nil
             confirmingPull = false
             adding = false
-            if grant?.password == false {
+            if grant != nil && !needsPassword {
                 if let selected { send(.overview, project: selected) }
                 else { send(.list) }
             }
@@ -253,9 +255,9 @@ struct ProjectsPanel: View {
     }
 
     private func confirm(_ request: PasswordRequest) {
-        guard pending != nil, let grant, grant.id == request.id, allowed, !grant.password || validSecret,
+        guard pending != nil, let grant, grant.id == request.id, allowed, !needsPassword || validSecret,
               let query = confirmedQuery(request) else { return }
-        perform(query, grant.password ? secret : "")
+        perform(query, needsPassword ? secret : "")
         secret = ""
         pending = nil
     }
@@ -307,7 +309,7 @@ struct ProjectsPanel: View {
             VStack(alignment: .leading, spacing: 12) {
                 Button {
                     selected = item
-                    if grant?.password == false { send(.overview, project: item) }
+                    if grant != nil && !needsPassword { send(.overview, project: item) }
                 } label: {
                     VStack(alignment: .leading, spacing: 12) {
                         identity(item, compact: true)
@@ -464,11 +466,18 @@ struct ProjectsPanel: View {
     @ViewBuilder private func detail(_ item: ProjectItem) -> some View {
         let sessions = live(item)
         identity(item, compact: false)
-        if grant?.password == true && gitReports[item.id] == nil && !busy {
+        if needsPassword && gitReports[item.id] == nil && !busy {
             Button("Load project overview", systemImage: "arrow.clockwise") { send(.overview) }
                 .frame(minHeight: 44)
         }
         shortcuts(item, quick: false)
+        Button { send(.results) } label: {
+            HStack {
+                Label("Results", systemImage: "photo.on.rectangle.angled")
+                Spacer()
+                Image(systemName: "chevron.right").foregroundStyle(.secondary)
+            }.frame(minHeight: 44).projectCard()
+        }.disabled(!allowed)
         gitControls(item)
         HStack {
             Text("Active sessions").font(.title3.bold())
@@ -597,7 +606,7 @@ struct ProjectsPanel: View {
                 Section(host.name) {
                     TextField("Folder name in ~/Projects", text: $folder)
                         .textInputAutocapitalization(.never).autocorrectionDisabled()
-                    if grant?.password == true { SecureField("Remote start password", text: $secret) }
+                    if needsPassword { SecureField("Remote start password", text: $secret) }
                     Button("New project", systemImage: "plus") { send(.create, folder); adding = false }
                         .disabled(!canRegister)
                     Button("Import existing folder", systemImage: "folder.badge.plus") { send(.register, folder); adding = false }
@@ -614,7 +623,7 @@ struct ProjectsPanel: View {
     }
 
     private var canRegister: Bool {
-        allowed && (grant?.password != true || validSecret) &&
+        allowed && (!needsPassword || validSecret) &&
             !folder.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty &&
             !folder.contains("/") && !folder.hasPrefix(".") && folder.utf8.count <= 384
     }

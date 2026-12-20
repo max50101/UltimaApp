@@ -10,6 +10,22 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.first
 
 class DesktopControllerTest {
+    @Test
+    fun resultDownloadsValidateNamesChunksAndKeepBothCopies() = runBlocking {
+        val folder = Files.createTempDirectory("results-test")
+        try {
+            val id = java.util.UUID.randomUUID().toString()
+            val row = "$id\t4\t1234\t$id\t"
+            for (bad in listOf("../private", ".secret", "/outside", "a\\b", "a\tb"))
+                assertFails { PublishedFile.parse(row + bad) }
+            val file = PublishedFile.parse(row + "test.png").single()
+            assertFails { file.save(folder) { "AQ==" } }
+            assertFalse(Files.exists(folder.resolve(file.name)))
+            repeat(2) { file.save(folder) { "AQIDBA==" } }
+            assertContentEquals(byteArrayOf(1, 2, 3, 4), Files.readAllBytes(folder.resolve("1-test.png")))
+        } finally { folder.toFile().deleteRecursively() }
+    }
+
     private class Selection(private val directory: Path) : WorkspaceSelection {
         val selected = mutableListOf<Path>()
 

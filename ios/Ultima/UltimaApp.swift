@@ -77,6 +77,7 @@ final class Workspace {
             board?.reconcileReminders()
         } catch { boardIssue = "Couldn’t open tasks. Unlock iPhone and retry from Home." }
     }
+    var startPasswords = RemoteStartPasswords()
     var projectNames: [UUID: [ProjectItem]] = [:]
     var gitLinks: [UUID: [String: ProjectLink]] = [:]
     var projectVisits: [UUID: [ProjectVisit]] = [:]
@@ -86,6 +87,7 @@ final class Workspace {
     private(set) var requested: ViewerTarget?
 
     func clearSessions() {
+        startPasswords = RemoteStartPasswords()
         projectNames = [:]
         gitLinks = [:]
         projectVisits = [:]
@@ -216,6 +218,7 @@ final class Workspace {
         if case .connected(let directory) = result, case .connected(let previous) = status,
            previous.local.id == directory.local.id {
             history.retainVerified(directory.verifiedIDs)
+            startPasswords.retainVerified(directory.verifiedIDs)
             projectVisits = projectVisits.filter { directory.verifiedIDs.contains($0.key) }
             gitLinks = gitLinks.filter { directory.verifiedIDs.contains($0.key) }
             projectNames = projectNames.filter { directory.verifiedIDs.contains($0.key) }
@@ -324,15 +327,15 @@ private struct WorkspaceTabs: View {
             NavigationStack {
                 switch workspace.status {
                 case .connected(let directory):
-                    FileInbox(directory: directory).id(directory.local.id)
+                    FilesHome(directory: directory).id(directory.local.id)
                 case .loading: ProgressView("Loading devices…")
                 case .failed(let reason): failure(reason)
                 case .demo:
-                    ContentUnavailableView("Pair a device", systemImage: "tray",
+                    ContentUnavailableView("Pair a device", systemImage: "folder",
                         description: Text("Connect on Home to send and receive files."))
-                        .navigationTitle("Inbox")
+                        .navigationTitle("Files")
                 }
-            }.tabItem { Label("Inbox", systemImage: "tray") }.tag(Workspace.Tab.inbox)
+            }.tabItem { Label("Files", systemImage: "folder.fill") }.tag(Workspace.Tab.inbox)
         }
         .environment(demo)
         .environment(workspace)

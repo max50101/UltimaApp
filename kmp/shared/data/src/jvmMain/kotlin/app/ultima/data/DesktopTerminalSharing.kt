@@ -150,12 +150,92 @@ class DesktopTerminalSharing(
     @Volatile private var startPolicy: Any? = null
     private var startUnavailable = false
     private var starts: SecureStarts? = null
+    private var resultChannel: SecureStarts? = null
+    private val resultGate = Mutex()
+    private val folders = mutableMapOf<String, SharedFolder>()
+
+    override suspend fun shareFolder(folder: SharedFolder) = change {
+        val viewer = folder.viewer
+        if (viewer !in state.value.filePeers || streamIdentity?.active() != true ||
+            devices.none { it.id == viewer && !it.revoked }) throw SyncFailure("Reconnect and confirm this device first.")
+        if (folders.size >= 32) throw SyncFailure("Stop sharing a folder before adding another.")
+        require(ProjectRequest.uuid.matches(folder.id) && folder.id != ProjectRequest.ROOT)
+        folders.entries.removeAll { it.value.viewer == viewer && it.value.path == folder.path }
+        folders[folder.id] = folder
+    }
+
+    override suspend fun stopFolder(id: String?) = change {
+        if (id == null) folders.clear() else folders.remove(id)
+    }
+
+    private suspend fun folderReply(viewer: String, identity: StreamIdentity, id: String, query: String): String {
+        suspend fun granted() = gate.withLock {
+            if (streamIdentity !== identity || !identity.active() || viewer !in identity.peers ||
+                devices.none { it.id == viewer && !it.revoked }) null
+            else folders.values.filter { it.viewer == viewer }
+        }
+        val allowed = granted() ?: return "denied"
+        if (id == ProjectRequest.ROOT && query == "list") {
+            return "ok/" + allowed.joinToString("\n") { "${it.id}\t-1\t0\t$id\t${it.name}" }
+        }
+        val folder = allowed.singleOrNull { it.id == id } ?: return "denied"
+        return try {
+            val result = host.folderFiles(folder, query)
+            if (granted()?.any { it === folder } == true) "ok/$result" else "denied"
+        } catch (e: CancellationException) { throw e } catch (_: Exception) { "unavailable" }
+    }
+
+    private class HistoryGrant(val project: String, val token: String, val policy: Any, val created: Long)
+    private val historyGrants = mutableMapOf<String, HistoryGrant>()
+
+    override suspend fun results(source: String, scope: String, query: String): String = resultGate.withLock {
+        val channel = gate.withLock { resultChannel } ?: throw SyncFailure("Connect to a server with Results support.")
+        channel.request(source, "$scope $query")
+    }
+
+    private suspend fun resultReply(viewer: String, command: String, identity: StreamIdentity): String {
+        val scope = command.substringBefore(' ')
+        val project = scope.startsWith("P:")
+        val id = scope.drop(2)
+        if (scope.startsWith("F:")) return folderReply(viewer, identity, id, command.substringAfter(' '))
+        if ((!project && !scope.startsWith("S:")) || !ProjectRequest.uuid.matches(id)) return "denied"
+        suspend fun authorized(): String? = gate.withLock {
+            if (streamIdentity !== identity || !identity.active() || viewer !in identity.peers ||
+                devices.none { it.id == viewer && !it.revoked }) return@withLock null
+            if (project) {
+                historyGrants[viewer]?.takeIf {
+                    it.token == id && it.policy === startPolicy && startAccess?.enabled == true &&
+                        System.nanoTime() - it.created in 0L..900_000_000_000L
+                }?.project
+            } else {
+                val share = shares[id] ?: return@withLock null
+                id.takeIf { share.typing && viewer in share.recipients && viewer in share.viewers &&
+                    host.sessions.value.any { it.id == id && it.running } }
+            }
+        }
+        val target = authorized() ?: return "denied"
+        return try {
+            val value = host.results(project, target, command.substringAfter(' '))
+            if (authorized() == target) "ok/$value" else "denied"
+        } catch (e: CancellationException) { throw e } catch (_: Exception) { "unavailable" }
+    }
+
     private var avdClient: SecureStarts? = null
     private var emulatorHosts = emptyMap<String, String>()
     @Volatile private var avdPolicy: Any? = null
     private val avdGate = Mutex()
     private val startedFrom = mutableMapOf<String, String>()
     private var starters = emptyList<RemoteStarter>()
+    // Owned by this signed-in viewer, never published through StateFlow or persisted.
+    private class StartPassword(val own: DeviceKeySet, val peer: DeviceKeySet, val chars: CharArray)
+    private val passwords = mutableMapOf<String, StartPassword>()
+
+    private fun forgetPasswordsIf(remove: (String, StartPassword) -> Boolean) {
+        passwords.entries.removeIf { (id, password) ->
+            remove(id, password).also { if (it) password.chars.fill('\u0000') }
+        }
+    }
+
     private val lastStart = mutableMapOf<String, Long>()
     /** Protocol of the current stream; 0 while there is none. */
     @Volatile private var protocol = 0
@@ -191,12 +271,14 @@ class DesktopTerminalSharing(
                 remote,
                 protocol >= TERMINAL_PROTOCOL_INPUT,
                 typingNotice,
-                starters = starters,
+                starters = starters.map { it.copy(remembered = it.password && it.deviceId in passwords) },
                 emulatorHosts = emulatorHosts,
                 emulatorRelay = avdClient != null,
                 startedFrom = startedFrom.toMap(),
                 startLocked = startAccess?.locked == true,
                 startUnavailable = startUnavailable,
+                filePeers = if (resultChannel == null) emptySet() else streamIdentity?.peers?.keys.orEmpty().toSet(),
+                folders = folders.values.toList(),
             )
     }
 
@@ -224,28 +306,45 @@ class DesktopTerminalSharing(
         }
     }
 
-    private suspend fun projectRequest(deviceId: String, password: String, request: ProjectRequest): String {
-        val channel = gate.withLock { starts?.takeIf { starters.any { it.deviceId == deviceId } } }
-            ?: throw SyncFailure("This computer is no longer available for projects.")
-        return channel.request(deviceId, password, SessionEdit(request.id, null, request))
+    private suspend fun startRequest(deviceId: String, entered: String, request: ProjectRequest? = null): String {
+        val (channel, password) = gate.withLock {
+            val target = starters.singleOrNull { it.deviceId == deviceId }
+            val channel = starts
+            if (channel == null || target == null) throw SyncFailure("This computer is no longer offering remote starts.")
+            val value = if (target.password && entered.isEmpty()) passwords[deviceId]?.chars?.concatToString() else entered
+            if (value == null || target.password != value.isNotEmpty()) throw SyncFailure("Check the remote start password.")
+            channel to value
+        }
+        val edit = request?.let { SessionEdit(it.id, null, it) }
+        val result = channel.request(deviceId, password, edit) {
+            change {
+                if (starts === channel) forgetPasswordsIf { id, _ -> id == deviceId }
+            }
+        }
+        if (entered.isNotEmpty()) change {
+            val identity = streamIdentity
+            val peer = identity?.peers?.get(deviceId)
+            if (starts === channel && identity != null && identity.active() && peer != null &&
+                starters.any { it.deviceId == deviceId && it.password } && devices.any { it.id == deviceId && !it.revoked }) {
+                forgetPasswordsIf { id, _ -> id == deviceId }
+                passwords[deviceId] = StartPassword(identity.own, peer, entered.toCharArray())
+            }
+        }
+        return result
     }
 
     override suspend fun projects(deviceId: String, password: String, request: ProjectRequest): ProjectPage {
         require(!request.launch)
-        return ProjectPage.decode(projectRequest(deviceId, password, request))
+        return ProjectPage.decode(startRequest(deviceId, password, request))
     }
 
     override suspend fun startProject(deviceId: String, password: String, request: ProjectRequest): RemoteTerminal {
         require(request.launch)
-        return awaitSession(deviceId, projectRequest(deviceId, password, request))
+        return awaitSession(deviceId, startRequest(deviceId, password, request))
     }
 
-    override suspend fun startRemote(deviceId: String, password: String): RemoteTerminal {
-        val channel = gate.withLock {
-            starts?.takeIf { starters.any { it.deviceId == deviceId } }
-        } ?: throw SyncFailure("This computer is no longer available for terminal starts.")
-        return awaitSession(deviceId, channel.request(deviceId, password))
-    }
+    override suspend fun startRemote(deviceId: String, password: String): RemoteTerminal =
+        awaitSession(deviceId, startRequest(deviceId, password))
 
     private suspend fun awaitSession(deviceId: String, session: String): RemoteTerminal {
         // The relay can deliver the directory before or after the authenticated result.
@@ -393,6 +492,13 @@ class DesktopTerminalSharing(
                         else if (project.launch) startHere(viewer, identity, ::current, project)
                         else {
                             val result = when (project.op) {
+                                ProjectOp.RESULTS -> {
+                                    val token = java.util.UUID.randomUUID().toString()
+                                    gate.withLock {
+                                        historyGrants[viewer] = HistoryGrant(project.id, token, policy, System.nanoTime())
+                                    }
+                                    ProjectPage(listOf(ProjectRow(token, "Results", "")))
+                                }
                                 ProjectOp.OVERVIEW -> projectOverview(project.id, ::permitted, ::visible)
                                 ProjectOp.SESSIONS -> {
                                     val page = host.projects(project, remote = true) { permitted() }
@@ -496,6 +602,8 @@ class DesktopTerminalSharing(
                 // may not be loaded yet, so then the shares stay: the server refuses a change that
                 // names a revoked device and withdraws that share by itself.
                 val active = now.filterNot { it.revoked }.map { it.id }
+                folders.entries.removeAll { it.value.viewer !in active }
+                forgetPasswordsIf { id, _ -> id !in active }
                 val running = host.sessions.value.associateBy { it.id }
                 if (active.isNotEmpty()) shares.entries.toList().forEach { (id, share) ->
                     val kept = if (share.all) active else share.recipients.filter { it in active }
@@ -693,6 +801,7 @@ class DesktopTerminalSharing(
     override suspend fun run() {
         try {
             sync.terminalAccess.collectLatest { access ->
+                change { forgetPasswordsIf { _, _ -> true } }
                 if (access == null) {
                     change {
                         linked = false
@@ -715,7 +824,12 @@ class DesktopTerminalSharing(
                 }
             }
         } finally {
-            withContext(NonCancellable) { change { relay = RelayState.OFFLINE } }
+            withContext(NonCancellable) {
+                change {
+                    forgetPasswordsIf { _, _ -> true }
+                    relay = RelayState.OFFLINE
+                }
+            }
         }
     }
 
@@ -771,16 +885,24 @@ class DesktopTerminalSharing(
         val frames = Channel<Queued>(OUTBOUND_FRAMES)
         val line = Line(frames, secure)
         val startChannel = SecureStarts(account, identity, send = line::control)
-        val avds = if (hello.emulatorStarts) SecureStarts(account, identity, true, line::control) else null
+        val results = if (hello.results) SecureStarts(account, identity, results = true) {
+            line.control(it.copy(kind = "files_" + it.kind))
+        } else null
+        val fileRequests = Channel<StartExchange>(8)
+        val avds = if (hello.emulatorStarts) SecureStarts(account, identity, true, send = line::control) else null
         var lastPolicy: Any? = null
         var avdServer: SecureStarts? = null
         try {
             coroutineScope {
                 gate.withLock {
+                    forgetPasswordsIf { id, saved ->
+                        !identity.own.sameKeys(saved.own) || identity.peers[id]?.sameKeys(saved.peer) != true
+                    }
                     streamIdentity = identity
                     protocol = wanted
                     outbound = line
                     starts = startChannel
+                    resultChannel = results
                     avdClient = avds
                     if (avds != null && avdPolicy != null) line.control(StartOffer(true, emulator = true))
                     if (startAccess?.enabled == true) line.control(StartOffer(true, startAccess.passwordRequired))
@@ -876,7 +998,22 @@ class DesktopTerminalSharing(
                             identity.peers.all { (id, keys) -> keys.sameKeys(current.peers.getValue(id)) })
                     }
                 }
+                if (results != null) launch {
+                    for (request in fileRequests) results.receive(request) { viewer, command, _ ->
+                        resultReply(viewer, command, identity)
+                    }
+                }
                 for (wire in stream.incoming) {
+                    if (wire is StartExchange && wire.kind.startsWith("files_")) {
+                        val record = wire.copy(kind = wire.kind.removePrefix("files_"))
+                        if (record.kind == "answer" || record.kind == "result") results?.reply(record)
+                        else if (results != null && !record.emulator) fileRequests.trySend(record)
+                        continue
+                    }
+                    if (wire is Failure && wire.code == "files_unavailable") {
+                        results?.interrupted()
+                        continue
+                    }
                     // A refused event creates a counter gap. Never resume mid-paste.
                     if (wire is Failure && wire.code == "input_refused") throw java.io.IOException("Input interrupted")
                     if (wire is StartExchange && wire.emulator) {
@@ -886,7 +1023,7 @@ class DesktopTerminalSharing(
                             val policy = avdPolicy ?: continue
                             if (lastPolicy !== policy) {
                                 lastPolicy = policy
-                                avdServer = SecureStarts(account, identity, true, line::control)
+                                avdServer = SecureStarts(account, identity, true, send = line::control)
                             }
                             val channel = checkNotNull(avdServer)
                             launch(start = CoroutineStart.UNDISPATCHED) { receiveAvd(channel, wire, identity, policy) }
@@ -969,6 +1106,11 @@ class DesktopTerminalSharing(
                     emulatorHosts = emptyMap()
                     starters = emptyList()
                     starts = null
+                    resultChannel = null
+                    historyGrants.clear()
+                    folders.clear()
+                    results?.interrupted()
+                    fileRequests.close()
                     outbound = null
                     streamIdentity = null
                     protocol = 0
@@ -1094,7 +1236,12 @@ class DesktopTerminalSharing(
     private suspend fun listed(frame: Directory) =
         gate.withLock {
             emulatorHosts = frame.emulatorHosts.associate { it.deviceId to it.name }
+            val previous = starters
             starters = frame.starters.map { RemoteStarter(it.deviceId, it.name, it.password) }
+            forgetPasswordsIf { id, _ ->
+                starters.any { it.deviceId == id && !it.password } ||
+                    (previous.any { it.deviceId == id } && starters.none { it.deviceId == id })
+            }
             val before = fresh
             val now =
                 frame.sources.map {

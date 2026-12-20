@@ -40,6 +40,10 @@ internal fun WorkspaceSidebar(
     inboxCount: Int = 0,
     workspaceActions: @Composable () -> Unit = {},
     hidden: Set<WorkspaceDestination> = emptySet(),
+    filesOpen: Boolean = false,
+    onFiles: (() -> Unit)? = null,
+    projectsOpen: Boolean = false,
+    onProjects: (() -> Unit)? = null,
     sharedApps: @Composable () -> Unit = {},
 ) {
     Column(
@@ -82,9 +86,19 @@ internal fun WorkspaceSidebar(
             if (WorkspaceDestination.TERMINALS !in hidden) sharedApps()
             NavigationSectionLabel("WORKSPACE")
             primaryDestinations.filterNot { it in hidden }.forEach { destination ->
+                if (destination == WorkspaceDestination.INBOX && onFiles != null) {
+                    SidebarRow("Files", "navigation-FILES", filesOpen, null, onFiles) {
+                        FolderMark(Modifier.size(26.dp), small = true)
+                    }
+                }
+                if (destination == WorkspaceDestination.TERMINALS && onProjects != null) {
+                    SidebarRow("Projects", "navigation-PROJECTS", projectsOpen, null, onProjects) {
+                        FolderMark(Modifier.size(26.dp), small = true)
+                    }
+                }
                 NavigationItem(
                     destination,
-                    selectedDestination,
+                    selectedDestination.takeUnless { projectsOpen || filesOpen },
                     onActivity,
                     when (destination) {
                         WorkspaceDestination.TASKS -> taskCount
@@ -175,7 +189,7 @@ internal fun NavigationSectionLabel(text: String) {
 @Composable
 private fun NavigationItem(
     destination: WorkspaceDestination,
-    current: WorkspaceDestination,
+    current: WorkspaceDestination?,
     onActivity: (ActivityIntent) -> Unit,
     count: Int?,
 ) {
@@ -191,12 +205,27 @@ private fun NavigationItem(
             WorkspaceDestination.TERMINALS -> Color(0xFF3F4A5C)
             else -> Color(0xFF71829D)
         }
+    SidebarRow(destination.label(), "navigation-${destination.name}", selected, count,
+        { onActivity(ActivityIntent.Navigate(destination)) }) {
+        Box(
+            Modifier.size(26.dp).background(iconColor, RoundedCornerShape(7.dp)),
+            contentAlignment = Alignment.Center,
+        ) {
+            WorkspaceIcon(destination, Color.White, Modifier.size(17.dp))
+        }
+    }
+}
+
+@Composable
+private fun SidebarRow(
+    label: String, tag: String, selected: Boolean, count: Int?, click: () -> Unit, icon: @Composable () -> Unit,
+) {
     Surface(
-        onClick = { onActivity(ActivityIntent.Navigate(destination)) },
+        onClick = click,
         modifier =
             Modifier.fillMaxWidth()
                 .then(if (selected) Modifier.softShadow(RoundedCornerShape(10.dp), 6) else Modifier)
-                .testTag("navigation-${destination.name}")
+                .testTag(tag)
                 .semantics { this.selected = selected },
         shape = RoundedCornerShape(10.dp),
         color = if (selected) Color.White.copy(alpha = .9f) else Color.Transparent,
@@ -207,14 +236,9 @@ private fun NavigationItem(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(11.dp),
         ) {
-            Box(
-                Modifier.size(26.dp).background(iconColor, RoundedCornerShape(7.dp)),
-                contentAlignment = Alignment.Center,
-            ) {
-                WorkspaceIcon(destination, Color.White, Modifier.size(17.dp))
-            }
+            icon()
             Text(
-                destination.label(),
+                label,
                 modifier = Modifier.weight(1f),
                 color = if (selected) Color(0xFF15478D) else Color(0xFF505260),
                 fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
@@ -240,8 +264,11 @@ internal fun WorkspaceNavigation(
     onActivity: (ActivityIntent) -> Unit,
     selectedDestination: WorkspaceDestination = WorkspaceDestination.TASKS,
     hidden: Set<WorkspaceDestination> = emptySet(),
+    browseFiles: (() -> Unit)? = null,
 ) {
     FlowRow(Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 4.dp)) {
+        if (browseFiles != null && WorkspaceDestination.INBOX !in hidden)
+            TextButton(onClick = browseFiles) { Text("Files") }
         WorkspaceDestination.entries.filterNot { it in hidden }.forEach { destination ->
             TextButton(
                 onClick = { onActivity(ActivityIntent.Navigate(destination)) },

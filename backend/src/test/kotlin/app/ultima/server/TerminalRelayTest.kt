@@ -89,6 +89,33 @@ class TerminalRelayTest {
     }
 
     @Test
+    fun resultsAreBoundToOneLivePairAndCannotStartShells() = runBlocking {
+        val account = UUID.randomUUID()
+        val host = relay.connect(device(account, "PC"), TERMINAL_PROTOCOL_SECURE)
+        val viewer = relay.connect(device(account, "Phone"), TERMINAL_PROTOCOL_SECURE)
+        val stranger = relay.connect(device(UUID.randomUUID(), "Other"), TERMINAL_PROTOCOL_SECURE)
+        listOf(host, viewer, stranger).forEach { it.frames() }
+        val offer = StartExchange(host.deviceId, viewer.deviceId, UUID.randomUUID().toString(), "files_offer", data(96))
+        relay.handle(stranger, offer.copy(viewerDeviceId = stranger.deviceId))
+        assertEquals(Failure("files_unavailable"), stranger.frames().single())
+        relay.handle(viewer, offer)
+        assertEquals(offer, host.frames().single())
+        relay.handle(host, offer.copy(kind = "answer"))
+        assertEquals(Failure("start_unavailable"), host.frames().single())
+        relay.handle(host, offer.copy(kind = "files_answer"))
+        assertEquals("files_answer", (viewer.frames().single() as StartExchange).kind)
+        relay.handle(viewer, offer.copy(kind = "files_request"))
+        assertEquals("files_request", (host.frames().single() as StartExchange).kind)
+        relay.handle(host, offer.copy(kind = "files_result", data = data(270001)))
+        assertEquals(Failure("invalid_frame"), host.frames().single())
+        val response = offer.copy(kind = "files_result", data = data(262163))
+        relay.handle(host, response)
+        assertEquals(response, viewer.frames().single())
+        relay.handle(host, response)
+        assertEquals(Failure("files_unavailable"), host.frames().single())
+    }
+
+    @Test
     fun aStartIsRateLimitedAcrossReconnectsAndOnlyTheOrderedExchangeIsRouted() = runBlocking {
         var clock = 0L
         val server = TerminalRelay({ clock }) { principal ->

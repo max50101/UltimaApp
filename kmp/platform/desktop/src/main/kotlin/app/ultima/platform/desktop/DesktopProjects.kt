@@ -13,6 +13,7 @@ class DesktopProjects(
     private val home: Path = Path.of(System.getProperty("user.home")),
     private val codex: CodexChats = CodexChats(),
 ) {
+    internal val results = DesktopResults(workspace)
     internal val git = ProjectGit()
     private val index = workspace.resolve("projects.json")
     private val entries by lazy {

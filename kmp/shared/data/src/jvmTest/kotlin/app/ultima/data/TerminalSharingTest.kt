@@ -263,7 +263,7 @@ class TerminalSharingTest {
             val (account, token) = requireNotNull(sync.terminalAccess.first())
             val secure = SecureRelay(account, assertNotNull(sync.streamIdentity(account, refresh = true)))
             transport.terminalStream(account.connection, token, TERMINAL_PROTOCOL_SECURE) { wire ->
-                assertEquals(Hello(TERMINAL_PROTOCOL_SECURE, emulatorStarts = true), withTimeout(15_000) { wire.incoming.receive() })
+                assertEquals(Hello(TERMINAL_PROTOCOL_SECURE, emulatorStarts = true, results = true), withTimeout(15_000) { wire.incoming.receive() })
                 coroutineScope {
                     val frames = Channel<TerminalFrame>(Channel.BUFFERED)
                     val read = launch {
@@ -564,7 +564,17 @@ class TerminalSharingTest {
                         val project = ProjectRow(UUID.randomUUID().toString(), "Private project", "main")
                         val sessionId = UUID.randomUUID().toString()
                         val hiddenId = UUID.randomUUID().toString()
+                        val projectId = project.id
+                        val chunk = "A".repeat(262144)
                         val host = object : TerminalHost by base {
+                            override suspend fun folderFiles(folder: SharedFolder, query: String): String {
+                                check(folder.viewer == laptop.deviceId)
+                                return "private folder data"
+                            }
+                            override suspend fun results(project: Boolean, id: String, query: String): String {
+                                check(id == if (project) projectId else sessionId)
+                                return if (query == "list") "private.png" else chunk
+                            }
                             override suspend fun projects(request: ProjectRequest, remote: Boolean, allowed: suspend () -> Boolean): ProjectPage {
                                 check(remote && allowed())
                                 if (request.op == ProjectOp.SESSIONS) {
@@ -597,11 +607,28 @@ class TerminalSharingTest {
                             until("online") { listOf(sender, viewer).all { it.status.value.relay == RelayState.ONLINE } }
                             assertTrue(viewer.status.value.starters.isEmpty())
                             assertFailsWith<SyncFailure> { viewer.startRemote(source.deviceId, "") }
+                            val folder = SharedFolder(UUID.randomUUID().toString(), "/private/Screenshots", "Screenshots", "1", laptop.deviceId)
+                            val roots = "F:${ProjectRequest.ROOT}"
+                            val target = "F:${folder.id}"
+                            until("verified peer") { laptop.deviceId in sender.status.value.filePeers }
+                            assertEquals("", viewer.results(source.deviceId, roots, "list"))
+                            assertFailsWith<SyncFailure> { viewer.results(source.deviceId, target, "list") }
+                            sender.shareFolder(folder)
+                            val granted = viewer.results(source.deviceId, roots, "list")
+                            assertContains(granted, "Screenshots")
+                            assertFalse(granted.contains("/private"))
+                            assertEquals("private folder data", viewer.results(source.deviceId, target, "list"))
+                            sender.stopFolder(folder.id)
+                            assertFailsWith<SyncFailure> { viewer.results(source.deviceId, target, "list") }
+                            assertTrue(viewer.status.value.starters.isEmpty())
                             val policy = TerminalPreferences(shareNew = true, typeNew = true, startNew = true, startPassword = true)
                             val secret = "local test phrase"
                             sender.configureStarts(policy, secret, reenable = true)
                             until("offered") { viewer.status.value.starters.singleOrNull()?.password == true }
+                            assertTrue(viewer.status.value.starters.single().needsPassword)
                             val remote = viewer.startRemote(source.deviceId, secret)
+                            assertFalse(viewer.status.value.starters.single().needsPassword)
+                            assertFalse(viewer.status.value.toString().contains(secret))
                             assertTrue(remote.input)
                             assertEquals("remote-1", remote.id)
                             assertEquals("Terminal 2", remote.title)
@@ -616,29 +643,54 @@ class TerminalSharingTest {
                             line.inject(request)
                             assertFailsWith<SyncFailure> { viewer.startRemote(source.deviceId, secret) }
                             delay(5_200)
-                            val page = viewer.projects(source.deviceId, secret, ProjectRequest(ProjectOp.LIST))
+                            val page = viewer.projects(source.deviceId, "", ProjectRequest(ProjectOp.LIST))
                             assertEquals(listOf(project), page.rows)
                             assertEquals(1, launches.get())
                             delay(5_200)
-                            val opened = viewer.startProject(source.deviceId, secret, ProjectRequest(ProjectOp.SHELL, project.id))
+                            val opened = viewer.startProject(source.deviceId, "", ProjectRequest(ProjectOp.SHELL, project.id))
                             assertEquals(sessionId, opened.id)
                             assertEquals(listOf(laptop.deviceId), sender.status.value.shares.getValue(opened.id).recipients)
                             assertTrue(opened.input)
+                            assertFailsWith<SyncFailure> { viewer.results(source.deviceId, "S:$sessionId", "list") }
+                            val watch = launch { viewer.view(opened).output.collect {} }
+                            try {
+                                until("attached") { base.collectors.get() > 0 }
+                                assertEquals("private.png", viewer.results(source.deviceId, "S:$sessionId", "list"))
+                                assertEquals(chunk, viewer.results(source.deviceId, "S:$sessionId", "read test 0"))
+                                assertFailsWith<SyncFailure> { viewer.results(source.deviceId, "S:$hiddenId", "list") }
+                                sender.allowTyping(sessionId, false)
+                                assertFailsWith<SyncFailure> { viewer.results(source.deviceId, "S:$sessionId", "list") }
+                                sender.allowTyping(sessionId, true)
+                            } finally { watch.cancelAndJoin() }
                             delay(5_200)
-                            val sessions = viewer.projects(source.deviceId, secret, ProjectRequest(ProjectOp.SESSIONS, project.id))
+                            val sessions = viewer.projects(source.deviceId, "", ProjectRequest(ProjectOp.SESSIONS, project.id))
                             assertEquals(listOf(sessionId), sessions.rows.map { it.id })
                             delay(5_200)
-                            val overview = viewer.projects(source.deviceId, secret, ProjectRequest(ProjectOp.OVERVIEW, project.id))
+                            val overview = viewer.projects(source.deviceId, "", ProjectRequest(ProjectOp.OVERVIEW, project.id))
                             assertEquals(ProjectRow(project.id, "main", "- Clean"), overview.rows.first())
                             assertEquals(ProjectRow(sessionId, "Codex", "new"), overview.rows[1])
                             assertEquals(ProjectRow(ProjectRequest.ROOT, "CHATS", "available"), overview.rows[2])
                             assertTrue(overview.rows.none { it.id == hiddenId })
                             assertTrue(overview.more && overview.rows.size == 6)
                             delay(5_200)
+                            val grant = viewer.projects(source.deviceId, "", ProjectRequest(ProjectOp.RESULTS, project.id)).rows.single()
+                            assertFailsWith<SyncFailure> { viewer.results(source.deviceId, "P:${project.id}", "list") }
+                            assertEquals("private.png", viewer.results(source.deviceId, "P:${grant.id}", "list"))
+                            delay(5_200)
                             val denied = assertFailsWith<SyncFailure> {
-                                viewer.projects(source.deviceId, secret, ProjectRequest(ProjectOp.GIT_SESSION, project.id, hiddenId))
+                                viewer.projects(source.deviceId, "", ProjectRequest(ProjectOp.GIT_SESSION, project.id, hiddenId))
                             }
                             assertContains(denied.message.orEmpty(), "refused")
+                            assertTrue(viewer.status.value.starters.single().needsPassword)
+                            assertFailsWith<SyncFailure> { viewer.startRemote(source.deviceId, "") }
+                            delay(5_200)
+                            viewer.projects(source.deviceId, secret, ProjectRequest(ProjectOp.LIST))
+                            assertFalse(viewer.status.value.starters.single().needsPassword)
+                            sender.configureStarts(policy.copy(startNew = false))
+                            until("password offer withdrawn") { viewer.status.value.starters.isEmpty() }
+                            sender.configureStarts(policy, reenable = true)
+                            until("password requested again") { viewer.status.value.starters.singleOrNull()?.needsPassword == true }
+                            assertFailsWith<SyncFailure> { viewer.results(source.deviceId, "P:${grant.id}", "list") }
                             // Keep the cryptographic session alive but remove the local device record.
                             app.ultima.data.db.UltimaDatabase(first.driver).inboxQueries.clearDevices(source.accountId)
                             until("device removed") { sender.status.value.devices.isEmpty() }

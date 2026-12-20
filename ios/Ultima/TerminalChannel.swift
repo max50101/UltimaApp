@@ -65,6 +65,7 @@ struct RelayFrame: Codable {
     var id: String?
     var screen: Bool?
     var emulatorStarts: Bool?
+    var results: Bool?
     var emulator: Bool?
     var requestId: String?
     var kind: String?

@@ -2,7 +2,9 @@
 
 ## Local implementation · 2026-12-14
 
-Use the updated desktop and server together. In **Settings → Features** on the host, enable **Share new terminals with my devices** and **Also allow typing from my devices**. If desired, set **Require a password for remote starts** before turning on **Let my devices start terminals on this computer**. These settings belong to the local workspace. From another confirmed device, open **Terminals → New terminal on <name>**. Check the target device ID when prompted. A password is entered for each start.
+Use the updated desktop and server together. In **Settings → Features** on the host, enable **Share new terminals with my devices** and **Also allow typing from my devices**. If desired, set **Require a password for remote starts** before turning on **Let my devices start terminals on this computer**. These settings belong to the local workspace. From another confirmed device, open **Terminals → New terminal on <name>**. Check the target device ID when prompted. The viewer asks for the password once per verified computer during the current app session. After a successful request, it reuses that password for Projects and remote terminal actions. The host still verifies every request.
+
+The viewer keeps the password in memory only. Quitting Ultima or signing out clears it. An access refusal, a change in the computer’s verified keys or withdrawal of the remote start offer also requires a fresh entry. Switching tabs or reopening a viewer does not. Anyone with access to the unlocked viewer can use the remembered password during this time. Git and session management confirmations still apply.
 
 The source opens an ordinary interactive terminal in the user's home directory. The request accepts no command, path or startup options. The session is shared with typing only to the requesting device. The source tab and local audit log identify the requester. Turning off starts prevents new sessions. To disconnect an existing viewer, stop sharing that tab or close it. Hiding Terminals disables starts. Both computers need Ultima running and connected.
 
@@ -33,7 +35,7 @@ The original notes below describe the proposal before ADR-042. The implementatio
 
 **Revised the same day after the owner's answer.** The risk of a broken server is not acceptable to the owner, who plans a hosted server. This feature therefore waits for the encryption between devices (ADR-042, `device-encryption.md`): the start request and the whole session travel only inside that channel, so the server can neither forge a start nor read or type into the session. The protocol sketched below is carried inside that channel instead of as plain frames, and the relay's part shrinks to passing it on and counting.
 
-**Password (optional switch at the source).** Set on the computer that allows starts; kept there as a slow hash in the system's key store; typed on the other device for every start, never stored there, sent only inside the encrypted channel. The source counts wrong tries and switches "Let my devices start terminals" off after five, until someone switches it on at that computer. This guards against a stolen device of the account; the server is already kept out by the channel.
+**Password (optional switch at the source).** Set on the computer that allows starts; kept there as a slow hash in the system's key store; entered on the other device once per app session, kept there only in memory, sent only inside the encrypted channel. The source counts wrong tries and switches "Let my devices start terminals" off after five, until someone switches it on at that computer. This guards against a stolen device of the account; the server is already kept out by the channel.
 
 ## What works today, without any change
 
@@ -89,3 +91,24 @@ With the switch on, a paired device can get a shell on the PC at any time the ap
 ## Not part of it
 
 Running a given command, choosing the folder, starting the application on the PC when it is not running, waking the PC.
+
+## Results · 2026-12-20
+
+Use an updated relay, desktop host and viewer. Open a new Ultima terminal. For history across sessions, launch it from Projects. A shell opened elsewhere and changed into the project with `cd` keeps its own session gallery.
+
+- Save finished screenshots in `$ULTIMA_OUTPUT_DIR`, or run `ultima publish "login screen.png" settings.png` from the host shell. The command copies the selected files into this session's private directory, preserving older copies. Only direct, visible, regular files between 1 byte and 64 MiB are listed. Links and nested directories are excluded.
+- To let Codex discover the publishing instructions across projects, run `ultima install-skill` once per host user. This creates `~/.agents/skills/ultima-results/SKILL.md` without replacing an existing skill. Start a fresh Codex chat and ask it to use `$ultima-results` to publish the requested screenshots. Codex launches through Projects receive the session output directory as an additional writable directory.
+- Open **Results** in the terminal toolbar or the iPhone terminal menu. The count refreshes while the session is visible. Open a PNG or JPEG to inspect it. Select two images on desktop to compare them. Save selected originals or all files to Downloads on desktop, or use Files, Photos (images only) or the share sheet on iPhone.
+- **Projects → Results** shows recent publications from project launches, including past sessions. The gallery lists up to 100 recent files from the most recent 100 session folders, scanning at most 1,000 entries per folder. Files persist under the host workspace's `results/<project>/<session>` until removed locally. Closing a terminal stops live access. It does not erase project history.
+
+The relay advertises Results in its protocol 4 hello. The four `files_` exchange messages reuse the signed exchange with a distinct `results` purpose. Requests address a session or an authenticated project history grant and an opaque file ID. Names, previews and original file chunks travel encrypted. The relay can observe the endpoints, timing and sizes. Results uses no Inbox storage. The host must be connected.
+
+Live access requires a confirmed device actively viewing that terminal with typing permission. Project history is available to authorized remote starters, including for project sessions no longer shared live. The host issues a 15-minute grant bound to the project, verified device, connection and current remote-start policy. Reopen Results to renew it. Each read checks access again. Do not publish sensitive material that other authorized project viewers should not see.
+
+## Files without a terminal
+
+In **Files → Share folder** on a desktop, pick a folder and select a verified recipient by device name and ID. This is a separate, read-only permission. Neither terminal control nor remote start is required. The selected peer can list visible files and subfolders and download originals. Stop sharing in Files or use Disconnect All. Folder grants are in memory only. They end on host relay disconnect, workspace close, device removal, or hiding the Inbox feature. Reconnect and re-share after restarting the host.
+
+On another desktop or iPhone, open **Files**, select that computer under **Locations**, and choose the folder. Use the grid for thumbnails or the list for names and sizes. Favorite a folder for quick access during this session. Recent and favorite folder shortcuts cannot renew a revoked grant. Desktop saves go to Downloads. Use Save to Files, Photos for images, or the share sheet on iPhone. Use **Transfers** for the separate Inbox upload and download flow. Inbox storage remains server-readable.
+
+The browser uses the same encrypted exchange as Results. A viewer can supply opaque folder and entry IDs, never a host path. Root access is bound to the selected directory identity. The browser excludes hidden entries, links, empty files and files over 64 MiB. It enumerates up to 10,000 entries per directory, with 200 visible per page. Search, sort and bulk selection apply to the current page. Previously saved or previewed copies remain on the receiving device when the host stops sharing.

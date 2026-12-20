@@ -3,6 +3,10 @@ package app.ultima.ui
 import androidx.compose.material3.Text
 import androidx.compose.runtime.*
 import androidx.compose.ui.graphics.asSkiaBitmap
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.unit.Density
+import java.io.File
+import org.jetbrains.skia.Image
 import androidx.compose.ui.test.*
 import app.ultima.domain.*
 import app.ultima.presentation.*
@@ -10,6 +14,86 @@ import kotlin.test.*
 
 @OptIn(ExperimentalTestApi::class)
 class TerminalsScreenTest {
+    private val app = ProjectRow("10000000-0000-0000-0000-000000000001", "UltimaApp", "main")
+    private val music = ProjectRow("10000000-0000-0000-0000-000000000002", "AiMusic", "feature/player")
+    private fun library(): TerminalsState {
+        val chat = ProjectRow("20000000-0000-0000-0000-000000000001", "Improve terminal rendering", "100")
+        val key = null to app.id
+        return TerminalsState(sessions(1), "t1", projectsOpen = true,
+            sharing = TerminalSharingStatus(starters = listOf(RemoteStarter("mac", "MacBook Air", true))),
+            projects = mapOf(null to ProjectPage(listOf(app, music, ProjectRow(
+                "10000000-0000-0000-0000-000000000003", "VolleyStatistics", "develop")))),
+            projectSessions = mapOf(key to ProjectPage(listOf(ProjectRow("t1", "Terminal 1", chat.id)))),
+            chats = mapOf(key to ProjectPage(listOf(chat,
+                ProjectRow("20000000-0000-0000-0000-000000000002", "Add Git actions to the iPhone app", "99"),
+                ProjectRow("20000000-0000-0000-0000-000000000003", "Review emulator controls", "98")))),
+            gitReports = mapOf(key to ProjectGitReport("main", "Local snapshot · 3 local changes · origin/main · 2 ahead · 0 behind")))
+    }
+
+    private fun ComposeUiTest.saveProjects(name: String) {
+        File("build/reports/projects-$name.png").apply {
+            parentFile.mkdirs()
+            writeBytes(Image.makeFromBitmap(onRoot().captureToImage().asSkiaBitmap()).encodeToData()!!.bytes)
+        }
+    }
+
+    @org.junit.Test(timeout = 30000)
+    fun projectLibrarySearchesAndOpensTheSelectedFolder() =
+        runDesktopComposeUiTest(width = 1360, height = 900) {
+            val events = mutableListOf<TerminalsIntent>()
+            val state = library()
+            setContent {
+                DesktopWorkspaceScreen(TaskBoardState(loading = false),
+                    ActivityState(destination = WorkspaceDestination.TERMINALS, loading = false), {}, {},
+                    terminals = state, onTerminals = events::add)
+            }
+            onNodeWithTag("navigation-PROJECTS").assertIsSelected()
+            onNodeWithText("Improve terminal rendering").assertIsDisplayed()
+            saveProjects("desktop")
+            onNodeWithContentDescription("Search projects").performTextInput("player")
+            onNodeWithTag("project-" + app.id).assertDoesNotExist()
+            onNodeWithTag("project-" + music.id).performClick()
+            onNodeWithText("Start in Terminal").performClick()
+            assertEquals(listOf(ProjectOp.OVERVIEW, ProjectOp.SHELL),
+                events.filterIsInstance<TerminalsIntent.Project>().map { it.request.op })
+            assertEquals(music.id, assertIs<TerminalsIntent.Project>(events.last()).request.id)
+            onNodeWithTag("navigation-TERMINALS").performClick()
+            assertEquals(TerminalsIntent.CloseProjects, events.last())
+        }
+
+    @org.junit.Test(timeout = 30000)
+    fun compactProjectsKeepTheFolderListAndDetailsReachableWithLargeText() =
+        runDesktopComposeUiTest(width = 480, height = 760) {
+            val events = mutableListOf<TerminalsIntent>()
+            setContent {
+                CompositionLocalProvider(LocalDensity provides Density(1f, 1.4f)) {
+                    TerminalTheme { ProjectsWorkspace(library(), events::add) }
+                }
+            }
+            onNodeWithTag("project-" + app.id).performClick()
+            onNodeWithText("Start in Terminal").assertIsDisplayed()
+            saveProjects("compact")
+            onNodeWithText("Git").performClick()
+            onNodeWithText("Branches").performScrollTo().performClick()
+            assertEquals(ProjectOp.GIT_BRANCHES, assertIs<TerminalsIntent.Project>(events.last()).request.op)
+            onNodeWithText("‹ Projects").performClick()
+            onNodeWithTag("project-" + app.id).assertIsDisplayed()
+        }
+
+    @org.junit.Test(timeout = 30000)
+    fun darkProjectsOfferFolderRegistrationSeparately() =
+        runDesktopComposeUiTest(width = 1120, height = 790) {
+            val events = mutableListOf<TerminalsIntent>()
+            setContent { TerminalTheme { ProjectsWorkspace(library(), events::add) } }
+            onNodeWithText("Create or import…").assertIsDisplayed()
+            saveProjects("dark")
+            onNodeWithContentDescription("Add project").performClick()
+            onNodeWithText("Path or folder name").performTextInput("NewApp")
+            onNodeWithText("Import").performClick()
+            assertEquals(ProjectRequest(ProjectOp.IMPORT, argument = "NewApp"),
+                assertIs<TerminalsIntent.Project>(events.single()).request)
+        }
+
     @org.junit.Test(timeout = 30000)
     fun projectsHideNativeSurfacesAndRestoreTheSameTerminalOnDismiss() =
         runDesktopComposeUiTest(width = 1200, height = 850) {
@@ -37,8 +121,8 @@ class TerminalsScreenTest {
                 assertEquals(ProjectRequest(ProjectOp.LIST), action.request)
                 state = state.copy(projectsOpen = true)
                 shell.assertDoesNotExist()
-                onNodeWithText("AiMusic  ·  main").assertIsDisplayed()
-                onNodeWithText("Done").performClick()
+                onNodeWithTag("project-${project.id}").assertIsDisplayed()
+                onNodeWithText("Back to terminals").performClick()
                 assertEquals(TerminalsIntent.CloseProjects, events.last())
                 state = state.copy(projectsOpen = false)
                 shell.assertIsDisplayed()
@@ -56,10 +140,10 @@ class TerminalsScreenTest {
                 projects = mapOf(null to ProjectPage(listOf(project))),
                 projectSessions = mapOf((null to project.id) to ProjectPage(listOf(session))),
                 chats = mapOf((null to project.id) to ProjectPage(listOf(chat))))
-            setContent { WorkspaceTheme { ProjectsDialog(state, events::add) } }
-            onNodeWithText("Ultima  ·  main").performClick()
-            onNodeWithText("My chat").assertDoesNotExist()
-            onNodeWithText("Open My chat · Terminal 1").performClick()
+            setContent { WorkspaceTheme { ProjectsWorkspace(state, events::add) } }
+            onNodeWithTag("project-${project.id}").performClick()
+            onNodeWithText("Resume").assertDoesNotExist()
+            onNodeWithText("My chat").performClick()
             assertEquals(listOf<TerminalsIntent>(TerminalsIntent.Select("t1"), TerminalsIntent.CloseProjects), events)
         }
 
@@ -72,15 +156,35 @@ class TerminalsScreenTest {
             val action = ProjectGitAction(ProjectOp.GIT_COMMIT, "Commit staged changes", token)
             val state = TerminalsState(projectsOpen = true, projects = mapOf(null to ProjectPage(listOf(project))),
                 gitReports = mapOf((null to project.id) to ProjectGitReport("main", "1 staged", actions = listOf(action))))
-            setContent { WorkspaceTheme { ProjectsDialog(state, events::add) } }
-            onNodeWithText("Ultima  ·  main").performClick()
+            setContent { WorkspaceTheme { ProjectsWorkspace(state, events::add) } }
+            onNodeWithTag("project-${project.id}").performClick()
+            onNodeWithText("Git").performClick()
             onNodeWithText("Commit staged changes").performClick()
             onNodeWithText("Confirm commit").assertIsNotEnabled()
-            onNode(hasSetTextAction()).performTextInput("Fix playback")
+            onNodeWithText("Commit message").performTextInput("Fix playback")
             assertTrue(events.isEmpty())
             onNodeWithText("Confirm commit").performClick()
             val commit = assertIs<TerminalsIntent.Project>(events.single())
             assertEquals(ProjectRequest(ProjectOp.GIT_COMMIT, project.id, "$token Fix playback"), commit.request)
+        }
+
+    @org.junit.Test(timeout = 30000)
+    fun projectsUseTheRememberedPasswordOnlyForTheUnlockedHost() =
+        runDesktopComposeUiTest(width = 1200, height = 900) {
+            val events = mutableListOf<TerminalsIntent>()
+            val state = TerminalsState(projectsOpen = true, sharing = TerminalSharingStatus(starters = listOf(
+                RemoteStarter("pc", "PC", password = true, remembered = true),
+                RemoteStarter("mac", "Mac", password = true),
+            )))
+            setContent { WorkspaceTheme { ProjectsWorkspace(state, events::add) } }
+            onNodeWithText("PC").performClick()
+            onNodeWithText("Remote start password").assertDoesNotExist()
+            val request = assertIs<TerminalsIntent.Project>(events.single())
+            assertEquals("pc", request.device)
+            assertEquals("", request.password)
+            onNodeWithText("Mac").performClick()
+            onNodeWithText("Remote start password").assertExists()
+            assertEquals(1, events.size)
         }
 
     @org.junit.Test(timeout = 30000)
@@ -90,18 +194,20 @@ class TerminalsScreenTest {
             val project = ProjectRow("10000000-0000-0000-0000-000000000000", "Ultima", "main")
             val token = "20000000-0000-0000-0000-000000000000"
             var state by mutableStateOf(TerminalsState(projectsOpen = true,
-                sharing = TerminalSharingStatus(starters = listOf(RemoteStarter("pc", "PC", false))),
+                sharing = TerminalSharingStatus(starters = listOf(RemoteStarter("pc", "PC", password = true, remembered = true))),
                 projects = mapOf("pc" to ProjectPage(listOf(project)))))
-            setContent { WorkspaceTheme { ProjectsDialog(state, events::add) } }
+            setContent { WorkspaceTheme { ProjectsWorkspace(state, events::add) } }
             onNodeWithText("PC").performClick()
-            onNodeWithText("Ultima  ·  main").performClick()
+            onNodeWithTag("project-${project.id}").performClick()
+            onNodeWithText("Git").performClick()
             onNodeWithText("Pull").assertDoesNotExist()
             onNodeWithText("Fetch").performClick()
             assertEquals(ProjectRequest(ProjectOp.GIT_FETCH, project.id), assertIs<TerminalsIntent.Project>(events.last()).request)
             state = state.copy(gitReports = mapOf(("pc" to project.id) to ProjectGitReport("main", "1 behind", token)))
             onNodeWithText("Pull").performClick()
             onNodeWithText("Cancel").performClick()
-            assertEquals(2, events.size)
+            assertEquals(1, events.filterIsInstance<TerminalsIntent.Project>().count { it.request.op == ProjectOp.GIT_FETCH })
+            assertTrue(events.filterIsInstance<TerminalsIntent.Project>().none { it.request.op == ProjectOp.GIT_PULL })
             onNodeWithText("Pull").performClick()
             onNodeWithText("Confirm pull").performClick()
             val pull = assertIs<TerminalsIntent.Project>(events.last())
@@ -119,9 +225,9 @@ class TerminalsScreenTest {
                 sharing = TerminalSharingStatus(starters = listOf(RemoteStarter("pc", "PC", false))),
                 projects = mapOf("pc" to ProjectPage(listOf(project))),
                 chats = mapOf(("pc" to project.id) to ProjectPage(listOf(chat))))
-            setContent { WorkspaceTheme { ProjectsDialog(state, events::add) } }
+            setContent { WorkspaceTheme { ProjectsWorkspace(state, events::add) } }
             onNodeWithText("PC").performClick()
-            onNodeWithText("Ultima  ·  main").performClick()
+            onNodeWithTag("project-${project.id}").performClick()
             onNodeWithText("Project chat").performClick()
             val resume = assertIs<TerminalsIntent.Project>(events.last())
             assertEquals("pc", resume.device)
@@ -503,9 +609,9 @@ class TerminalsScreenTest {
         }
 
     @org.junit.Test(timeout = 30000)
-    fun remoteStartsShowTheirOriginAndRequestAPasswordOnlyForThatStart() =
+    fun remoteStartsAskForThePasswordUntilTheComputerAcceptsIt() =
         runDesktopComposeUiTest(width = 1440, height = 1000) {
-            val state = TerminalsState(
+            var state by mutableStateOf(TerminalsState(
                 sessions(1), "t1",
                 sharing = TerminalSharingStatus(
                     linked = true,
@@ -513,7 +619,7 @@ class TerminalsScreenTest {
                     starters = listOf(RemoteStarter("pc", "PC", true), RemoteStarter("mac", "Mac", false)),
                     startedFrom = mapOf("t1" to "Mac"),
                 ),
-            )
+            ))
             val events = mutableListOf<TerminalsIntent>()
             setContent { TerminalsScreen(state, { events += it }, { _, _ -> Text("native widget") }) }
             onNodeWithText("Terminal 1 · started from Mac").assertExists()
@@ -534,6 +640,12 @@ class TerminalsScreenTest {
             onNodeWithText("Cancel").performClick()
             onNodeWithText("native widget").assertExists()
             assertEquals(2, events.size)
+            state = state.copy(sharing = state.sharing.copy(
+                starters = listOf(RemoteStarter("pc", "PC", password = true, remembered = true))))
+            onNodeWithText("New terminal on PC").performClick()
+            onNodeWithTag("start-password").assertDoesNotExist()
+            assertEquals(3, events.size)
+            assertEquals("", assertIs<TerminalsIntent.StartRemote>(events.last()).password)
         }
 
     @org.junit.Test(timeout = 30000)
@@ -657,6 +769,28 @@ class TerminalsScreenTest {
             onNodeWithContentDescription("Start options for Pixel_9").performClick()
             onNodeWithText("Start headless").performClick()
             assertEquals(TerminalsIntent.StartAvd("pc", "Pixel_9", true), events.last())
+        }
+
+    @org.junit.Test(timeout = 30000)
+    fun filesOpenWithoutATerminalAndKeepTheTransferInboxReachable() =
+        runDesktopComposeUiTest(width = 1400, height = 900) {
+            var state by mutableStateOf(ActivityState(loading = false))
+            setContent {
+                DesktopWorkspaceScreen(TaskBoardState(loading = false), state, {}, {
+                    if (it is ActivityIntent.Navigate) state = state.copy(destination = it.destination)
+                }, fileBrowser = { transfers, _ ->
+                    androidx.compose.material3.Button(transfers) { Text("Open transfers") }
+                })
+            }
+            onNodeWithTag("navigation-FILES").assertIsDisplayed().performClick()
+            onNodeWithText("Open transfers").assertIsDisplayed().performClick()
+            onNodeWithText("Send a file").assertIsDisplayed()
+            onNodeWithTag("navigation-FILES").performClick()
+            onNodeWithText("Open transfers").assertIsDisplayed()
+            onNodeWithTag("navigation-INBOX").performClick()
+            onNodeWithText("New message").assertIsDisplayed()
+            state = state.copy(hidden = setOf(WorkspaceDestination.INBOX), destination = WorkspaceDestination.TASKS)
+            onNodeWithTag("navigation-FILES").assertDoesNotExist()
         }
 
     @org.junit.Test(timeout = 30000)
