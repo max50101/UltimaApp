@@ -155,11 +155,43 @@ class PtyTerminalHostTest {
             val chats = projects.page(ProjectRequest(ProjectOp.CHATS, project.id), true)
             assertEquals("My chat", chats.rows.single().name)
             assertFailsWith<SyncFailure> { shell.startProject(ProjectRequest(ProjectOp.RESUME, project.id, foreign)) }
+            val folder = work.resolve("Projects/App")
+            fun git(vararg args: String) {
+                val child = ProcessBuilder(listOf("git", "-c", "user.name=Test", "-c", "user.email=test@example.com",
+                    "-c", "commit.gpgsign=false", "-c", "core.hooksPath=/dev/null") + args).directory(folder.toFile()).start()
+                assertEquals(0, child.waitFor())
+            }
+            git("init", "-b", "main")
+            Files.writeString(folder.resolve("existing"), "unchanged")
+            Files.writeString(folder.resolve("changed"), "before")
             val opened = shell.startProject(ProjectRequest(ProjectOp.LATEST, project.id))
             Capture(this, assertNotNull(shell.io(opened.id))).use { output ->
                 waitFor(output::text, "resume $id")
+                assertContains(output.text(), """tui.notifications=["agent-turn-complete"]""")
+                assertContains(output.text(), "tui.notification_method=\"osc9\"")
+                assertContains(output.text(), "tui.notification_condition=\"always\"")
             }
             assertEquals(opened.copy(reused = true), shell.startProject(ProjectRequest(ProjectOp.RESUME, project.id, id)))
+            val sessions = ProjectRequest(ProjectOp.SESSIONS, project.id)
+            assertEquals(id, shell.projects(sessions, false).rows.single().detail)
+            val changes = ProjectRequest(ProjectOp.GIT_SESSION, project.id, opened.id)
+            suspend fun report() = ProjectGitReport.read(shell.projects(changes, false), changes)
+            assertContains(report().summary, "No file changes")
+            Files.writeString(folder.resolve("changed"), "a larger value")
+            Files.writeString(folder.resolve("new file"), "new")
+            val patch = assertNotNull(report().patch)
+            assertContains(patch, "new file")
+            assertContains(patch, "changed")
+            assertFalse(patch.contains("existing"))
+            git("add", "new file")
+            git("commit", "-m", "New file")
+            assertContains(assertNotNull(report().patch), "Committed  new file")
+            assertFailsWith<SyncFailure> { shell.projects(changes, true) { false } }
+            assertFailsWith<SyncFailure> { shell.projects(changes.copy(id = foreign), false) }
+            shell.close(opened.id)
+            assertTrue(shell.projects(sessions, false).rows.isEmpty())
+            assertFailsWith<SyncFailure> { shell.projects(changes, false) }
+            Unit
         } finally {
             shell.closeAll()
             work.toFile().deleteRecursively()

@@ -16,6 +16,9 @@ final class UltimaAlerts: NSObject, UNUserNotificationCenterDelegate {
     var reminders = UserDefaults.standard.object(forKey: "alerts.reminders") as? Bool ?? true {
         didSet { UserDefaults.standard.set(reminders, forKey: "alerts.reminders") }
     }
+    var codexTurns = UserDefaults.standard.bool(forKey: "alerts.codexTurns") {
+        didSet { UserDefaults.standard.set(codexTurns, forKey: "alerts.codexTurns") }
+    }
     var commands = UserDefaults.standard.object(forKey: "alerts.commands") as? Bool ?? true {
         didSet { UserDefaults.standard.set(commands, forKey: "alerts.commands") }
     }
@@ -158,8 +161,9 @@ struct NotificationPreferencesView: View {
                     Toggle("Inbox and file transfers", isOn: $alerts.files)
                     Toggle("Task reminders", isOn: $alerts.reminders)
                     Toggle("Watched commands", isOn: $alerts.commands)
+                    Toggle("Codex turn completed", isOn: $alerts.codexTurns)
                 } footer: {
-                    Text("Desktop and Inbox checks run while Ultima is open and when iOS allows background refresh. For commands, choose Run & notify in Draft mode and keep the terminal open.")
+                    Text("Desktop and Inbox checks run while Ultima is open and when iOS allows background refresh. For commands, choose Run & notify in Draft mode and keep the terminal open. For Codex alerts, keep the live project chat open in Ultima. Alerts hide chat text.")
                 }
             }
             .navigationTitle("Notifications")

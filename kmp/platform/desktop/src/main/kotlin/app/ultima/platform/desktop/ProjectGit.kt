@@ -15,7 +15,9 @@ internal class ProjectGit {
     private val gate = Mutex()
     private val previews = mutableMapOf<String, Pair<String, Status>>()
 
-    private data class Status(
+    private val workspace = GitWorkspace(this)
+
+    internal data class Status(
         val branch: String, val head: String, val upstream: String?, val target: String?,
         val changed: Int, val ahead: Int, val behind: Int, val inProgress: Boolean,
     ) {
@@ -89,18 +91,22 @@ internal class ProjectGit {
                         "--no-edit", "--", checkNotNull(before.target))
                     status(folder).report("Fast-forward complete · ").page(id)
                 }
-                else -> error("Invalid Git action")
+                else -> workspace.execute(request, folder, before, allowed)
             }
         } catch (_: IOException) {
             message(when (request.op) {
                 ProjectOp.GIT_FETCH -> "Fetch failed. Check Git, the upstream and sign-in on the computer."
                 ProjectOp.GIT_PULL -> "Could not confirm the update. Check Git status on the computer."
-                else -> "Cannot read Git status. Check Git and the folder on the computer."
+                ProjectOp.GIT_PUSH -> "Push could not be confirmed. Fetch and check the branch and sign-in on the computer."
+                ProjectOp.GIT_COMMIT -> "Commit could not be confirmed. Check status, Git identity, signing and hooks on the computer."
+                ProjectOp.GIT_CREATE, ProjectOp.GIT_SWITCH -> "Check the branch name, open worktrees and local changes."
+                ProjectOp.GIT_DIFF -> "Cannot preview this change. Check the file on the computer."
+                else -> "Cannot complete the Git request. Check Git and the folder on the computer."
             })
         }
     }
 
-    private suspend fun status(folder: Path): Status {
+    internal suspend fun status(folder: Path): Status {
         val lines = git(folder, "status", "--porcelain=v2", "--branch", "--ahead-behind", "--no-renames",
             "--ignore-submodules=none", "--untracked-files=normal").lines()
         fun field(name: String) = lines.firstOrNull { it.startsWith("# branch.$name ") }?.substringAfter("# branch.$name ")
@@ -117,9 +123,11 @@ internal class ProjectGit {
             counts?.last()?.removePrefix("-")?.toIntOrNull() ?: 0, inProgress)
     }
 
-    private suspend fun git(folder: Path, vararg args: String): String = coroutineScope {
-        val builder = ProcessBuilder(listOf("git", "--no-optional-locks", "-c", "core.fsmonitor=false",
-            "-c", "core.hooksPath=/dev/null", "-c", "submodule.recurse=false") + args)
+    internal suspend fun git(folder: Path, vararg args: String): String = coroutineScope {
+        val options = listOf("git", "--no-optional-locks", "--literal-pathspecs", "-c", "core.fsmonitor=false",
+            "-c", "submodule.recurse=false")
+        val hooks = if (args.first() in listOf("commit", "push")) emptyList() else listOf("-c", "core.hooksPath=/dev/null")
+        val builder = ProcessBuilder(options + hooks + args)
             .directory(folder.toFile()).redirectError(ProcessBuilder.Redirect.DISCARD)
         builder.environment().apply {
             keys.removeIf { it.startsWith("GIT_") }
@@ -134,15 +142,17 @@ internal class ProjectGit {
             process.destroyForcibly()
         }
         // Once Git starts writing the index and worktree, let it finish even if the viewer times out.
-        val applying = args.first() == "merge"
+        val applying = args.first() in listOf("merge", "add", "rm", "restore", "commit", "switch")
         val watchdog = if (applying) null else launch(Dispatchers.IO) { delay(6500); stop() }
         try {
             process.outputStream.close()
             val output = process.inputStream.use { it.readNBytes(1_048_577) }
-            val success = if (applying) process.waitFor() == 0
-                else process.waitFor(7, TimeUnit.SECONDS) && process.exitValue() == 0
-            if (output.size > 1_048_576 || !success) throw IOException()
-            output.decodeToString()
+            val exit = if (applying) process.waitFor()
+                else if (process.waitFor(7, TimeUnit.SECONDS)) process.exitValue() else throw IOException()
+            val differences = args.first() == "diff" && "--no-index" in args && exit == 1
+            if (output.size > 1_048_576 || (exit != 0 && !differences)) throw IOException()
+            try { output.decodeToString(throwOnInvalidSequence = true) }
+            catch (_: CharacterCodingException) { throw IOException() }
         } finally {
             watchdog?.cancel()
             if (!applying && process.isAlive) stop()

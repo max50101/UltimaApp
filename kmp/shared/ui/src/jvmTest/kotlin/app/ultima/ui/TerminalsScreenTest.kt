@@ -46,6 +46,44 @@ class TerminalsScreenTest {
         }
 
     @org.junit.Test(timeout = 30000)
+    fun projectSessionOpensLiveTerminalWithoutResumingItTwice() =
+        runDesktopComposeUiTest(width = 1200, height = 1000) {
+            val events = mutableListOf<TerminalsIntent>()
+            val project = ProjectRow("10000000-0000-0000-0000-000000000000", "Ultima", "main")
+            val chat = ProjectRow("20000000-0000-0000-0000-000000000000", "My chat", "100")
+            val session = ProjectRow("t1", "Terminal 1", chat.id)
+            val state = TerminalsState(sessions(1), "t1", projectsOpen = true,
+                projects = mapOf(null to ProjectPage(listOf(project))),
+                projectSessions = mapOf((null to project.id) to ProjectPage(listOf(session))),
+                chats = mapOf((null to project.id) to ProjectPage(listOf(chat))))
+            setContent { WorkspaceTheme { ProjectsDialog(state, events::add) } }
+            onNodeWithText("Ultima  ·  main").performClick()
+            onNodeWithText("My chat").assertDoesNotExist()
+            onNodeWithText("Open My chat · Terminal 1").performClick()
+            assertEquals(listOf<TerminalsIntent>(TerminalsIntent.Select("t1"), TerminalsIntent.CloseProjects), events)
+        }
+
+    @org.junit.Test(timeout = 30000)
+    fun projectCommitNeedsAnExplicitMessageAndConfirmation() =
+        runDesktopComposeUiTest(width = 1200, height = 1000) {
+            val events = mutableListOf<TerminalsIntent>()
+            val project = ProjectRow("10000000-0000-0000-0000-000000000000", "Ultima", "main")
+            val token = "20000000-0000-0000-0000-000000000000"
+            val action = ProjectGitAction(ProjectOp.GIT_COMMIT, "Commit staged changes", token)
+            val state = TerminalsState(projectsOpen = true, projects = mapOf(null to ProjectPage(listOf(project))),
+                gitReports = mapOf((null to project.id) to ProjectGitReport("main", "1 staged", actions = listOf(action))))
+            setContent { WorkspaceTheme { ProjectsDialog(state, events::add) } }
+            onNodeWithText("Ultima  ·  main").performClick()
+            onNodeWithText("Commit staged changes").performClick()
+            onNodeWithText("Confirm commit").assertIsNotEnabled()
+            onNode(hasSetTextAction()).performTextInput("Fix playback")
+            assertTrue(events.isEmpty())
+            onNodeWithText("Confirm commit").performClick()
+            val commit = assertIs<TerminalsIntent.Project>(events.single())
+            assertEquals(ProjectRequest(ProjectOp.GIT_COMMIT, project.id, "$token Fix playback"), commit.request)
+        }
+
+    @org.junit.Test(timeout = 30000)
     fun projectGitPullRequiresConfirmationForTheSelectedHost() =
         runDesktopComposeUiTest(width = 1200, height = 900) {
             val events = mutableListOf<TerminalsIntent>()

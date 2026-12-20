@@ -78,6 +78,7 @@ final class Workspace {
         } catch { boardIssue = "Couldn’t open tasks. Unlock iPhone and retry from Home." }
     }
     var projectNames: [UUID: [ProjectItem]] = [:]
+    var gitLinks: [UUID: [String: ProjectLink]] = [:]
     var projectVisits: [UUID: [ProjectVisit]] = [:]
     var projectHost: UUID?
     var nextProjectRequest: ContinuousClock.Instant?
@@ -86,6 +87,7 @@ final class Workspace {
 
     func clearSessions() {
         projectNames = [:]
+        gitLinks = [:]
         projectVisits = [:]
         projectHost = nil
         nextProjectRequest = nil
@@ -215,6 +217,7 @@ final class Workspace {
            previous.local.id == directory.local.id {
             history.retainVerified(directory.verifiedIDs)
             projectVisits = projectVisits.filter { directory.verifiedIDs.contains($0.key) }
+            gitLinks = gitLinks.filter { directory.verifiedIDs.contains($0.key) }
             projectNames = projectNames.filter { directory.verifiedIDs.contains($0.key) }
             if let computerID, !directory.verifiedIDs.contains(computerID) { requested = nil }
             if let projectHost, !directory.verifiedIDs.contains(projectHost) { self.projectHost = nil }

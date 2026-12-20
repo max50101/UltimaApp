@@ -4,6 +4,8 @@ import app.ultima.domain.TERMINAL_SESSION_LIMIT
 import app.ultima.domain.TERMINAL_TITLE_LIMIT
 import app.ultima.domain.TerminalHost
 import app.ultima.domain.ProjectRequest
+import app.ultima.domain.ProjectOp
+import app.ultima.domain.ProjectRow
 import app.ultima.domain.ProjectPage
 import app.ultima.domain.ProjectSession
 import app.ultima.domain.SyncFailure
@@ -53,8 +55,29 @@ class PtyTerminalHost(
     // publication without holding the session monitor while the OS opens the PTY.
     override suspend fun start(): String = starting.withLock { startSession() }
 
-    override suspend fun projects(request: ProjectRequest, remote: Boolean, allowed: suspend () -> Boolean): ProjectPage =
-        projects?.page(request, remote, allowed) ?: throw SyncFailure("Projects unavailable.")
+    override suspend fun projects(request: ProjectRequest, remote: Boolean, allowed: suspend () -> Boolean): ProjectPage {
+        val registry = projects ?: throw SyncFailure("Projects unavailable.")
+        require(request.valid())
+        if (request.op != ProjectOp.SESSIONS && request.op != ProjectOp.GIT_SESSION)
+            return registry.page(request, remote, allowed)
+        if (!allowed()) throw SyncFailure("Project access changed.")
+        val sessions = synchronized(lock) {
+            open.values.filter { it.project == request.id && it.describe().running }
+        }
+        if (request.op == ProjectOp.SESSIONS) {
+            return ProjectPage(sessions.map {
+                ProjectRow(it.id, cleanLabel(it.describe().label).take(32),
+                    if (it.shell) "shell" else it.chat ?: "new")
+            })
+        }
+        val session = sessions.find { it.id == request.argument.substringBefore(':') && !it.shell }
+            ?: throw SyncFailure("This Codex session has ended.")
+        val baseline = session.baseline ?: return app.ultima.domain.ProjectGitReport("Changes since launch",
+            "No Git snapshot was available when this session started.").page(request.id)
+        return withContext(Dispatchers.IO) {
+            baseline.compare(registry.git, registry.resolve(request.id), request)
+        }
+    }
 
     override suspend fun startProject(request: ProjectRequest, allowed: () -> Boolean): ProjectSession = starting.withLock {
         val launch = projects?.prepare(request, command) ?: throw SyncFailure("Projects unavailable.")
@@ -66,10 +89,16 @@ class PtyTerminalHost(
                 return@withLock ProjectSession(it.id, reused = true)
             }
         }
-        ProjectSession(startSession(launch, allowed))
+        val baseline = if (request.op == ProjectOp.SHELL) null else withContext(Dispatchers.IO) {
+            SessionGitSnapshot.capture(projects.git, launch.path)
+        }
+        ProjectSession(startSession(launch, allowed, request, baseline))
     }
 
-    private suspend fun startSession(launch: DesktopProjects.Launch? = null, allowed: () -> Boolean = { true }): String =
+    private suspend fun startSession(
+        launch: DesktopProjects.Launch? = null, allowed: () -> Boolean = { true },
+        request: ProjectRequest? = null, baseline: SessionGitSnapshot? = null,
+    ): String =
         withContext(Dispatchers.IO) {
             val number =
                 synchronized(lock) {
@@ -97,7 +126,8 @@ class PtyTerminalHost(
                     .setInitialRows(24)
                     .start()
             val session =
-                Session(id, "Terminal $number", process, ::announce, launch?.chat)
+                Session(id, "Terminal $number", process, ::announce, launch?.chat, request?.id,
+                    request?.op == ProjectOp.SHELL, baseline)
             synchronized(lock) { open[session.id] = session }
             announce()
             session.read()
@@ -133,6 +163,9 @@ class PtyTerminalHost(
         private val process: PtyProcess,
         private val changed: () -> Unit,
         val chat: String?,
+        val project: String?,
+        val shell: Boolean,
+        val baseline: SessionGitSnapshot?,
     ) : TerminalIo {
         private val ring = ByteArray(RING_BYTES)
         private var written = 0L

@@ -45,6 +45,7 @@ struct ProjectComputers: View {
 
 struct ProjectsPanel: View {
     let host: AccountDevice
+    @Binding var selected: ProjectItem?
     let grant: TerminalStartGrant?
     let projects: ProjectResults
     let chats: ProjectResults
@@ -57,7 +58,6 @@ struct ProjectsPanel: View {
     let reconnect: () -> Void
     let done: () -> Void
     @Environment(Workspace.self) private var workspace
-    @State private var selected: ProjectItem?
     @State private var picker = false
     @State private var runningOnly = false
     @State private var alphabetical = false
@@ -75,6 +75,7 @@ struct ProjectsPanel: View {
         let title: String
     }
     @State private var pending: PasswordRequest?
+    @State private var gitInput = ""
 
     private var allowed: Bool { grant != nil && !busy }
     private var validSecret: Bool { !secret.isEmpty && secret.utf16.count <= 256 }
@@ -88,14 +89,18 @@ struct ProjectsPanel: View {
         visits.filter { $0.project == project.id && $0.terminal(on: host.id, in: sources) != nil }
     }
 
-    private func send(_ op: ProjectQuery.Operation, _ argument: String = "", project: ProjectItem? = nil) {
+    private func send(_ op: ProjectQuery.Operation, _ argument: String = "", project: ProjectItem? = nil,
+                      label: String? = nil) {
         guard let grant, !busy else { return }
         let query = ProjectQuery(op, project?.id ?? selected?.id ?? ProjectQuery.root, argument: argument)
-        if grant.password && op != .create && op != .register && !(op == .list && needsFirstLoad) {
+        if op.needsConfirmation || (grant.password && op != .create && op != .register && !(op == .list && needsFirstLoad)) {
             let title: String
             switch op {
             case .list: title = "Refresh projects"
+            case .overview: title = "Load project overview"
             case .chats: title = "Load Codex chats"
+            case .sessions: title = "Refresh active sessions"
+            case .gitSession: title = "Changes since launch"
             case .shell: title = "Open terminal"
             case .new: title = "Start a new chat"
             case .latest: title = "Continue latest chat"
@@ -103,9 +108,15 @@ struct ProjectsPanel: View {
             case .gitStatus: title = "Check Git status"
             case .gitFetch: title = "Fetch from upstream"
             case .gitPull: title = "Confirm fast-forward"
+            case .gitChanges: title = "View changes"
+            case .gitBranches: title = "View branches"
+            case .gitSync: title = "Compare computers"
+            case .gitDiff, .gitStage, .gitUnstage, .gitSwitch, .gitPush, .gitCommit, .gitCreate:
+                title = label ?? "Review Git action"
             case .create, .register: return
             }
             secret = ""
+            gitInput = ""
             pending = PasswordRequest(id: grant.id, query: query, title: title)
             return
         }
@@ -141,6 +152,7 @@ struct ProjectsPanel: View {
                         Button("New chat", systemImage: "plus") { send(.new) }.disabled(!allowed)
                     } else {
                         Menu {
+                            Button("Refresh overview", systemImage: "arrow.clockwise") { send(.overview) }
                             Button("Continue latest", systemImage: "play") { send(.latest) }
                             Button("Refresh chats", systemImage: "arrow.clockwise") { send(.chats) }
                         } label: {
@@ -184,17 +196,33 @@ struct ProjectsPanel: View {
         .scrollDismissesKeyboard(.interactively)
         .privacySensitive()
         .sheet(isPresented: $adding, onDismiss: { secret = "" }) { addSheet }
-        .sheet(item: $pending, onDismiss: { secret = "" }) { request in
+        .sheet(item: $pending, onDismiss: { secret = ""; gitInput = "" }) { request in
             NavigationStack {
                 Form {
                     Section(host.name) {
-                        SecureField("Remote start password", text: $secret)
-                            .autocorrectionDisabled().textInputAutocapitalization(.never)
-                            .onSubmit { confirm(request) }
-                        Button(request.title) { confirm(request) }.disabled(!allowed || !validSecret)
+                        if request.query.op.needsConfirmation {
+                            Text(request.title).font(.headline)
+                            if let selected { Text(selected.title).foregroundStyle(.secondary) }
+                        }
+                        if request.query.op.needsText {
+                            TextField(request.query.op == .gitCommit ? "Commit message" : "New branch name", text: $gitInput)
+                                .autocorrectionDisabled().textInputAutocapitalization(.never)
+                            if !gitInput.isEmpty && confirmedQuery(request) == nil {
+                                Text(request.query.op == .gitCommit ? "Use one line of up to 300 bytes." : "Use a branch name like feature/mobile.")
+                                    .font(.footnote).foregroundStyle(.secondary)
+                            }
+                        }
+                        if grant?.password == true {
+                            SecureField("Remote start password", text: $secret)
+                                .autocorrectionDisabled().textInputAutocapitalization(.never)
+                                .onSubmit { if !request.query.op.needsConfirmation { confirm(request) } }
+                        }
+                        Button(request.query.op.needsConfirmation ? "Confirm" : request.title) { confirm(request) }
+                            .disabled(!allowed || (grant?.password == true && !validSecret) || confirmedQuery(request) == nil)
                     }
                 }
-                .navigationTitle(request.title).navigationBarTitleDisplayMode(.inline)
+                .navigationTitle(request.query.op.needsConfirmation ? "Review Git action" : request.title)
+                .navigationBarTitleDisplayMode(.inline)
                 .toolbar { ToolbarItem(placement: .cancellationAction) { Button("Cancel") { pending = nil } } }
             }.presentationDetents([.medium, .large])
         }
@@ -209,13 +237,25 @@ struct ProjectsPanel: View {
             pending = nil
             confirmingPull = false
             adding = false
-            if grant?.password == false && selected == nil { send(.list) }
+            if grant?.password == false {
+                if let selected { send(.overview, project: selected) }
+                else { send(.list) }
+            }
         }
     }
 
+    private func confirmedQuery(_ request: PasswordRequest) -> ProjectQuery? {
+        let query = request.query
+        guard query.op.needsText else { return query }
+        let value = gitInput.trimmingCharacters(in: .whitespacesAndNewlines)
+        let result = ProjectQuery(query.op, query.id, argument: query.argument + " " + value)
+        return (try? result.encode(password: "")) == nil ? nil : result
+    }
+
     private func confirm(_ request: PasswordRequest) {
-        guard pending != nil, grant?.id == request.id, allowed, validSecret else { return }
-        perform(request.query, secret)
+        guard pending != nil, let grant, grant.id == request.id, allowed, !grant.password || validSecret,
+              let query = confirmedQuery(request) else { return }
+        perform(query, grant.password ? secret : "")
         secret = ""
         pending = nil
     }
@@ -267,7 +307,7 @@ struct ProjectsPanel: View {
             VStack(alignment: .leading, spacing: 12) {
                 Button {
                     selected = item
-                    if grant?.password == false { send(.chats, project: item) }
+                    if grant?.password == false { send(.overview, project: item) }
                 } label: {
                     VStack(alignment: .leading, spacing: 12) {
                         identity(item, compact: true)
@@ -324,6 +364,61 @@ struct ProjectsPanel: View {
         }.font(.subheadline.bold())
     }
 
+    private func linkedCopies(_ link: ProjectLink) -> [String] {
+        guard case .connected(let directory) = workspace.status else { return [] }
+        var rows: [String] = []
+        for device in directory.others where device.id != host.id && directory.verifiedIDs.contains(device.id) {
+            for other in (workspace.gitLinks[device.id] ?? [:]).values where other.repository == link.repository {
+                rows.append("\(device.name) · \(other.branch) · \(other.history[0].prefix(10))\n\(link.comparison(other))")
+            }
+        }
+        return rows
+    }
+
+    @ViewBuilder private func gitDetails(_ report: ProjectGitReport) -> some View {
+        if let link = report.link {
+            let peers = linkedCopies(link)
+            Text("Linked computers · last checked").font(.subheadline.bold())
+            if peers.isEmpty {
+                Text("Open Sync for the same repository on another computer to compare commits.").font(.footnote)
+            } else {
+                ForEach(peers.indices, id: \.self) { i in
+                    Label(peers[i], systemImage: "desktopcomputer").font(.subheadline)
+                }
+                Text("Use Fetch, then Pull before starting Codex here.").font(.footnote).foregroundStyle(.secondary)
+            }
+        }
+        if let patch = report.patch {
+            ScrollView([.horizontal, .vertical]) {
+                Text(verbatim: patch).font(.system(.caption, design: .monospaced)).textSelection(.enabled)
+                    .fixedSize().padding(10)
+            }.frame(maxWidth: .infinity).frame(height: 220)
+                .background(Color(uiColor: .tertiarySystemFill), in: .rect(cornerRadius: 12))
+        }
+        ForEach(report.actions.filter { $0.op != .gitCommit && $0.op != .gitPush }) { action in
+            Button { send(action.op, action.argument, label: action.label) } label: {
+                HStack {
+                    Text(action.label).multilineTextAlignment(.leading)
+                    Spacer()
+                    Image(systemName: "chevron.right").font(.caption)
+                }.frame(minHeight: 40).contentShape(Rectangle())
+            }.disabled(!allowed)
+        }
+    }
+
+    private func gitShortcut(_ op: ProjectQuery.Operation, report: ProjectGitReport?) -> some View {
+        let commit = op == .gitCommit
+        let action = report?.actions.first { $0.op == op }
+        let title = action?.label ?? (commit ? "Review commit" : "Review push")
+        return Button {
+            if let action { send(op, action.argument, label: action.label) }
+            else { send(commit ? .gitChanges : .gitSync) }
+        } label: {
+            Label(title, systemImage: commit ? "checkmark.circle" : "arrow.up.circle")
+                .frame(maxWidth: .infinity, minHeight: 34)
+        }
+    }
+
     private func gitControls(_ item: ProjectItem) -> some View {
         let report = gitReports[item.id]
         return VStack(alignment: .leading, spacing: 10) {
@@ -331,9 +426,25 @@ struct ProjectsPanel: View {
                 .font(.headline).lineLimit(2)
             Text(report?.summary ?? "Fetch checks the upstream branch without changing project files.")
                 .font(.subheadline).foregroundStyle(.secondary)
+            ViewThatFits(in: .horizontal) {
+                HStack {
+                    gitShortcut(.gitCommit, report: report)
+                    gitShortcut(.gitPush, report: report)
+                }.fixedSize(horizontal: true, vertical: false)
+                VStack {
+                    gitShortcut(.gitCommit, report: report)
+                    gitShortcut(.gitPush, report: report)
+                }
+            }.font(.subheadline).buttonStyle(.bordered).disabled(!allowed)
             HStack {
-                Button("Status") { send(.gitStatus) }
-                Button("Fetch") { send(.gitFetch) }
+                Menu("Git tools", systemImage: "ellipsis.circle") {
+                    Button("Status") { send(.gitStatus) }
+                    Button("Changes") { send(.gitChanges) }
+                    Button("Branches") { send(.gitBranches) }
+                    Button("Sync") { send(.gitSync) }
+                }.frame(minHeight: 44)
+                Spacer()
+                Button("Fetch") { send(.gitFetch) }.frame(minHeight: 44)
                 if let token = report?.pull {
                     Button("Pull") { confirmingPull = true }
                         .buttonStyle(.borderedProminent)
@@ -345,17 +456,28 @@ struct ProjectsPanel: View {
                             Text("This updates project files to the fetched commit. Local edits or a changed branch will block the update.")
                         }
                 }
-            }.buttonStyle(.bordered).disabled(!allowed)
+            }.font(.subheadline).disabled(!allowed)
+            if let report { gitDetails(report) }
         }.frame(maxWidth: .infinity, alignment: .leading).projectCard()
     }
 
     @ViewBuilder private func detail(_ item: ProjectItem) -> some View {
         let sessions = live(item)
         identity(item, compact: false)
+        if grant?.password == true && gitReports[item.id] == nil && !busy {
+            Button("Load project overview", systemImage: "arrow.clockwise") { send(.overview) }
+                .frame(minHeight: 44)
+        }
         shortcuts(item, quick: false)
         gitControls(item)
-        if !sessions.isEmpty {
+        HStack {
             Text("Active sessions").font(.title3.bold())
+            Spacer()
+            Button("Refresh", systemImage: "arrow.clockwise") { send(.sessions) }.disabled(!allowed)
+        }
+        if sessions.isEmpty {
+            Text("No shared sessions listed for this project.").font(.footnote).foregroundStyle(.secondary)
+        } else {
             ForEach(sessions) { visit in
                 Button {
                     if let terminal = visit.terminal(on: host.id, in: sources) { openSession(terminal) }
@@ -366,7 +488,8 @@ struct ProjectsPanel: View {
                             Spacer()
                             Image(systemName: "arrow.up.right")
                         }
-                        Text(visit.title).font(.title3.bold())
+                        Text((chats.scope == item.id ? chats.rows.first { $0.id == visit.chat }?.title : nil) ?? visit.terminal(on: host.id, in: sources)?.title ?? visit.title)
+                            .font(.title3.bold())
                         Text("› Open live session").font(.footnote.monospaced())
                     }
                     .padding().foregroundStyle(.white)
@@ -375,6 +498,11 @@ struct ProjectsPanel: View {
                                                startPoint: .bottomLeading, endPoint: .topTrailing),
                                 in: .rect(cornerRadius: 20))
                 }.buttonStyle(.plain).disabled(busy)
+                if !visit.shell {
+                    Button("Changes since launch", systemImage: "clock.arrow.circlepath") {
+                        send(.gitSession, visit.session)
+                    }.disabled(!allowed)
+                }
             }
         }
         HStack {
@@ -399,12 +527,25 @@ struct ProjectsPanel: View {
             Text("All").tag(false)
             Text("Running").tag(true)
         }.pickerStyle(.segmented)
-        let active = live(item)
         let rows = chats.rows.filter { row in
-            chats.scope == item.id && (!runningOnly || active.contains { $0.chat == row.id }) &&
-                (chatSearch.isEmpty || row.title.localizedCaseInsensitiveContains(chatSearch))
+            chats.scope == item.id && (chatSearch.isEmpty || row.title.localizedCaseInsensitiveContains(chatSearch))
         }
-        if !chats.loaded || chats.scope != item.id {
+        if runningOnly {
+            let active = live(item).filter { visit in
+                !visit.shell && (chatSearch.isEmpty || visit.title.localizedCaseInsensitiveContains(chatSearch)
+                    || rows.contains { $0.id == visit.chat })
+            }
+            Button("Refresh active sessions", systemImage: "arrow.clockwise") { send(.sessions) }.disabled(!allowed)
+            if active.isEmpty && !busy { Text("No matching live chats.").foregroundStyle(.secondary) }
+            ForEach(active) { visit in
+                Button {
+                    if let terminal = visit.terminal(on: host.id, in: sources) { openSession(terminal) }
+                } label: {
+                    Label(rows.first { $0.id == visit.chat }?.title ?? visit.title, systemImage: "terminal")
+                        .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+                }.disabled(busy)
+            }
+        } else if !chats.loaded || chats.scope != item.id {
             Button("Load chats") { send(.chats) }.disabled(!allowed)
         } else {
             if rows.isEmpty { Text("No matching chats.").foregroundStyle(.secondary) }

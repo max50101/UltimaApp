@@ -25,6 +25,7 @@ final class TerminalTests: XCTestCase {
         XCTAssertTrue(bell.waitForExistence(timeout: 12))
         bell.tap()
         XCTAssertTrue(app.switches["Watched commands"].waitForExistence(timeout: 5))
+        XCTAssertTrue(app.switches["Codex turn completed"].exists)
         XCTAssertTrue(app.switches["Inbox and file transfers"].exists)
         XCTAssertTrue(app.switches["Desktop online or offline"].exists)
         XCTAssertFalse(app.alerts.firstMatch.exists)
@@ -56,6 +57,31 @@ final class TerminalTests: XCTestCase {
         XCTAssertEqual(state.arrivals([second, first], device: phone), 0)
         XCTAssertEqual(state.arrivals([second], device: phone), 0)
         XCTAssertEqual(state.arrivals([first], device: UUID()), 0)
+    }
+
+    func testTurnSignalIgnoresSnapshotsProgressAndReplayedOutput() throws {
+        var screen = try TerminalScreen(cols: 80, rows: 24)
+        func apply(_ value: String, snapshot: Bool = false) throws {
+            let seq = screen.expected ?? 0
+            try screen.apply(Data(value.utf8), seq: seq, snapshot: snapshot)
+        }
+        let osc = "\u{1b}]9;"
+        try apply(osc + "old\u{7}" + osc + "partial", snapshot: true)
+        try apply("\u{7}\u{7}" + osc + "4;1;20\u{7}\u{1b}]0;title\u{7}")
+        XCTAssertEqual(screen.notificationCount, 0)
+        try apply("\u{1b}]9")
+        let seq = try XCTUnwrap(screen.expected)
+        let tail = ";private text\u{7}"
+        try apply(tail)
+        try screen.apply(Data(tail.utf8), seq: seq, snapshot: false)
+        XCTAssertEqual(screen.notificationCount, 1)
+        XCTAssertFalse(screen.transcript.contains("private text"))
+        try apply(osc + "next\u{1b}")
+        try apply("\\")
+        XCTAssertEqual(screen.notificationCount, 2)
+        try apply("\u{1b}", snapshot: true)
+        try apply("]9;replayed\u{7}")
+        XCTAssertEqual(screen.notificationCount, 0)
     }
 
     func testWatchedCommand() throws {
@@ -255,6 +281,70 @@ final class TerminalTests: XCTestCase {
         XCTAssertEqual(visit.terminal(on: host, in: [terminal]), terminal)
         XCTAssertNil(visit.terminal(on: UUID(), in: [terminal]))
         XCTAssertNil(visit.terminal(on: host, in: []))
+    }
+
+    func testProjectOverviewIsScopedAndHandlesUnavailableChats() throws {
+        let host = UUID(), project = UUID().wireID, session = UUID().wireID, chat = UUID().wireID
+        let terminal = SharedTerminal(sourceDeviceId: host.wireID, sessionId: session,
+                                      sourceName: "Desktop", title: "Work", cols: 80, rows: 24)
+        func read(_ lines: [String]) throws -> ProjectOverview {
+            try ProjectOverview(lines, project: project, on: host, sources: [terminal], previous: [])
+        }
+        let status = "\(project)\tmain\t- Clean"
+        let marker = "\(ProjectQuery.root)\tCHATS\t"
+        let result = try read(["more", status, "\(session)\tCodex\t\(chat)", "\(UUID().wireID)\tShell\tshell",
+                               marker + "available", "\(chat)\tLatest\t123"])
+        XCTAssertEqual(result.git.summary, "Clean")
+        XCTAssertEqual(result.visits.map(\.session), [session])
+        XCTAssertTrue(result.chats.more)
+        XCTAssertEqual(result.chats.rows.first?.id, chat)
+        XCTAssertFalse(try read(["done", status, marker + "unavailable"]).chats.loaded)
+        XCTAssertThrowsError(try read(["done", "\(UUID().wireID)\tmain\t- Clean", marker + "available"]))
+        XCTAssertThrowsError(try read(["done", status, marker + "unavailable", "\(chat)\tLatest\t123"]))
+        XCTAssertThrowsError(try read(["done", status, marker + "available", "\(session)\tShell\tshell"]))
+        XCTAssertThrowsError(try ProjectQuery(.overview, project, argument: "other").encode(password: ""))
+    }
+
+    func testOnlySharedProjectSessionsCanBeOpened() throws {
+        let host = UUID(), project = UUID().wireID, session = UUID().wireID, chat = UUID().wireID
+        let terminal = SharedTerminal(sourceDeviceId: host.wireID, sessionId: session,
+                                      sourceName: "Desktop", title: "Work", cols: 80, rows: 24)
+        let result = ["done", "\(session)\tTerminal 2\t\(chat)", "\(UUID().wireID)\tHidden\tnew"]
+        let visits = try ProjectVisit.refreshed(result, project: project, on: host, sources: [terminal], previous: [])
+        XCTAssertEqual(visits.count, 1)
+        XCTAssertEqual(visits.first?.chat, chat)
+        XCTAssertTrue(try ProjectVisit.refreshed(result, project: project, on: UUID(), sources: [terminal], previous: []).isEmpty)
+        let changes = ProjectQuery(.gitSession, project, argument: session)
+        XCTAssertEqual(try changes.encode(password: "p"), "project\n\(project)\nGIT_SESSION\t\(session)\np")
+        XCTAssertThrowsError(try ProjectQuery(.gitSession, project, argument: "other").encode(password: ""))
+        let patch = Data("Working tree  song.txt".utf8).base64EncodedString()
+        let rows = ["done", "\(project)\tChanges since launch\t- 1 path", "\(project)\tPATCH\t\(patch)"]
+        XCTAssertEqual(try ProjectGitReport(rows, for: changes).patch, "Working tree  song.txt")
+    }
+
+    func testGitActionsAndLinkedProjectHistory() throws {
+        let project = UUID().wireID
+        let token = UUID().wireID
+        let detail = "\(project)\tmain\t- 1 staged"
+        let files = try ProjectGitReport(["done", detail, "\(token)\tGIT_COMMIT\tCommit staged changes"],
+                                         for: ProjectQuery(.gitChanges, project))
+        XCTAssertEqual(files.actions.first?.op, .gitCommit)
+        XCTAssertEqual(files.actions.first?.argument, token)
+        let commit = ProjectQuery(.gitCommit, project, argument: token + " Fix playback")
+        XCTAssertEqual(try commit.encode(password: "p"), "project\n\(project)\nGIT_COMMIT\t\(token) Fix playback\np")
+        XCTAssertThrowsError(try ProjectQuery(.gitSwitch, project, argument: "main").encode(password: ""))
+        XCTAssertThrowsError(try ProjectQuery(.gitCreate, project, argument: token + " --force").encode(password: ""))
+        let patch = Data("+music\n".utf8).base64EncodedString()
+        let diff = try ProjectGitReport(["done", detail, "\(project)\tPATCH\t\(patch)"],
+                                        for: ProjectQuery(.gitDiff, project, argument: token))
+        XCTAssertEqual(diff.patch, "+music\n")
+        let repository = String(repeating: "a", count: 64)
+        let old = String(repeating: "b", count: 40)
+        let new = String(repeating: "c", count: 40)
+        let sync = ProjectQuery(.gitSync, project)
+        let pc = try ProjectGitReport(["done", detail, "\(project)\tLINK\t\(repository) \(new) \(old)"], for: sync)
+        let mac = try ProjectGitReport(["done", detail, "\(project)\tLINK\t\(repository) \(old)"], for: sync)
+        XCTAssertEqual(try XCTUnwrap(mac.link).comparison(XCTUnwrap(pc.link)), "Other computer is ahead")
     }
 
     func testGitPreviewIsScopedToTheFetchedProject() throws {

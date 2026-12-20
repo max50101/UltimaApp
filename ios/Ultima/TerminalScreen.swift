@@ -25,6 +25,10 @@ struct TerminalScreen {
     private var foreground: Int?
     private var escape = ""
     private var ignoring = false
+    // Recognize an OSC 9 signal without storing or forwarding its payload.
+    private enum NotificationPrefix { case command, separator, body, digit, message }
+    private var notificationPrefix: NotificationPrefix?
+    private(set) var notificationCount = 0
     private var pending = Data()
     private(set) var expected: Int64?
     private var continuations: Set<Int> = []
@@ -80,6 +84,11 @@ struct TerminalScreen {
         let text = String(decoding: pending.prefix(split), as: UTF8.self)
         pending = Data(pending.suffix(pending.count - split))
         for scalar in text.unicodeScalars { consume(scalar) }
+        if snapshot {
+            // Neither old messages nor a partial notification may alert on attach or resize.
+            notificationCount = 0
+            notificationPrefix = nil
+        }
     }
 
     private mutating func advance(wrapped: Bool = false) {
@@ -103,14 +112,31 @@ struct TerminalScreen {
 
     private mutating func consume(_ s: Unicode.Scalar) {
         if ignoring {
-            if s.value == 7 || (escape == "\u{1b}" && s == "\\") { ignoring = false }
+            if s.value == 7 || (escape == "\u{1b}" && s == "\\") {
+                if notificationPrefix == .message || notificationPrefix == .digit { notificationCount += 1 }
+                notificationPrefix = nil
+                ignoring = false
+            } else if let prefix = notificationPrefix, s.value != 27 {
+                switch prefix {
+                case .command: notificationPrefix = s == "9" ? .separator : nil
+                case .separator: notificationPrefix = s == ";" ? .body : nil
+                case .body: notificationPrefix = (48...57).contains(s.value) ? .digit : .message
+                case .digit: notificationPrefix = s == ";" ? nil : .message // Exclude OSC 9;4 progress updates.
+                case .message: break
+                }
+            }
             escape = s.value == 27 ? "\u{1b}" : ""
             return
         }
-        if s.value == 27 { escape = "\u{1b}"; return }
+        if s.value == 27 {
+            escape = "\u{1b}"
+            notificationPrefix = .command
+            return
+        }
         if !escape.isEmpty {
             if escape.count == 1 {
                 escape = ""
+                if s != "]" { notificationPrefix = nil }
                 switch s {
                 case "[": escape = "\u{1b}["
                 case "]", "P", "_", "^", "X": ignoring = true

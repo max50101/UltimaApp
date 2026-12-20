@@ -4,6 +4,8 @@ import app.ultima.domain.*
 import app.ultima.protocol.*
 import app.ultima.protocol.TerminalFrame.*
 import app.ultima.server.*
+import io.ktor.server.application.createApplicationPlugin
+import io.ktor.server.application.install
 import io.ktor.server.engine.*
 import io.ktor.server.netty.*
 import java.io.ByteArrayOutputStream
@@ -560,9 +562,19 @@ class TerminalSharingTest {
                         val base = Host()
                         val launches = AtomicInteger()
                         val project = ProjectRow(UUID.randomUUID().toString(), "Private project", "main")
+                        val sessionId = UUID.randomUUID().toString()
+                        val hiddenId = UUID.randomUUID().toString()
                         val host = object : TerminalHost by base {
                             override suspend fun projects(request: ProjectRequest, remote: Boolean, allowed: suspend () -> Boolean): ProjectPage {
-                                check(remote && request == ProjectRequest(ProjectOp.LIST))
+                                check(remote && allowed())
+                                if (request.op == ProjectOp.SESSIONS) {
+                                    return ProjectPage(listOf(ProjectRow(sessionId, "Shared", "new"), ProjectRow(hiddenId, "Hidden", "new")))
+                                }
+                                if (request.op == ProjectOp.GIT_STATUS) return ProjectGitReport("main", "Clean").page(project.id)
+                                if (request.op == ProjectOp.CHATS) return ProjectPage(List(5) {
+                                    ProjectRow(UUID.randomUUID().toString(), "長".repeat(80), "100")
+                                })
+                                check(request == ProjectRequest(ProjectOp.LIST))
                                 return ProjectPage(listOf(project))
                             }
                             override suspend fun startProject(request: ProjectRequest, allowed: () -> Boolean): ProjectSession {
@@ -571,7 +583,7 @@ class TerminalSharingTest {
                                 return ProjectSession(start())
                             }
                             override suspend fun start(): String {
-                                val id = "remote-" + launches.incrementAndGet()
+                                val id = if (launches.incrementAndGet() == 1) "remote-1" else sessionId
                                 base.session = TerminalSession(id, "private shell title", 80, 24, true, "Terminal 2")
                                 return id
                             }
@@ -609,9 +621,24 @@ class TerminalSharingTest {
                             assertEquals(1, launches.get())
                             delay(5_200)
                             val opened = viewer.startProject(source.deviceId, secret, ProjectRequest(ProjectOp.SHELL, project.id))
-                            assertEquals("remote-2", opened.id)
+                            assertEquals(sessionId, opened.id)
                             assertEquals(listOf(laptop.deviceId), sender.status.value.shares.getValue(opened.id).recipients)
                             assertTrue(opened.input)
+                            delay(5_200)
+                            val sessions = viewer.projects(source.deviceId, secret, ProjectRequest(ProjectOp.SESSIONS, project.id))
+                            assertEquals(listOf(sessionId), sessions.rows.map { it.id })
+                            delay(5_200)
+                            val overview = viewer.projects(source.deviceId, secret, ProjectRequest(ProjectOp.OVERVIEW, project.id))
+                            assertEquals(ProjectRow(project.id, "main", "- Clean"), overview.rows.first())
+                            assertEquals(ProjectRow(sessionId, "Codex", "new"), overview.rows[1])
+                            assertEquals(ProjectRow(ProjectRequest.ROOT, "CHATS", "available"), overview.rows[2])
+                            assertTrue(overview.rows.none { it.id == hiddenId })
+                            assertTrue(overview.more && overview.rows.size == 6)
+                            delay(5_200)
+                            val denied = assertFailsWith<SyncFailure> {
+                                viewer.projects(source.deviceId, secret, ProjectRequest(ProjectOp.GIT_SESSION, project.id, hiddenId))
+                            }
+                            assertContains(denied.message.orEmpty(), "refused")
                             // Keep the cryptographic session alive but remove the local device record.
                             app.ultima.data.db.UltimaDatabase(first.driver).inboxQueries.clearDevices(source.accountId)
                             until("device removed") { sender.status.value.devices.isEmpty() }
@@ -1222,7 +1249,13 @@ class TerminalSharingTest {
         val schema = "terminal_" + UUID.randomUUID().toString().replace("-", "")
         Flyway.configure().dataSource(url, user, password).schemas(schema).defaultSchema(schema).load().migrate()
         val store = PgStore(url + (if ('?' in url) "&" else "?") + "currentSchema=$schema", user, password)
-        val server = embeddedServer(Netty, port = 0, host = "127.0.0.1") { foundation(store) }.start()
+        val server = embeddedServer(Netty, port = 0, host = "127.0.0.1") {
+            // Simulate an earlier request resolving the name on the same connection.
+            install(createApplicationPlugin("ResolveHostForTest") {
+                onCall { call -> call.request.local.remoteHost }
+            })
+            foundation(store)
+        }.start()
         try {
             val connection =
                 ServerConnection("http://127.0.0.1:${server.engine.resolvedConnectors().first().port}", allowLoopbackHttp = true)
@@ -1271,7 +1304,7 @@ class TerminalSharingTest {
                         val watching = launch(Dispatchers.IO) { io.output.collect {} }
                         until("watching") { source.status.value.shares.getValue("t1").viewers == 1 }
                         assertEquals(laptop, connections.active.value.single().deviceId)
-                        assertNotNull(connections.active.value.single().address)
+                        assertEquals("127.0.0.1", connections.active.value.single().address)
                         io.input("rm -rf /\n".toByteArray())
                         delay(300)
                         assertEquals("", host.received)

@@ -13,7 +13,7 @@ class DesktopProjects(
     private val home: Path = Path.of(System.getProperty("user.home")),
     private val codex: CodexChats = CodexChats(),
 ) {
-    private val git = ProjectGit()
+    internal val git = ProjectGit()
     private val index = workspace.resolve("projects.json")
     private val entries by lazy {
         if (Files.notExists(index)) linkedMapOf() else
@@ -76,7 +76,7 @@ class DesktopProjects(
         return row(id, path)
     }
 
-    @Synchronized private fun resolve(id: String): Path {
+    @Synchronized internal fun resolve(id: String): Path {
         val path = entries[id] ?: throw SyncFailure("Project unavailable. Refresh Projects.")
         if (!Files.isDirectory(path) || path.toRealPath() != path) throw SyncFailure("Project folder moved or missing.")
         return path
@@ -114,7 +114,13 @@ class DesktopProjects(
             else -> codex.list(path, 10016, request.argument).find { it.id == request.argument }?.id
                 ?: throw SyncFailure("Chat unavailable in this project.")
         }
-        val args = listOf(executable) + (if (chat == null) emptyList() else listOf("resume", chat))
+        // Scope the TUI signal to this process. Leave config.toml and external notify hooks alone.
+        val args = listOf(
+            executable,
+            "-c", """tui.notifications=["agent-turn-complete"]""",
+            "-c", "tui.notification_method=\"osc9\"",
+            "-c", "tui.notification_condition=\"always\"",
+        ) + (if (chat == null) emptyList() else listOf("resume", chat))
         Launch(resolve(request.id), args, chat)
     }
 }

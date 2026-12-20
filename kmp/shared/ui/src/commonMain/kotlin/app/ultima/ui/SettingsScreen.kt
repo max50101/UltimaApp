@@ -450,7 +450,7 @@ private fun TerminalPermissions(terminals: TerminalsState, onTerminals: (Termina
             {
                 SettingsRow(
                     "Let my devices start terminals on this computer",
-                    "Confirmed devices can run commands, list registered projects and Codex chat titles, create or import folders in ~/Projects and launch Codex. They can check Git status, fetch and fast-forward clean projects, and rename or end terminals they control. Requires both switches above.",
+                    "Confirmed devices can run commands, list registered projects and Codex chat titles, create or import folders in ~/Projects and launch Codex. They can view file diffs, stage files, commit, push, manage branches, fetch and fast-forward projects, and rename or end terminals they control. Requires both switches above.",
                     lead = { SettingsTile(WorkspaceDestination.TERMINALS, Color(0xFF71829D)) },
                 ) {
                     Switch(

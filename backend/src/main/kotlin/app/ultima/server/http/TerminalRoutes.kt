@@ -5,10 +5,14 @@ import app.ultima.server.ApiFailure
 import app.ultima.server.Principal
 import app.ultima.server.TerminalRelay
 import io.ktor.http.HttpStatusCode
+import io.ktor.server.application.ApplicationCall
 import io.ktor.server.application.createRouteScopedPlugin
 import io.ktor.server.application.install
+import io.ktor.server.netty.NettyApplicationCall
 import io.ktor.server.response.respond
 import io.ktor.server.routing.Route
+import io.ktor.server.routing.RoutingCall
+import io.ktor.server.routing.RoutingPipelineCall
 import io.ktor.server.routing.route
 import io.ktor.server.websocket.webSocket
 import io.ktor.util.AttributeKey
@@ -16,6 +20,7 @@ import io.ktor.websocket.CloseReason
 import io.ktor.websocket.Frame
 import io.ktor.websocket.close
 import io.ktor.websocket.readText
+import java.net.InetSocketAddress
 import kotlin.time.Duration.Companion.seconds
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
@@ -24,6 +29,18 @@ import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.SerializationException
 
 private val terminalPrincipal = AttributeKey<Principal>("terminal-principal")
+
+// Netty's remoteAddress uses getHostString(), which can become a hostname after an
+// earlier reverse lookup on a reused connection. Only report the actual peer IP.
+private fun ApplicationCall.peerAddress(): String {
+    val engine = when (this) {
+        is RoutingCall -> pipelineCall.engineCall
+        is RoutingPipelineCall -> engineCall
+        else -> this
+    }
+    val peer = (engine as? NettyApplicationCall)?.context?.channel()?.remoteAddress()
+    return (peer as? InetSocketAddress)?.address?.hostAddress ?: request.local.remoteAddress
+}
 
 /**
  * Terminal stream (ADR-026). The device credential is checked before the upgrade, so an
@@ -66,7 +83,7 @@ internal fun Route.terminalRoutes(context: RequestContext, relay: TerminalRelay)
                 return@webSocket refuse("unsupported_protocol")
             val connection =
                 try {
-                    relay.connect(call.attributes[terminalPrincipal], protocol, call.request.local.remoteAddress)
+                    relay.connect(call.attributes[terminalPrincipal], protocol, call.peerAddress())
                 } catch (_: ApiFailure) {
                     return@webSocket refuse("forbidden")
                 }

@@ -4,6 +4,8 @@ import app.ultima.domain.ProjectRequest
 import app.ultima.domain.ProjectOp
 import app.ultima.domain.ProjectPage
 import app.ultima.domain.ProjectGitReport
+import app.ultima.domain.ProjectLink
+import app.ultima.domain.KeyTrust
 import app.ultima.domain.TerminalFolder
 import app.ultima.domain.TerminalCommands
 import app.ultima.domain.ApplicationWindows
@@ -166,6 +168,8 @@ data class TerminalsState(
     val connectionWarning: String? = null,
     val disconnectNotice: String? = null,
     val projectsOpen: Boolean = false,
+    val projectSessions: Map<Pair<String?, String>, ProjectPage> = emptyMap(),
+    val gitLinks: Map<Pair<String?, String>, ProjectLink> = emptyMap(),
     val gitReports: Map<Pair<String?, String>, ProjectGitReport> = emptyMap(),
     val projects: Map<String?, ProjectPage> = emptyMap(),
     val chats: Map<Pair<String?, String>, ProjectPage> = emptyMap(),
@@ -750,7 +754,11 @@ class TerminalsPresenter(
         val device = intent.device
         if (!request.valid()) throw SyncFailure("Check the project name or folder.")
         val key = device to request.id
-        if (request.op.git) mutable.update { it.copy(gitReports = it.gitReports - key) }
+        if (request.op.git) mutable.update {
+            val invalidate = request.op in setOf(ProjectOp.GIT_SYNC, ProjectOp.GIT_COMMIT, ProjectOp.GIT_SWITCH,
+                ProjectOp.GIT_CREATE, ProjectOp.GIT_PULL)
+            it.copy(gitReports = it.gitReports - key, gitLinks = if (invalidate) it.gitLinks - key else it.gitLinks)
+        }
         val relay = if (device != null) {
             lastProjectRequest?.let {
                 val wait = 5200 - it.elapsedNow().inWholeMilliseconds
@@ -766,11 +774,11 @@ class TerminalsPresenter(
             if (request.launch) {
                 if (device != null) {
                     val opened = checkNotNull(relay).startProject(device, intent.password, request)
-                    mutable.update { it.copy(viewing = opened, pane = it.pane.copy(tiled = false), projectsOpen = false, chats = emptyMap(), gitReports = emptyMap()) }
+                    mutable.update { it.copy(viewing = opened, pane = it.pane.copy(tiled = false), projectsOpen = false, chats = emptyMap(), gitReports = emptyMap(), projectSessions = emptyMap()) }
                 } else {
                     val opened = host.startProject(request)
                     mutable.update { it.copy(selected = opened.id, viewing = null, pane = it.pane.copy(tiled = false),
-                        projectsOpen = false, chats = emptyMap(), gitReports = emptyMap()) }
+                        projectsOpen = false, chats = emptyMap(), gitReports = emptyMap(), projectSessions = emptyMap()) }
                     if (!opened.reused) shareNew(opened.id)
                 }
                 return
@@ -789,7 +797,11 @@ class TerminalsPresenter(
             }
             mutable.update { state ->
                 if (request.op.git) {
-                    state.copy(gitReports = state.gitReports + (key to ProjectGitReport.read(page, request)))
+                    val report = ProjectGitReport.read(page, request)
+                    state.copy(gitReports = state.gitReports + (key to report),
+                        gitLinks = report.link?.let { state.gitLinks + (key to it) } ?: state.gitLinks)
+                } else if (request.op == ProjectOp.SESSIONS) {
+                    state.copy(projectSessions = state.projectSessions + (key to page))
                 } else if (request.op == ProjectOp.CHATS) {
                     state.copy(chats = state.chats + (key to merged(state.chats[key])))
                 } else state.copy(projects = state.projects + (device to merged(state.projects[device])))
@@ -1053,7 +1065,7 @@ class TerminalsPresenter(
             mutable.update { it.copy(busy = true, error = null, projectsOpen = it.projectsOpen || intent is TerminalsIntent.Project) }
             try {
                 when (intent) {
-                    TerminalsIntent.CloseProjects -> mutable.update { it.copy(projectsOpen = false, chats = emptyMap(), gitReports = emptyMap()) }
+                    TerminalsIntent.CloseProjects -> mutable.update { it.copy(projectsOpen = false, chats = emptyMap(), gitReports = emptyMap(), projectSessions = emptyMap()) }
                     is TerminalsIntent.Project -> project(intent)
                     TerminalsIntent.DisconnectAll -> disconnectAll()
                     is TerminalsIntent.StartRemote -> {
@@ -1226,6 +1238,10 @@ class TerminalsPresenter(
             state.copy(
                 sessions = sessions,
                 sharing = shared,
+                gitLinks = state.gitLinks.filterKeys { (device, _) ->
+                    device == null || shared.devices.any { it.id == device && !it.revoked &&
+                        (it.trust == KeyTrust.CONFIRMED || it.trust == KeyTrust.VOUCHED) }
+                },
                 pane = if (state.pane.catalog?.hostId?.let { it !in shared.emulatorHosts } == true)
                     state.pane.copy(catalog = null) else state.pane,
                 preferences = if (shared.startLocked || shared.startUnavailable) state.preferences.copy(startNew = false) else state.preferences,

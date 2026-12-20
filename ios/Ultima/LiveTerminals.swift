@@ -59,6 +59,7 @@ struct LiveTerminals: View {
     @State private var screen: TerminalScreen?
     @State private var stream: TerminalStream?
     @State private var watched: WatchedCommand?
+    @State private var showingAlerts = false
     @State private var inputEpoch: UUID?
     @State private var failure: String?
     @State private var reconnecting = false
@@ -66,6 +67,7 @@ struct LiveTerminals: View {
     @State private var attempt = UUID()
     @State private var starter: TerminalStartGrant?
     @State private var showStart = false
+    @State private var selectedProject: ProjectItem?
     @State private var projectPage: ProjectResults = .init()
     @State private var chatPage: ProjectResults = .init()
     @State private var gitReports: [String: ProjectGitReport] = [:]
@@ -165,12 +167,16 @@ struct LiveTerminals: View {
                     }
                 } else if let sources, selected == nil {
                     if projects, let computer {
-                        ProjectsPanel(host: computer, grant: starter, projects: projectPage, chats: chatPage,
+                        ProjectsPanel(host: computer, selected: $selectedProject, grant: starter,
+                                      projects: projectPage, chats: chatPage,
                                       gitReports: gitReports, sources: sources,
                                       busy: startTask != nil, message: startMessage) { query, secret in
                             guard let starter else { return }
-                            if query.git { gitReports[query.id] = nil }
-                            if query.op == .chats && query.argument.isEmpty { chatPage = .init() }
+                            if query.git || query.op == .overview { gitReports[query.id] = nil }
+                            if [.gitSync, .gitCommit, .gitCreate, .gitSwitch, .gitPull].contains(query.op) {
+                                workspace.gitLinks[computer.id]?[query.id] = nil
+                            }
+                            if query.op == .overview || (query.op == .chats && query.argument.isEmpty) { chatPage = .init() }
                             password = secret
                             startTerminal(starter, action: .project(query))
                         } openSession: { terminal in
@@ -207,6 +213,7 @@ struct LiveTerminals: View {
             .toolbar(fullScreen || keyboardOpen || appTyping ? .hidden : .automatic, for: .navigationBar)
             .onChange(of: controls?.failed) { if controls?.failed == true { appTyping = false } }
             .onChange(of: inputEpoch) { keyboardOpen = false; browsingFiles = false }
+            .sheet(isPresented: $showingAlerts) { NotificationPreferencesView() }
             .sheet(isPresented: $browsingFiles) {
                 if let stream, let inputEpoch, let computer, case .connected(let directory) = workspace.status,
                    directory.verifiedIDs.contains(computer.id) {
@@ -308,6 +315,13 @@ struct LiveTerminals: View {
         }
     }
 
+    private func isProjectCodex(_ terminal: SharedTerminal) -> Bool {
+        guard let host = UUID(uuidString: terminal.sourceDeviceId) else { return false }
+        return workspace.projectVisits[host]?.contains {
+            !$0.shell && $0.session == terminal.sessionId
+        } == true
+    }
+
     private func sessionMenu(_ terminal: SharedTerminal) -> some View {
         Menu {
             Section("Switch terminal") {
@@ -320,6 +334,9 @@ struct LiveTerminals: View {
                     }
                     .disabled(item.id == terminal.id)
                 }
+            }
+            if isProjectCodex(terminal) {
+                Button("Codex notifications", systemImage: "bell") { showingAlerts = true }
             }
             if inputEpoch != nil, computer != nil, frozen == nil {
                 Button("Desktop files", systemImage: "folder") { browsingFiles = true }
@@ -455,8 +472,27 @@ struct LiveTerminals: View {
                 guard !Task.isCancelled, starter == grant else { return }
                 workspace.nextProjectRequest = ContinuousClock.now.advanced(by: .milliseconds(5200))
                 if case .project(let query) = action, !query.launch {
-                    if query.git {
-                        gitReports[query.id] = try ProjectGitReport(result, for: query)
+                    if query.op == .overview {
+                        guard let computer else { throw StartError.invalid }
+                        let overview = try ProjectOverview(result, project: query.id, on: computer.id,
+                            sources: sources ?? [], previous: workspace.projectVisits[computer.id] ?? [])
+                        gitReports[query.id] = overview.git
+                        workspace.projectVisits[computer.id] = overview.visits
+                        chatPage = overview.chats
+                        if !chatPage.loaded { startMessage = "Chats unavailable. Check Codex on the computer." }
+                    } else if query.git {
+                        let report = try ProjectGitReport(result, for: query)
+                        gitReports[query.id] = report
+                        if let computer, let link = report.link {
+                            workspace.gitLinks[computer.id, default: [:]][query.id] = link
+                        }
+                    } else if query.op == .sessions, let computer {
+                        let visits = try ProjectVisit.refreshed(result, project: query.id, on: computer.id,
+                            sources: sources ?? [], previous: workspace.projectVisits[computer.id] ?? [])
+                        workspace.projectVisits[computer.id] = visits
+                        if !visits.contains(where: { $0.project == query.id && $0.terminal(on: computer.id, in: sources ?? []) != nil }) {
+                            startMessage = "No active sessions are shared for this project."
+                        }
                     } else if query.op == .chats {
                         try chatPage.apply(result, query)
                     } else if let computer {
@@ -491,6 +527,14 @@ struct LiveTerminals: View {
                 startMessage = "Terminal started. Open it when it appears in the list."
             } catch {
                 guard !Task.isCancelled, starter == grant else { return }
+                if case .project(let query) = action, query.op == .overview {
+                    switch error {
+                    case StartError.denied: startMessage = "Project access refused. Check the password and desktop settings."
+                    case StartError.busy: startMessage = "The computer is busy. Try again shortly."
+                    default: startMessage = "Overview unavailable. Update Ultima on the computer or load each section separately."
+                    }
+                    return
+                }
                 if case .project(let query) = action, query.git {
                     switch error {
                     case StartError.denied: startMessage = "Git access refused. Check the password and desktop settings."
@@ -812,6 +856,11 @@ struct LiveTerminals: View {
                             let item = activeTerminal ?? terminal
                             workspace.history.viewed(item, verifiedID: computer?.id)
                             workspace.remember(.terminal(item), computer: computer?.id)
+                        }
+                        if value.notificationCount > (screen?.notificationCount ?? 0),
+                           phase == .active, UltimaAlerts.shared.codexTurns,
+                           let terminal = activeTerminal, isProjectCodex(terminal) {
+                            UltimaAlerts.shared.post("Codex finished a turn.")
                         }
                         if let success = watched?.result(in: value.recentLines) {
                             watched = nil

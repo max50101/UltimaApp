@@ -333,6 +333,38 @@ class DesktopTerminalSharing(
         }
     }
 
+    // One authenticated read, with the same recipient checks as SESSIONS. Pack active sessions
+    // before chat previews so a long title cannot hide a shared terminal.
+    private suspend fun projectOverview(
+        id: String, allowed: suspend () -> Boolean, visible: suspend (String) -> Boolean,
+    ): ProjectPage {
+        suspend fun read(op: ProjectOp): ProjectPage {
+            if (!allowed()) throw SyncFailure("Project access changed.")
+            return host.projects(ProjectRequest(op, id), remote = true, allowed = allowed)
+        }
+        val git = read(ProjectOp.GIT_STATUS).rows.single()
+        val chats = try {
+            read(ProjectOp.CHATS)
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            null // A missing Codex CLI must not prevent opening a terminal or reviewing Git.
+        }
+        val rows = mutableListOf(git)
+        for (session in read(ProjectOp.SESSIONS).rows) {
+            if (visible(session.id)) rows += session.copy(name = if (session.detail == "shell") "Shell" else "Codex")
+        }
+        rows += ProjectRow(ProjectRequest.ROOT, "CHATS", if (chats == null) "unavailable" else "available")
+        if (chats == null) return ProjectPage(rows)
+        var count = 0
+        for (chat in chats.rows.take(3)) {
+            if (ProjectPage(rows + chat).encode().encodeToByteArray().size > 1480) break
+            rows += chat
+            count++
+        }
+        return ProjectPage(rows, chats.more || count < chats.rows.size)
+    }
+
     private suspend fun receiveStart(channel: SecureStarts, frame: StartExchange, identity: StreamIdentity) {
         val access = startAccess ?: return
         startGate.withLock {
@@ -350,13 +382,25 @@ class DesktopTerminalSharing(
                     else if (edit == null) startHere(viewer, identity, ::current)
                     else if (edit.project != null) {
                         val project = edit.project
+                        suspend fun visible(session: String) = gate.withLock {
+                            shares[session]?.recipients?.contains(viewer) == true &&
+                                host.sessions.value.any { it.id == session && it.running }
+                        }
                         suspend fun permitted() = current() && identity.active() && viewer in identity.peers &&
-                            gate.withLock { streamIdentity === identity && devices.any { it.id == viewer && !it.revoked } }
+                            gate.withLock { streamIdentity === identity && devices.any { it.id == viewer && !it.revoked } } &&
+                            (project.op != ProjectOp.GIT_SESSION || visible(project.argument.substringBefore(':')))
                         if (!permitted()) "not_allowed"
                         else if (project.launch) startHere(viewer, identity, ::current, project)
                         else {
-                            val page = host.projects(project, remote = true) { permitted() }
-                            if (permitted()) "page/" + page.encode() else "not_allowed"
+                            val result = when (project.op) {
+                                ProjectOp.OVERVIEW -> projectOverview(project.id, ::permitted, ::visible)
+                                ProjectOp.SESSIONS -> {
+                                    val page = host.projects(project, remote = true) { permitted() }
+                                    page.copy(rows = page.rows.filter { visible(it.id) })
+                                }
+                                else -> host.projects(project, remote = true) { permitted() }
+                            }
+                            if (permitted()) "page/" + result.encode() else "not_allowed"
                         }
                     }
                     else gate.withLock editLock@{

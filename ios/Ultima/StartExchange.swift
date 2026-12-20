@@ -12,8 +12,15 @@ extension SharedApp {
 struct ProjectQuery: Equatable {
     enum Operation: String {
         case list = "LIST", create = "CREATE", register = "IMPORT", chats = "CHATS"
+        case overview = "OVERVIEW", sessions = "SESSIONS", gitSession = "GIT_SESSION"
         case shell = "SHELL", new = "NEW", latest = "LATEST", resume = "RESUME"
         case gitStatus = "GIT_STATUS", gitFetch = "GIT_FETCH", gitPull = "GIT_PULL"
+        case gitChanges = "GIT_CHANGES", gitDiff = "GIT_DIFF", gitStage = "GIT_STAGE", gitUnstage = "GIT_UNSTAGE"
+        case gitCommit = "GIT_COMMIT", gitBranches = "GIT_BRANCHES", gitCreate = "GIT_CREATE"
+        case gitSwitch = "GIT_SWITCH", gitSync = "GIT_SYNC", gitPush = "GIT_PUSH"
+
+        var needsText: Bool { self == .gitCommit || self == .gitCreate }
+        var needsConfirmation: Bool { needsText || self == .gitSwitch || self == .gitPush }
     }
     static let root = "00000000-0000-0000-0000-000000000000"
     let op: Operation
@@ -26,7 +33,7 @@ struct ProjectQuery: Equatable {
         self.argument = argument
     }
 
-    var git: Bool { [.gitStatus, .gitFetch, .gitPull].contains(op) }
+    var git: Bool { op.rawValue.hasPrefix("GIT_") }
     var launch: Bool { [.shell, .new, .latest, .resume].contains(op) }
 
     func encode(password: String) throws -> String {
@@ -37,9 +44,21 @@ struct ProjectQuery: Equatable {
         switch op {
         case .register, .create:
             guard !argument.isEmpty, !argument.hasPrefix("."), !argument.contains("/") else { throw StartError.invalid }
-        case .resume, .gitPull:
-            guard (op != .gitPull || argument != Self.root), UUID(uuidString: argument)?.wireID == argument else { throw StartError.invalid }
-        case .list, .chats:
+        case .resume, .gitPull, .gitDiff, .gitStage, .gitUnstage, .gitSwitch, .gitPush:
+            guard (op == .resume || argument != Self.root), UUID(uuidString: argument)?.wireID == argument else { throw StartError.invalid }
+        case .gitSession:
+            let parts = argument.components(separatedBy: ":")
+            guard parts.count <= 2, parts[0] != Self.root, UUID(uuidString: parts[0])?.wireID == parts[0],
+                  parts.count == 1 || (1...10000).contains(Int(parts[1]) ?? -1) else { throw StartError.invalid }
+        case .gitCommit, .gitCreate:
+            let fields = argument.split(separator: " ", maxSplits: 1, omittingEmptySubsequences: false)
+            guard fields.count == 2, fields[0] != Self.root, UUID(uuidString: String(fields[0]))?.wireID == String(fields[0]),
+                  !fields[1].trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+                  fields[1].utf8.count <= 300 else { throw StartError.invalid }
+            if op == .gitCreate && String(fields[1]).range(of: "^[a-zA-Z0-9][a-zA-Z0-9._/-]{0,119}$", options: .regularExpression) == nil {
+                throw StartError.invalid
+            }
+        case .list, .chats, .gitBranches, .gitChanges:
             guard argument.isEmpty || (0...10000).contains(Int(argument) ?? -1) else { throw StartError.invalid }
         default: guard argument.isEmpty else { throw StartError.invalid }
         }
@@ -62,13 +81,38 @@ struct ProjectItem: Identifiable, Equatable {
     }
 }
 
+struct ProjectLink {
+    let repository: String
+    let branch: String
+    let history: [String]
+
+    func comparison(_ other: ProjectLink) -> String {
+        if repository != other.repository { return "Different repositories" }
+        if history.first == other.history.first { return "Same commit" }
+        if other.history.contains(history[0]) { return "Other computer is ahead" }
+        if history.contains(other.history[0]) { return "This computer is ahead" }
+        if !Set(history).isDisjoint(with: other.history) { return "Histories diverged" }
+        return "Different commits · fetch to check ancestry"
+    }
+}
+
+struct ProjectGitAction: Identifiable {
+    let id: String
+    let op: ProjectQuery.Operation
+    let label: String
+    let argument: String
+}
+
 struct ProjectGitReport {
     let title: String
     let summary: String
     let pull: String?
+    private(set) var actions: [ProjectGitAction] = []
+    private(set) var patch: String?
+    private(set) var link: ProjectLink?
 
     init(_ lines: [String], for query: ProjectQuery) throws {
-        guard query.git, lines.count == 2, lines[0] == "done" else { throw StartError.invalid }
+        guard query.git, lines.count >= 2, lines[0] == "done" else { throw StartError.invalid }
         let row = try ProjectItem(line: lines[1])
         let fields = row.detail.split(separator: " ", maxSplits: 1)
         guard row.id == query.id, fields.count == 2 else { throw StartError.invalid }
@@ -80,6 +124,34 @@ struct ProjectGitReport {
         title = row.title
         summary = String(fields[1])
         pull = token == "-" ? nil : token
+        for line in lines.dropFirst(2) {
+            let item = try ProjectItem(line: line)
+            if item.title == "PATCH" {
+                guard query.op == .gitDiff || query.op == .gitSession, patch == nil, let bytes = Data(base64Encoded: item.detail),
+                      let text = String(data: bytes, encoding: .utf8) else { throw StartError.invalid }
+                patch = text
+            } else if item.title == "LINK" {
+                let values = item.detail.split(separator: " ").map(String.init)
+                guard query.op == .gitSync, link == nil, values.count >= 2,
+                      values.allSatisfy({ $0.wholeMatch(of: /[a-f0-9]{40}|[a-f0-9]{64}/) != nil }) else { throw StartError.invalid }
+                link = ProjectLink(repository: values[0], branch: row.title, history: Array(values.dropFirst()))
+            } else {
+                guard let op = ProjectQuery.Operation(rawValue: item.title),
+                      [.gitChanges, .gitBranches, .gitSession, .gitDiff, .gitStage, .gitUnstage, .gitCommit, .gitCreate, .gitSwitch, .gitPush].contains(op)
+                else { throw StartError.invalid }
+                let paging = op == .gitChanges || op == .gitBranches || op == .gitSession
+                let parts = item.detail.split(separator: " ", maxSplits: 1)
+                guard !parts.isEmpty, !paging || parts.count == 2 else { throw StartError.invalid }
+                let argument = paging ? String(parts[0]) : item.id
+                if op == .gitSession {
+                    guard query.op == op, argument.split(separator: ":").first == query.argument.split(separator: ":").first
+                    else { throw StartError.invalid }
+                }
+                _ = try ProjectQuery(op, query.id, argument: op.needsText ? argument + " test" : argument).encode(password: "")
+                actions.append(ProjectGitAction(id: item.id, op: op, label: paging ? String(parts[1]) : item.detail,
+                                                argument: argument))
+            }
+        }
     }
 }
 
@@ -93,8 +165,58 @@ struct ProjectVisit: Identifiable {
     let date = Date()
     var id: String { session }
 
+    static func refreshed(_ result: [String], project: String, on host: UUID, sources: [SharedTerminal],
+                          previous: [ProjectVisit]) throws -> [ProjectVisit] {
+        guard result.first == "done", result.count <= 7 else { throw StartError.invalid }
+        var seen = Set<String>()
+        var active: [ProjectVisit] = []
+        for line in result.dropFirst() {
+            let item = try ProjectItem(line: line)
+            guard seen.insert(item.id).inserted, item.detail == "new" || item.detail == "shell" ||
+                    UUID(uuidString: item.detail)?.wireID == item.detail else { throw StartError.invalid }
+            guard sources.contains(where: { $0.sourceDeviceId == host.wireID && $0.sessionId == item.id }) else { continue }
+            let old = previous.first { $0.project == project && $0.session == item.id }
+            let chat = item.detail == "new" || item.detail == "shell" ? nil : item.detail
+            active.append(ProjectVisit(project: project, session: item.id, chat: chat,
+                                       title: old?.title ?? item.title, shell: item.detail == "shell"))
+        }
+        let other = previous.filter { $0.project != project || $0.terminal(on: host, in: sources) == nil }
+        return Array((active + other).prefix(50))
+    }
+
     func terminal(on host: UUID, in sources: [SharedTerminal]) -> SharedTerminal? {
         sources.first { $0.sourceDeviceId == host.wireID && $0.sessionId == session }
+    }
+}
+
+// An overview contains one status row, up to six visible sessions, then a chat
+// availability marker and up to three previews. Validate all sections before publishing.
+struct ProjectOverview {
+    let git: ProjectGitReport
+    let visits: [ProjectVisit]
+    let chats: ProjectResults
+
+    init(_ lines: [String], project: String, on host: UUID, sources: [SharedTerminal],
+         previous: [ProjectVisit]) throws {
+        guard (3...12).contains(lines.count), lines[0] == "done" || lines[0] == "more",
+              let marker = lines.indices.dropFirst(2).first(where: { lines[$0].hasPrefix(ProjectQuery.root + "\t") }),
+              lines.count - marker <= 4 else { throw StartError.invalid }
+        git = try ProjectGitReport(["done", lines[1]], for: ProjectQuery(.gitStatus, project))
+        visits = try ProjectVisit.refreshed(["done"] + Array(lines[2..<marker]), project: project,
+                                            on: host, sources: sources, previous: previous)
+        let boundary = try ProjectItem(line: lines[marker])
+        var page = ProjectResults()
+        guard boundary.title == "CHATS" else { throw StartError.invalid }
+        if boundary.detail == "available" {
+            try page.apply([lines[0]] + Array(lines.dropFirst(marker + 1)), ProjectQuery(.chats, project))
+            guard page.rows.count == lines.count - marker - 1, page.rows.allSatisfy({
+                $0.id != ProjectQuery.root && ($0.detail.isEmpty || Int64($0.detail) != nil)
+            }) else { throw StartError.invalid }
+        } else {
+            guard boundary.detail == "unavailable", lines[0] == "done", marker == lines.count - 1
+            else { throw StartError.invalid }
+        }
+        chats = page
     }
 }
 
