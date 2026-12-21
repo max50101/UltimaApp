@@ -27,7 +27,7 @@ import java.nio.charset.CodingErrorAction
  * gets what is on screen now, instead of raw history that may begin inside an escape sequence.
  *
  * Carried over: text, colours and attributes, recent scrollback, the alternate screen, the cursor
- * position and whether it is shown. Not carried over: scroll margins and character-set shifts,
+ * position and visibility, and mouse tracking. Not carried over: scroll margins and character-set shifts,
  * which a full-screen program sets again when it next redraws.
  *
  * Not thread-safe; the owner calls it under its own lock.
@@ -89,6 +89,7 @@ internal class ScreenMirror(cols: Int, rows: Int) {
             val rows = buffer.height
             val tail = ByteArrayOutputStream()
             if (alternate) tail.write("\u001b[?1049h\u001b[H".toByteArray())
+            tail.write(display.mouseTracking().toByteArray())
             for (row in 0 until rows) tail.write(line(buffer.getLine(row), row == rows - 1, true))
             val cursor = terminal.cursorPosition
             tail.write((sgr(styles.current) + "\u001b[${cursor.y};${cursor.x}H").toByteArray())
@@ -243,9 +244,31 @@ internal class ScreenMirror(cols: Int, rows: Int) {
 
         override fun getSelection(): TerminalSelection? = null
 
-        override fun terminalMouseModeSet(mode: MouseMode) = Unit
+        private var mouseMode = MouseMode.MOUSE_REPORTING_NONE
+        private var mouseFormat = MouseFormat.MOUSE_FORMAT_XTERM
 
-        override fun setMouseFormat(format: MouseFormat) = Unit
+        override fun terminalMouseModeSet(mode: MouseMode) { mouseMode = mode }
+
+        override fun setMouseFormat(format: MouseFormat) { mouseFormat = format }
+
+        // A late viewer missed the application's startup sequences. Restore them after
+        // the viewer reset so wheel events reach the application in the expected format.
+        fun mouseTracking(): String {
+            val mode = when (mouseMode) {
+                MouseMode.MOUSE_REPORTING_NORMAL -> "\u001b[?1000h"
+                MouseMode.MOUSE_REPORTING_HILITE -> "\u001b[?1001h"
+                MouseMode.MOUSE_REPORTING_BUTTON_MOTION -> "\u001b[?1002h"
+                MouseMode.MOUSE_REPORTING_ALL_MOTION -> "\u001b[?1003h"
+                MouseMode.MOUSE_REPORTING_FOCUS -> "\u001b[?1004h"
+                MouseMode.MOUSE_REPORTING_NONE -> ""
+            }
+            return mode + when (mouseFormat) {
+                MouseFormat.MOUSE_FORMAT_XTERM_EXT -> "\u001b[?1005h"
+                MouseFormat.MOUSE_FORMAT_SGR -> "\u001b[?1006h"
+                MouseFormat.MOUSE_FORMAT_URXVT -> "\u001b[?1015h"
+                MouseFormat.MOUSE_FORMAT_XTERM -> ""
+            }
+        }
 
         override fun ambiguousCharsAreDoubleWidth() = false
     }

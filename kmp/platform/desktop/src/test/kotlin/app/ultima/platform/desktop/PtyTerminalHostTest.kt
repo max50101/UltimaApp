@@ -188,9 +188,7 @@ class PtyTerminalHostTest {
             Capture(this, assertNotNull(shell.io(opened.id))).use { output ->
                 waitFor(output::text, "resume $id")
                 assertFalse("--add-dir" in output.text())
-                assertContains(output.text(), """tui.notifications=["agent-turn-complete"]""")
-                assertContains(output.text(), "tui.notification_method=\"osc9\"")
-                assertContains(output.text(), "tui.notification_condition=\"always\"")
+                assertTrue(output.text().startsWith("resume $id "))
             }
             assertEquals(opened.copy(reused = true), shell.startProject(ProjectRequest(ProjectOp.RESUME, project.id, id)))
             val sessions = ProjectRequest(ProjectOp.SESSIONS, project.id)
@@ -216,12 +214,16 @@ class PtyTerminalHostTest {
             val resumed = shell.startProject(ProjectRequest(ProjectOp.RESUME, project.id, id))
             Capture(this, assertNotNull(shell.io(resumed.id))).use { output ->
                 waitFor(output::text, "resume $id")
-                assertFalse("--add-dir" in output.text())
+                assertTrue(output.text().startsWith("resume $id "))
+                assertFalse("-c " in output.text())
             }
             val fresh = shell.startProject(ProjectRequest(ProjectOp.NEW, project.id))
             Capture(this, assertNotNull(shell.io(fresh.id))).use { output ->
                 waitFor(output::text, "--add-dir ")
                 assertContains(output.text(), fresh.id)
+                assertContains(output.text(), """tui.notifications=["agent-turn-complete"]""")
+                assertContains(output.text(), "tui.notification_method=\"osc9\"")
+                assertContains(output.text(), "tui.notification_condition=\"always\"")
             }
             Unit
         } finally {

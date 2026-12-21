@@ -75,6 +75,17 @@ class ScreenMirrorTest {
     }
 
     @Test
+    fun mouseTrackingIsRestoredOnlyWhileEnabled() {
+        val modes = "$esc[?1003h$esc[?1006h"
+        val source = mirror("$esc[?1049h$modes")
+        assertContains(source.text(), modes)
+        assertReproduces(source)
+        source.feed("$esc[?1006l$esc[?1003l$esc[?1049l".toByteArray())
+        assertFalse("$esc[?1003h" in source.text())
+        assertFalse("$esc[?1006h" in source.text())
+    }
+
+    @Test
     fun theCopyNeverExceedsTheLimitAndKeepsTheScreenBeforeScrollback() {
         val source = mirror((1..900).joinToString("") { "$esc[3${it % 8}mhistory line number $it$esc[0m\r\n" } + "last")
         val all = source.render(1_000_000)

@@ -5,6 +5,7 @@ import com.jediterm.terminal.ui.JediTermWidget
 import java.awt.GraphicsEnvironment
 import java.awt.event.InputEvent
 import java.awt.event.KeyEvent
+import java.awt.event.MouseWheelEvent
 import java.util.concurrent.CopyOnWriteArrayList
 import javax.swing.SwingUtilities
 import kotlin.test.Test
@@ -59,6 +60,46 @@ class TerminalComponentTest {
                     delay(20)
                 }
             }
+        } finally {
+            SwingUtilities.invokeAndWait { terminal.dispose() }
+        }
+    }
+
+    @Test
+    fun wheelAndTrackpadScrollAFullScreenAppAfterRemoteAttach() = runBlocking {
+        Assume.assumeFalse("Needs a display", GraphicsEnvironment.isHeadless())
+        val sent = CopyOnWriteArrayList<String>()
+        val snapshot = ScreenMirror(80, 24).apply {
+            feed("\u001b[?1049h\u001b[?1000h\u001b[?1002h\u001b[?1003h\u001b[?1006hReady".toByteArray())
+        }.render(100_000)
+        val io = object : TerminalIo {
+            override val output = kotlinx.coroutines.flow.flowOf("\u001bc".toByteArray() + snapshot)
+            override fun screenThenOutput(maxBytes: Int) = output
+            override fun input(bytes: ByteArray) { sent += bytes.decodeToString() }
+            override fun resize(cols: Int, rows: Int) = Unit
+        }
+        lateinit var terminal: TerminalComponent
+        SwingUtilities.invokeAndWait { terminal = TerminalComponent(io, emptyFlow()) }
+        try {
+            val widget = (terminal.component as javax.swing.JScrollPane).viewport.view as JediTermWidget
+            val buffer = widget.terminalTextBuffer
+            fun ready(): Boolean {
+                buffer.lock()
+                return try { buffer.getLine(0).text.startsWith("Ready") } finally { buffer.unlock() }
+            }
+            withTimeout(5000) { while (!ready()) delay(20) }
+            val panel = widget.terminalPanel
+            fun wheel(rotation: Double) = SwingUtilities.invokeAndWait {
+                panel.dispatchEvent(MouseWheelEvent(panel, MouseWheelEvent.MOUSE_WHEEL, System.currentTimeMillis(),
+                    0, 12, 12, 12, 12, 0, false, MouseWheelEvent.WHEEL_UNIT_SCROLL, 1, rotation.toInt(), rotation))
+            }
+            wheel(-1.0)
+            withTimeout(3000) { while (sent.isEmpty()) delay(20) }
+            assertTrue(sent.first().startsWith("\u001b[<64;"), "Expected SGR wheel up")
+            repeat(4) { wheel(0.25) }
+            withTimeout(3000) { while (sent.size < 2) delay(20) }
+            assertTrue(sent[1].startsWith("\u001b[<65;"), "Expected SGR wheel down")
+            assertEquals(2, sent.size)
         } finally {
             SwingUtilities.invokeAndWait { terminal.dispose() }
         }

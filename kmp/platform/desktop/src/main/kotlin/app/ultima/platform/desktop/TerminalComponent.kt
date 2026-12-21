@@ -25,6 +25,7 @@ import java.awt.event.ComponentAdapter
 import java.awt.event.ComponentEvent
 import java.awt.event.InputEvent
 import java.awt.event.KeyEvent
+import java.awt.event.MouseWheelEvent
 import java.io.InputStream
 import java.io.InputStreamReader
 import java.util.concurrent.CountDownLatch
@@ -141,6 +142,30 @@ class TerminalComponent(
             textBuffer: TerminalTextBuffer,
         ): TerminalPanel =
             object : TerminalPanel(settingsProvider, textBuffer, styleState), Refit {
+                private var wheelRemainder = 0.0
+
+                override fun processMouseWheelEvent(event: MouseWheelEvent) {
+                    // Trackpads can send fractional deltas with wheelRotation == 0.
+                    // JediTerm uses that integer for both scrollback and mouse reporting.
+                    if (event.wheelRotation != 0 || event.isShiftDown) {
+                        wheelRemainder = 0.0
+                        return super.processMouseWheelEvent(event)
+                    }
+                    val delta = event.preciseWheelRotation
+                    if (delta == 0.0) return
+                    if (wheelRemainder * delta < 0) wheelRemainder = 0.0
+                    wheelRemainder += delta
+                    val steps = wheelRemainder.toInt()
+                    event.consume()
+                    if (steps == 0) return
+                    wheelRemainder -= steps
+                    super.processMouseWheelEvent(MouseWheelEvent(
+                        this, event.id, event.`when`, event.modifiersEx, event.x, event.y,
+                        event.xOnScreen, event.yOnScreen, event.clickCount, event.isPopupTrigger,
+                        event.scrollType, event.scrollAmount, steps,
+                    ))
+                }
+
                 override fun addNotify() {
                     super.addNotify()
                     // SwingPanel may mount after the first PTY output, or remount at the same
