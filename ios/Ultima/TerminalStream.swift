@@ -27,6 +27,7 @@ actor TerminalStream {
     private var stopTarget: SharedApp?
     private var pending: (id: String, emulator: Bool, replies: AsyncThrowingStream<RelayFrame, Error>.Continuation)?
     private var savedDevices: [String] = []
+    private var activityScopes: Set<String> = []
     private var resultHost: (Enrollment, PeerKeys)?
     private var resultPending: (id: String, replies: AsyncThrowingStream<RelayFrame, Error>.Continuation)?
 
@@ -45,6 +46,7 @@ actor TerminalStream {
         let grant = starter?.grant.id
         func authorized() -> Bool {
             guard resultHost != nil else { return false }
+            if query == "activity", channel == nil { return activityScopes.contains(scope) }
             if scope.hasPrefix("F:") { return channel == nil }
             if scope.hasPrefix("P:") { return channel == nil && grant != nil && starter?.grant.id == grant }
             guard let channel, !channel.source.isVideo, epoch != nil, channel.inputEpoch == epoch else { return false }
@@ -73,6 +75,32 @@ actor TerminalStream {
         guard let result = try await iterator.next(), authorized(),
               let value = try operation.finish(result).first else { throw StartError.unavailable }
         return value
+    }
+
+    // A short-lived directory connection. Never attach a terminal or request its contents.
+    func checkActivity(_ watch: ProjectWatch) async throws -> ProjectActivity {
+        try await withThrowingTaskGroup(of: ProjectActivity.self) { jobs in
+            jobs.addTask {
+                try await self.run(computerID: watch.host, selected: nil) { _ in }
+                throw StartError.unavailable
+            }
+            jobs.addTask { try await self.readActivity(watch) }
+            jobs.addTask {
+                try await Task.sleep(for: .seconds(12))
+                throw StartError.timeout
+            }
+            defer { jobs.cancelAll() }
+            guard let result = try await jobs.next() else { throw StartError.unavailable }
+            return result
+        }
+    }
+
+    private func readActivity(_ watch: ProjectWatch) async throws -> ProjectActivity {
+        while !receivedDirectory { try await Task.sleep(for: .milliseconds(50)) }
+        guard resultHost?.0.identity.deviceId == watch.owner,
+              resultHost?.1.deviceId == watch.host else { throw StartError.unavailable }
+        let text = try await results("S:" + watch.session.wireID, "activity")
+        return try ProjectActivity(text)
     }
 
     func run(computerID: UUID?, selected: ViewerTarget?, update: @escaping @Sendable @MainActor (ViewerEvent) throws -> Void) async throws {
@@ -300,6 +328,7 @@ actor TerminalStream {
             channel = nil
             withdrawEmulators()
             resultHost = nil
+            activityScopes = []
             resultPending?.replies.finish(throwing: StartError.unavailable)
             starter = nil
             pending?.replies.finish(throwing: StartError.unavailable)
@@ -442,6 +471,7 @@ actor TerminalStream {
                         try await update(.control(channel?.inputEpoch))
                     }
                 } else {
+                    activityScopes = Set(sources.filter { $0.input == true }.map { "S:" + $0.sessionId })
                     try await update(.directory(sources, apps, starter?.grant))
                 }
                 receivedDirectory = true

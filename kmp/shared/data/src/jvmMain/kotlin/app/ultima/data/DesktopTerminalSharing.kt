@@ -54,6 +54,8 @@ class DesktopTerminalSharing(
     private class Share(var recipients: List<String>, val all: Boolean, val creator: String? = null) {
         var lastResize: Long? = null
         val viewers = mutableSetOf<String>()
+        // A writable viewer can opt into counter-only checks after detaching, for up to one day.
+        val activityWatches = mutableMapOf<String, Long>()
         /** Recipients may type. Cleared when the stream ends; a new stream starts view-only. */
         var typing = false
         /** Devices that have typed since attaching, with the start of their period. */
@@ -199,6 +201,8 @@ class DesktopTerminalSharing(
         val id = scope.drop(2)
         if (scope.startsWith("F:")) return folderReply(viewer, identity, id, command.substringAfter(' '))
         if ((!project && !scope.startsWith("S:")) || !ProjectRequest.uuid.matches(id)) return "denied"
+        val query = command.substringAfter(' ')
+        val activity = !project && query == "activity"
         suspend fun authorized(): String? = gate.withLock {
             if (streamIdentity !== identity || !identity.active() || viewer !in identity.peers ||
                 devices.none { it.id == viewer && !it.revoked }) return@withLock null
@@ -209,13 +213,22 @@ class DesktopTerminalSharing(
                 }?.project
             } else {
                 val share = shares[id] ?: return@withLock null
-                id.takeIf { share.typing && viewer in share.recipients && viewer in share.viewers &&
-                    host.sessions.value.any { it.id == id && it.running } }
+                if (!share.typing || viewer !in share.recipients ||
+                    host.sessions.value.none { it.id == id && it.running }) return@withLock null
+                if (viewer in share.viewers) {
+                    if (activity) share.activityWatches[viewer] = System.nanoTime()
+                    id
+                } else if (activity && share.activityWatches[viewer]?.let {
+                    System.nanoTime() - it in 0L..86_400_000_000_000L
+                } == true) id else null
             }
         }
         val target = authorized() ?: return "denied"
         return try {
-            val value = host.results(project, target, command.substringAfter(' '))
+            val value = if (activity) {
+                val (turns, screenshots) = host.activity(target)
+                "$turns $screenshots"
+            } else host.results(project, target, query)
             if (authorized() == target) "ok/$value" else "denied"
         } catch (e: CancellationException) { throw e } catch (_: Exception) { "unavailable" }
     }
@@ -616,6 +629,7 @@ class DesktopTerminalSharing(
                         outbound?.control(Unpublish(id))
                         return@forEach
                     }
+                    share.activityWatches.keys.retainAll(kept.toSet())
                     share.recipients = kept
                     share.viewers.filter { it !in kept }.forEach { leave(id, share, it) }
                     share.typists.keys.filter { it !in kept }.forEach { endTypist(id, share, it) }
@@ -1225,6 +1239,7 @@ class DesktopTerminalSharing(
         share.keys?.stop()
         share.keys = null
         share.typists.keys.toList().forEach { endTypist(id, share, it) }
+        share.activityWatches.clear()
         share.typing = false
         val at = now()
         log(TerminalAuditEntry(TerminalAuditKind.STOPPED, at, at, title(id, share)))

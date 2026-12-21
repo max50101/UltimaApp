@@ -8,11 +8,14 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.input.key.*
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.DialogWindow
 import androidx.compose.ui.window.rememberDialogState
 import app.ultima.domain.*
+import app.ultima.presentation.FileIntent
+import app.ultima.presentation.ServerIntent
 import app.ultima.platform.desktop.chooseWorkspaceDirectory
 import app.ultima.platform.desktop.selectedFolder
 import java.nio.file.Files
@@ -30,37 +33,135 @@ internal data class FileLocation(
     val title get() = trail.lastOrNull()?.name ?: local?.name ?: name
     val root get() = local?.id ?: trail.firstOrNull()?.id ?: ProjectRequest.ROOT
     val directory get() = trail.lastOrNull()?.id ?: root
+    // A fresh picker grant changes the directory tokens. Use the path only for local UI identity.
+    val localPath = local?.let { folder -> trail.fold(Path.of(folder.path)) { path, child -> path.resolve(child.name) } }
+    val locationKey = peer to (localPath?.toString() ?: directory)
     val home get() = directory == ProjectRequest.ROOT
     val breadcrumb get() = (listOfNotNull(name, local?.name) + trail.map { it.name }).joinToString("  /  ")
 }
 
 /** Navigation history is private to the unlocked workspace session. */
-internal class FileLocations {
+internal class FileLocations(private val store: FileFavorites? = null) {
+    var ready by mutableStateOf(store == null)
+    var warning by mutableStateOf("")
+    suspend fun restore() {
+        try {
+            favorites = withContext(Dispatchers.IO) { store?.load().orEmpty() }
+        } catch (e: CancellationException) { throw e } catch (_: Exception) {
+            warning = "Couldn’t load favorites from this workspace."
+        } finally { ready = true }
+    }
+
+    suspend fun toggle(place: FileLocation) {
+        if (!ready) return
+        ready = false
+        try {
+            val before = favorites
+            val updated = withContext(Dispatchers.IO) {
+                val next = if (before.any { it.locationKey == place.locationKey }) {
+                    before.filterNot { it.locationKey == place.locationKey }
+                } else {
+                    // Local browser tokens are session-only. Pin the directory itself.
+                    val item = if (place.local != null && place.trail.isNotEmpty())
+                        FileLocation(local = selectedFolder(checkNotNull(place.localPath))) else place
+                    listOf(item) + before
+                }
+                store?.save(next)
+                next
+            }
+            favorites = updated
+            warning = ""
+        } catch (e: CancellationException) { throw e } catch (_: Exception) {
+            warning = "Couldn’t update favorites. Check folder access and workspace storage."
+        } finally { ready = true }
+    }
+
     var current by mutableStateOf(FileLocation())
     var favorites by mutableStateOf(listOf<FileLocation>())
     var recent by mutableStateOf(listOf<FileLocation>())
     var grid by mutableStateOf(true)
     fun visit(place: FileLocation) {
         current = place
-        if (!place.home) recent = (listOf(place) + recent).distinctBy { it.directory }.take(8)
+        if (place.home) return
+        recent = (listOf(place) + recent).distinctBy { it.locationKey }.take(8)
+        if (place.local != null && place.trail.isEmpty() && favorites.any { it.locationKey == place.locationKey }) {
+            favorites = favorites.map { if (it.locationKey == place.locationKey) place else it }
+        }
     }
 }
 
 @Composable
 internal fun FilesWorkspace(
-    session: WorkspaceSession, locations: FileLocations, sharing: TerminalSharingStatus,
+    session: WorkspaceSession, locations: FileLocations, sharing: TerminalSharingStatus, server: ServerStatus,
     transfers: () -> Unit, projects: (() -> Unit)?,
 ) {
     val scope = rememberCoroutineScope()
-    val peers = sharing.devices.filter { it.id in sharing.filePeers && !it.revoked }
+    LaunchedEffect(session, server.connected, server.locked, server.reconnecting) {
+        if (server.connected && !server.locked && !server.reconnecting) while (isActive) {
+            session.handleServer(ServerIntent.PollDevices)
+            delay(15_000)
+        }
+    }
+    val peers = sharing.devices.filter { it.id in sharing.filePeers && !it.revoked }.map { peer ->
+        val presence = server.devices.find { it.id == peer.id && !it.revoked }
+        peer.copy(seenSecondsAgo = if (server.connected && !server.reconnecting) presence?.seenSecondsAgo else null)
+    }
     var choose by remember { mutableStateOf<SharedFolder?>(null) }
     var issue by remember { mutableStateOf("") }
+    val drops = remember(locations) { FileDrops() }
+    var sending by remember { mutableStateOf(false) }
     val place = locations.current
+    drops.pending?.let { drop ->
+        drop.recipient?.let { recipient ->
+            val file = drop.drag.file
+            val valid = drop.drag.from == place && peers.any { it.id == recipient.id }
+            AlertDialog(onDismissRequest = { drops.pending = null }, title = { Text("Send to Inbox?") },
+                text = {
+                    Text("Send ${file.name} to ${recipient.name} · ${recipient.id.take(8)}? " +
+                        "Inbox uploads are stored on the server and readable by it. Shared folders remain read-only.")
+                },
+                confirmButton = {
+                    Button({
+                        drops.pending = null
+                        sending = true
+                        scope.launch {
+                            try {
+                                withContext(Dispatchers.IO) {
+                                    val directory = Files.createTempDirectory("ultima-drop-")
+                                    try {
+                                        file.save(directory, { session.localFiles(checkNotNull(drop.drag.from.local), it) })
+                                        ensureActive()
+                                        check(session.terminalState.value.sharing.filePeers.contains(recipient.id))
+                                        session.handleFiles(FileIntent.Queue(recipient.id, directory.resolve(file.name).toString()))
+                                    } finally {
+                                        Files.deleteIfExists(directory.resolve(file.name))
+                                        Files.deleteIfExists(directory)
+                                    }
+                                }
+                                transfers()
+                            } catch (e: CancellationException) { throw e } catch (_: Exception) {
+                                issue = "Couldn’t send the file. Refresh the folder and verify the device."
+                            } finally { sending = false }
+                        }
+                    }, enabled = valid && !sending) { Text("Send file") }
+                },
+                dismissButton = { TextButton({ drops.pending = null }) { Text("Cancel") } })
+        }
+    }
+    var sources by remember { mutableStateOf(false) }
     LaunchedEffect(sharing.filePeers) {
         fun valid(p: FileLocation) = p.peer == null || p.peer in sharing.filePeers
         if (!valid(place)) locations.visit(FileLocation())
-        locations.favorites = locations.favorites.filter(::valid)
         locations.recent = locations.recent.filter(::valid)
+    }
+    fun visit(p: FileLocation) {
+        sources = false
+        if (p.peer != null && peers.none { it.id == p.peer }) {
+            issue = "Reconnect and verify this device to open its shared folders."
+            return
+        }
+        locations.visit(p)
+        issue = ""
     }
     fun pick(share: Boolean) {
         scope.launch {
@@ -68,8 +169,9 @@ internal fun FilesWorkspace(
             try {
                 val path = chooseWorkspaceDirectory(if (share) "Share a folder" else "Open a folder", null) ?: return@launch
                 val folder = withContext(Dispatchers.IO) { selectedFolder(path) }
-                if (share) choose = folder else locations.visit(FileLocation(local = folder))
+                if (share) choose = folder else visit(FileLocation(local = folder))
             } catch (e: CancellationException) { throw e } catch (_: Exception) {
+                sources = false
                 issue = "Choose a visible folder below the disk root."
             }
         }
@@ -96,7 +198,7 @@ internal fun FilesWorkspace(
                     choose = null
                     scope.launch {
                         try { session.shareFolder(grant) }
-                        catch (e: SyncFailure) { issue = e.message.orEmpty() }
+                        catch (e: SyncFailure) { sources = false; issue = e.message.orEmpty() }
                     }
                 }, enabled = peers.any { it.id == recipient }) { Text("Share folder") }
             },
@@ -105,58 +207,24 @@ internal fun FilesWorkspace(
     BoxWithConstraints(Modifier.fillMaxSize()) {
         val panelWidth = maxWidth
         val compact = panelWidth < 760.dp
-        var sources by remember(compact) { mutableStateOf(false) }
-        fun visit(p: FileLocation) { locations.visit(p); sources = false; issue = "" }
+        LaunchedEffect(compact) { if (!compact) sources = false }
         Row(Modifier.fillMaxSize()) {
             if (!compact || sources) {
-                Column(Modifier.width(if (compact) panelWidth else 222.dp).fillMaxHeight()
-                    .background(MaterialTheme.colorScheme.surfaceVariant.copy(alpha = .37f))
-                    .verticalScroll(rememberScrollState()).padding(12.dp)) {
-                    if (compact) TextButton({ sources = false }) { Text("‹ Back to files") }
-                    fun label(device: String) = peers.find { it.id == device }?.name ?: "Disconnected"
-                    @Composable fun section(name: String) {
-                        Text(name, Modifier.padding(start = 8.dp, top = 18.dp, bottom = 5.dp),
-                            style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                    }
-                    @Composable fun link(item: FileLocation) {
-                        val active = item.directory == place.directory && item.peer == place.peer
-                        Surface(onClick = { visit(item) }, shape = MaterialTheme.shapes.small,
-                            color = if (active) MaterialTheme.colorScheme.primaryContainer else Color.Transparent) {
-                            Column(Modifier.fillMaxWidth().padding(10.dp)) {
-                                Text(item.title, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                                if (!item.home) Text(item.name, style = MaterialTheme.typography.labelSmall)
-                            }
-                        }
-                    }
-                    section("Locations")
-                    link(FileLocation())
-                    for (device in peers) link(FileLocation(device.id, device.name + " · " + device.id.take(6)))
-                    if (peers.isEmpty()) Text("Connect a verified device to browse its shared folders.",
-                        Modifier.padding(8.dp), style = MaterialTheme.typography.bodySmall)
-                    TextButton({ pick(false) }) { Text("Open local folder…") }
-                    if (projects != null) TextButton(projects) { Text("Project results") }
-                    TextButton(transfers) { Text("Transfers") }
-                    if (locations.favorites.isNotEmpty()) {
-                        section("Favorites")
-                        for (item in locations.favorites) link(item)
-                    }
-                    if (locations.recent.isNotEmpty()) {
-                        section("Recent folders")
-                        for (item in locations.recent) link(item)
-                    }
-                    section("Sharing from here")
-                    OutlinedButton({ pick(true) }, enabled = peers.isNotEmpty()) { Text("Share folder…") }
-                    for (folder in sharing.folders) {
-                        Text(folder.name, Modifier.padding(top = 12.dp), style = MaterialTheme.typography.titleSmall)
-                        Text(label(folder.viewer) + " · " + folder.viewer.take(6), style = MaterialTheme.typography.bodySmall)
-                        TextButton({ scope.launch { session.stopFolder(folder.id) } }) { Text("Stop sharing") }
-                    }
-                }
-                VerticalDivider()
+                FilesSidebar(
+                    locations = locations, peers = peers, folders = sharing.folders, drops = drops,
+                    visit = ::visit, openFolder = { pick(false) }, shareFolder = { pick(true) },
+                    stopSharing = { id -> scope.launch { session.stopFolder(id) } },
+                    transfers = transfers, projects = projects,
+                    back = if (compact) ({ sources = false }) else null,
+                    modifier = Modifier.width(if (compact) panelWidth else 252.dp).fillMaxHeight(),
+                )
+                if (!compact) VerticalDivider()
             }
             if (!compact || !sources) Column(Modifier.weight(1f).fillMaxHeight().padding(16.dp),
                 verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 if (compact) TextButton({ sources = true }) { Text("Locations and sharing") }
+                if (sending) Text("Preparing Inbox transfer…")
+                if (locations.warning.isNotBlank()) Text(locations.warning, color = MaterialTheme.colorScheme.error)
                 if (issue.isNotBlank()) Text(issue, color = MaterialTheme.colorScheme.error)
                 if (place.home && place.peer == null) {
                     Column(Modifier.fillMaxSize(), verticalArrangement = Arrangement.Center,
@@ -167,7 +235,7 @@ internal fun FilesWorkspace(
                         TextButton({ pick(true) }, enabled = peers.isNotEmpty()) { Text("Share a folder with a device…") }
                     }
                 } else key(place) {
-                    FolderContents(place, locations, ::visit) { query ->
+                    FolderContents(place, locations, drops, peers, compact, ::visit) { query ->
                         if (place.peer == null) session.localFiles(checkNotNull(place.local), query)
                         else session.results(place.peer, "F:${place.root}", query)
                     }
@@ -180,7 +248,8 @@ internal fun FilesWorkspace(
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun ColumnScope.FolderContents(
-    place: FileLocation, locations: FileLocations, visit: (FileLocation) -> Unit, fetch: suspend (String) -> String,
+    place: FileLocation, locations: FileLocations, drops: FileDrops, peers: List<PairedDevice>,
+    compact: Boolean, visit: (FileLocation) -> Unit, fetch: suspend (String) -> String,
 ) {
     var page by remember { mutableIntStateOf(0) }
     var revision by remember { mutableIntStateOf(0) }
@@ -209,23 +278,20 @@ private fun ColumnScope.FolderContents(
             error = "Folder unavailable. Check the device connection and folder access."
         } finally { busy = false }
     }
+    var progress by remember { mutableFloatStateOf(0f) }
     fun save(items: List<PublishedFile>) {
         if (saving != null) return
+        progress = 0f
         saving = scope.launch {
-            var completed = 0
-            try {
-                val destination = withContext(Dispatchers.IO) {
-                    Files.createDirectories(Path.of(System.getProperty("user.home"), "Downloads"))
-                }
-                for (file in items) {
-                    status = "Saving ${completed + 1} of ${items.size} · ${file.name}"
-                    file.save(destination, fetch)
-                    completed++
-                }
-                status = "Saved $completed to Downloads"
-            } catch (e: CancellationException) { status = "Cancelled"; throw e }
-            catch (_: Exception) { status = "Saved $completed of ${items.size}. Check access and disk space." }
+            try { downloadBatch(items, fetch, { status = it }, { progress = it }) }
             finally { saving = null }
+        }
+    }
+    val drop = drops.pending
+    LaunchedEffect(drop) {
+        if (drop != null && drop.recipient == null) {
+            drops.pending = null
+            if (drop.drag.from == place && drop.drag.file in visible && saving == null) save(listOf(drop.drag.file))
         }
     }
     Row(verticalAlignment = Alignment.CenterVertically) {
@@ -235,9 +301,8 @@ private fun ColumnScope.FolderContents(
         Text(place.breadcrumb, Modifier.weight(1f), maxLines = 1, overflow = TextOverflow.Ellipsis,
             style = MaterialTheme.typography.titleMedium)
         if (!place.home) {
-            val pinned = locations.favorites.any { it.directory == place.directory }
-            TextButton({ locations.favorites = if (pinned) locations.favorites.filterNot { it.directory == place.directory }
-                else listOf(place) + locations.favorites }) { Text(if (pinned) "Unfavorite" else "Favorite") }
+            val pinned = locations.favorites.any { it.locationKey == place.locationKey }
+            TextButton({ scope.launch { locations.toggle(place) } }, enabled = locations.ready) { Text(if (pinned) "Unfavorite" else "Favorite") }
         }
         TextButton({ revision++ }) { Text("Refresh") }
     }
@@ -248,11 +313,32 @@ private fun ColumnScope.FolderContents(
         TextButton({ dateOrder = !dateOrder }) { Text(if (dateOrder) "Newest first" else "By name") }
         if (page > 0) TextButton({ page-- }) { Text("Previous") }
         if (files.size > 200) TextButton({ page++ }) { Text("Next") }
-        if (saving != null) TextButton({ saving?.cancel() }) { Text("Cancel download") }
-        else if (visible.any { !it.folder }) Button({ save(chosen.ifEmpty { visible.filterNot { it.folder } }) }) {
+        if (place.local != null && chosen.size == 1 && peers.isNotEmpty()) {
+            var choosing by remember { mutableStateOf(false) }
+            Box {
+                TextButton({ choosing = true }) { Text("Send to device…") }
+                DropdownMenu(choosing, { choosing = false }) {
+                    for (peer in peers) DropdownMenuItem(
+                        text = { Text("${peer.name} · ${peer.id.take(6)}") },
+                        onClick = {
+                            choosing = false
+                            drops.pending = FileDrops.Drop(FileDrops.Drag(place, chosen.single()), peer)
+                        })
+                }
+            }
+        }
+        if (saving == null && visible.any { !it.folder }) Button({ save(chosen.ifEmpty { visible.filterNot { it.folder } }) }) {
             Text(if (chosen.isEmpty()) "Save all visible" else "Save (${chosen.size})")
         }
     }
+    if (saving != null) DownloadProgress(progress) { saving?.cancel() }
+    if (!place.home && visible.any { !it.folder }) Text(
+        when {
+            compact || peers.isEmpty() -> "Space to preview"
+            place.peer == null -> "Space to preview · Drag a file to a device to send via Inbox"
+            else -> "Space to preview · Drag a file to This computer to download"
+        },
+        style = MaterialTheme.typography.bodySmall)
     if (status.isNotEmpty()) Text(status, style = MaterialTheme.typography.bodySmall)
     when {
         busy -> LinearProgressIndicator(Modifier.fillMaxWidth())
@@ -267,7 +353,12 @@ private fun ColumnScope.FolderContents(
             items(visible, key = { it.id }) { file ->
                 val marked = file.id in selection
                 fun mark() { selection = if (marked) selection - file.id else selection + file.id }
-                Card(onClick = {
+                Card(modifier = Modifier.dragFile(drops, place, file).onPreviewKeyEvent {
+                    if (!file.folder && it.key == Key.Spacebar) {
+                        if (it.type == KeyEventType.KeyUp) viewing = file
+                        true
+                    } else false
+                }, onClick = {
                     if (file.folder) visit(place.copy(trail = place.trail + file))
                     else viewing = file
                 }, colors = CardDefaults.cardColors(containerColor = if (marked)
@@ -301,7 +392,12 @@ private fun ColumnScope.FolderContents(
     }
     viewing?.let { file ->
         val images = visible.filter { it.image }
-        DialogWindow({ viewing = null }, title = file.name, state = rememberDialogState(width = 820.dp, height = 650.dp)) {
+        DialogWindow({ viewing = null }, onPreviewKeyEvent = {
+            if (it.key == Key.Spacebar || it.key == Key.Escape) {
+                if (it.type == KeyEventType.KeyUp) viewing = null
+                true
+            } else false
+        }, title = file.name, state = rememberDialogState(width = 820.dp, height = 650.dp)) {
             Surface(Modifier.fillMaxSize()) {
                 Column(Modifier.padding(16.dp)) {
                     Row(verticalAlignment = Alignment.CenterVertically) {
@@ -311,6 +407,7 @@ private fun ColumnScope.FolderContents(
                         }) { Text(if (step < 0) "Previous" else "Next") }
                         Button({ save(listOf(file)) }, enabled = saving == null) { Text("Save") }
                     }
+                    if (saving != null) DownloadProgress(progress) { saving?.cancel() }
                     if (status.isNotBlank()) Text(status)
                     if (file.image) key(file.id) { ResultPicture(file, false, fetch, Modifier.fillMaxSize()) }
                     else FileExcerpt(file, fetch)

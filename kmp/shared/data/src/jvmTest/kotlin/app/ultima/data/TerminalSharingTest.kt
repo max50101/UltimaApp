@@ -571,6 +571,10 @@ class TerminalSharingTest {
                                 check(folder.viewer == laptop.deviceId)
                                 return "private folder data"
                             }
+                            override suspend fun activity(id: String): Pair<Long, Long> {
+                                check(id == sessionId)
+                                return 3L to 7L
+                            }
                             override suspend fun results(project: Boolean, id: String, query: String): String {
                                 check(id == if (project) projectId else sessionId)
                                 return if (query == "list") "private.png" else chunk
@@ -652,13 +656,20 @@ class TerminalSharingTest {
                             assertEquals(listOf(laptop.deviceId), sender.status.value.shares.getValue(opened.id).recipients)
                             assertTrue(opened.input)
                             assertFailsWith<SyncFailure> { viewer.results(source.deviceId, "S:$sessionId", "list") }
+                            assertFailsWith<SyncFailure> { viewer.results(source.deviceId, "S:$sessionId", "activity") }
                             val watch = launch { viewer.view(opened).output.collect {} }
                             try {
                                 until("attached") { base.collectors.get() > 0 }
                                 assertEquals("private.png", viewer.results(source.deviceId, "S:$sessionId", "list"))
                                 assertEquals(chunk, viewer.results(source.deviceId, "S:$sessionId", "read test 0"))
                                 assertFailsWith<SyncFailure> { viewer.results(source.deviceId, "S:$hiddenId", "list") }
+                                assertEquals("3 7", viewer.results(source.deviceId, "S:$sessionId", "activity"))
+                                watch.cancelAndJoin()
+                                until("detached") { sender.status.value.shares[sessionId]?.viewers == 0 }
+                                assertEquals("3 7", viewer.results(source.deviceId, "S:$sessionId", "activity"))
+                                assertFailsWith<SyncFailure> { viewer.results(source.deviceId, "S:$sessionId", "list") }
                                 sender.allowTyping(sessionId, false)
+                                assertFailsWith<SyncFailure> { viewer.results(source.deviceId, "S:$sessionId", "activity") }
                                 assertFailsWith<SyncFailure> { viewer.results(source.deviceId, "S:$sessionId", "list") }
                                 sender.allowTyping(sessionId, true)
                             } finally { watch.cancelAndJoin() }

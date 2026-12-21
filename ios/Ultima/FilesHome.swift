@@ -2,7 +2,7 @@ import SwiftUI
 import QuickLook
 import UniformTypeIdentifiers
 
-struct FileLocation: Identifiable {
+struct FileLocation: Identifiable, Codable {
     let device: UUID
     let computer: String
     var path: [PublishedResult] = []
@@ -21,6 +21,32 @@ final class FileLocations {
     var recent: [FileLocation] = []
     var favorites: [FileLocation] = []
     var grid = true
+    var warning: String?
+    private var file: URL?
+
+    func restore(owner: UUID, verified: Set<UUID>) {
+        do {
+            var directory = URL.applicationSupportDirectory.appending(path: "FileFavorites", directoryHint: .isDirectory)
+            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+            var options = URLResourceValues()
+            options.isExcludedFromBackup = true
+            try directory.setResourceValues(options)
+            let url = directory.appending(path: owner.wireID + ".json")
+            file = url
+            guard FileManager.default.fileExists(atPath: url.path) else { return }
+            let saved = try JSONDecoder().decode([FileLocation].self, from: Data(contentsOf: url))
+            favorites = saved.filter { verified.contains($0.device) && !$0.path.isEmpty &&
+                $0.path.allSatisfy { $0.folder && UUID(uuidString: $0.id)?.wireID == $0.id } }
+        } catch { warning = "Couldn’t load your saved folders." }
+    }
+
+    func persist() {
+        guard let file else { warning = "Favorites are available for this session only."; return }
+        do {
+            try JSONEncoder().encode(favorites).write(to: file, options: [.atomic, .completeFileProtection])
+            warning = nil
+        } catch { warning = "Couldn’t save favorites on this iPhone." }
+    }
 
     func visit(_ item: FileLocation) {
         guard !item.path.isEmpty else { return }
@@ -32,6 +58,7 @@ final class FileLocations {
     func toggle(_ item: FileLocation) {
         if favorites.contains(where: { $0.id == item.id }) { favorites.removeAll { $0.id == item.id } }
         else { favorites.insert(item, at: 0) }
+        persist()
     }
 }
 
@@ -82,11 +109,35 @@ struct FilesHome: View {
                     Label("Transfers", systemImage: "tray.and.arrow.down")
                 }.accessibilityIdentifier("fileTransfers")
             }
+            let hosts = computers.filter { !(workspace.projectNames[$0.id] ?? []).isEmpty }
+            if !hosts.isEmpty {
+                Section("Project galleries") {
+                    ForEach(hosts) { host in
+                        ForEach(Array((workspace.projectNames[host.id] ?? []).prefix(4))) { project in
+                            Button {
+                                workspace.openProjects(on: host.id, results: project)
+                            } label: {
+                                Label {
+                                    VStack(alignment: .leading) {
+                                        Text(project.title).foregroundStyle(.primary)
+                                        Text(host.name).font(.footnote).foregroundStyle(.secondary)
+                                    }
+                                } icon: { Image(systemName: "photo.stack") }
+                            }.privacySensitive()
+                        }
+                    }
+                }
+            }
             links("Favorites", locations.favorites)
-            links("Recent folders", locations.recent)
+            links("Recent folders", locations.recent.filter { item in !locations.favorites.contains { $0.id == item.id } })
+            if let warning = locations.warning { Text(warning).font(.footnote) }
             if let issue { Text(issue).font(.footnote) }
         }
         .navigationTitle("Files")
+        .task(id: directory.local.id) {
+            locations.restore(owner: directory.local.id, verified: directory.verifiedIDs)
+        }
+        .refreshable { await workspace.refresh() }
         .fileImporter(isPresented: $choosing, allowedContentTypes: [.item]) { result in
             do {
                 let url = try result.get()
@@ -101,6 +152,7 @@ struct FilesHome: View {
         }
         .onChange(of: directory.verifiedIDs) {
             locations.favorites.removeAll { !directory.verifiedIDs.contains($0.device) }
+            locations.persist()
             locations.recent.removeAll { !directory.verifiedIDs.contains($0.device) }
             if let selected, !directory.verifiedIDs.contains(selected.device) { self.selected = nil }
         }

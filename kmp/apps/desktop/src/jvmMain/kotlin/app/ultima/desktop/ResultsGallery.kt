@@ -54,10 +54,19 @@ internal data class PublishedFile(val id: String, val size: Int, val time: Long,
         }
     }
 
-    suspend fun save(folder: Path, fetch: suspend (String) -> String) = withContext(Dispatchers.IO) {
+    suspend fun save(folder: Path, fetch: suspend (String) -> String) = save(folder, fetch) {}
+
+    suspend fun save(folder: Path, fetch: suspend (String) -> String, progress: (Int) -> Unit) = withContext(Dispatchers.IO) {
+        val context = currentCoroutineContext()
         val temp = Files.createTempFile(folder, ".ultima-", ".part")
         try {
-            Files.newOutputStream(temp).use { out -> read(fetch, out::write) }
+            Files.newOutputStream(temp).use { out ->
+                read(fetch) { block ->
+                    out.write(block)
+                    progress(block.size)
+                    context.ensureActive()
+                }
+            }
             for (i in 0..999) {
                 val destination = folder.resolve(if (i == 0) name else "$i-$name")
                 try {
@@ -70,13 +79,80 @@ internal data class PublishedFile(val id: String, val size: Int, val time: Long,
     }
 }
 
+internal suspend fun downloadBatch(
+    files: List<PublishedFile>, fetch: suspend (String) -> String,
+    status: (String) -> Unit, progress: (Float) -> Unit,
+) {
+    var completed = 0
+    var bytes = 0L
+    val total = files.sumOf { it.size.toLong() }
+    try {
+        val folder = withContext(Dispatchers.IO) {
+            Files.createDirectories(Path.of(System.getProperty("user.home"), "Downloads"))
+        }
+        for (file in files) {
+            status("Saving ${completed + 1} of ${files.size} · ${file.name}")
+            file.save(folder, fetch) {
+                bytes += it
+                progress(bytes.toFloat() / total)
+            }
+            completed++
+        }
+        status("Saved $completed to Downloads")
+    } catch (e: CancellationException) {
+        status("Cancelled · $completed saved")
+        throw e
+    } catch (_: Exception) {
+        status("Saved $completed of ${files.size}. Check access and disk space.")
+    }
+}
+
+@Composable
+internal fun DownloadProgress(progress: Float, cancel: () -> Unit) {
+    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        LinearProgressIndicator(progress = { progress }, modifier = Modifier.weight(1f))
+        Text("${(progress * 100).toInt()}%")
+        TextButton(cancel) { Text("Cancel download") }
+    }
+}
+
 private fun decodePicture(bytes: ByteArray): ImageBitmap = org.jetbrains.skia.Image.makeFromEncoded(bytes).use {
     require(it.width in 1..16384 && it.height in 1..16384 && it.width.toLong() * it.height <= 32000000)
     it.toComposeImageBitmap()
 }
 
+internal suspend fun monitorActivity(
+    notifications: app.ultima.domain.DesktopNotifications,
+    check: suspend () -> String, status: (String) -> Unit,
+) {
+    var previous: List<Long>? = null
+    while (currentCoroutineContext().isActive) {
+        try {
+            val current = check().split(' ').map { it.toLong() }
+            require(current.size == 2 && current.all { it >= 0 })
+            val before = previous
+            previous = current
+            var hint = "Watching for new screenshots and completed Codex turns"
+            if (before != null) {
+                val changes = listOfNotNull(
+                    "Codex finished a turn".takeIf { current[0] > before[0] },
+                    "New screenshots in Results".takeIf { current[1] > before[1] },
+                )
+                if (changes.isNotEmpty()) {
+                    val sent = notifications.projectActivity(changes.joinToString(". "))
+                    if (!sent.accepted) hint = sent.message
+                }
+            }
+            status(hint)
+        } catch (e: CancellationException) { throw e } catch (_: Exception) {
+            status("Alerts unavailable. Reopen the writable terminal on an updated computer.")
+        }
+        delay(10_000)
+    }
+}
+
 @Composable
-internal fun ResultsButton(close: (() -> Unit)?, fetch: suspend (String) -> String) {
+internal fun ResultsButton(close: (() -> Unit)?, watch: String?, toggleWatch: (() -> Unit)?, fetch: suspend (String) -> String) {
     var open by remember { mutableStateOf(close != null) }
     var files by remember { mutableStateOf<List<PublishedFile>?>(null) }
     var failure by remember { mutableStateOf<String?>(null) }
@@ -113,25 +189,16 @@ internal fun ResultsButton(close: (() -> Unit)?, fetch: suspend (String) -> Stri
                     val scope = rememberCoroutineScope()
                     var selected by remember { mutableStateOf(setOf<String>()) }
                     val chosen = items.filter { it.id in selected }
+                    var job by remember { mutableStateOf<Job?>(null) }
                     var message by remember { mutableStateOf("") }
+                    var progress by remember { mutableFloatStateOf(0f) }
                     fun save(batch: List<PublishedFile>) {
                         if (saving || batch.isEmpty()) return
                         saving = true
-                        scope.launch {
-                            var completed = 0
-                            try {
-                                val folder = withContext(Dispatchers.IO) {
-                                    Files.createDirectories(Path.of(System.getProperty("user.home"), "Downloads"))
-                                }
-                                for (file in batch) {
-                                    message = "Saving ${completed + 1} of ${batch.size} · ${file.name}"
-                                    file.save(folder, fetch)
-                                    completed++
-                                }
-                                message = "Saved $completed to Downloads"
-                            } catch (e: CancellationException) { throw e } catch (_: Exception) {
-                                message = "Saved $completed of ${batch.size}. Check access and disk space."
-                            } finally { saving = false }
+                        progress = 0f
+                        job = scope.launch {
+                            try { downloadBatch(batch, fetch, { message = it }, { progress = it }) }
+                            finally { saving = false }
                         }
                     }
                     Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -153,8 +220,15 @@ internal fun ResultsButton(close: (() -> Unit)?, fetch: suspend (String) -> Stri
                             Text(if (showing.isNotEmpty()) "Save" else if (chosen.isEmpty()) "Save all" else "Save (${chosen.size})")
                         }
                     }
+                    if (toggleWatch != null && showing.isEmpty()) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Checkbox(watch != null, { toggleWatch() })
+                            Text(watch ?: "Notify me about screenshots and completed Codex turns in this session",
+                                style = MaterialTheme.typography.bodyMedium)
+                        }
+                    }
                     if (message.isNotBlank()) Text(message, style = MaterialTheme.typography.bodySmall)
-                    if (saving) LinearProgressIndicator(Modifier.fillMaxWidth())
+                    if (saving) DownloadProgress(progress) { job?.cancel() }
                     when {
                         showing.isNotEmpty() -> {
                             Row(Modifier.weight(1f), horizontalArrangement = Arrangement.spacedBy(12.dp)) {

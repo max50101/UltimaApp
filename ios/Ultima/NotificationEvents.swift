@@ -46,6 +46,35 @@ struct AlertHistory: Codable, Equatable {
     mutating func resetInbox() { inbox = nil }
 }
 
+// Encrypted S:<session> activity responses never include titles, filenames or terminal text.
+struct ProjectActivity: Codable, Equatable, Sendable {
+    let turns: Int64
+    let screenshots: Int64
+
+    init(_ text: String) throws {
+        let fields = text.components(separatedBy: " ")
+        guard fields.count == 2, let first = Int64(fields[0]), let second = Int64(fields[1]),
+              first >= 0, second >= 0 else { throw CocoaError(.fileReadCorruptFile) }
+        turns = first
+        screenshots = second
+    }
+
+    func message(since old: Self, codex: Bool, images: Bool) -> String? {
+        var changes = [String]()
+        if codex && turns > old.turns { changes.append("Codex finished a turn.") }
+        if images && screenshots > old.screenshots { changes.append("New screenshots in Results.") }
+        return changes.isEmpty ? nil : changes.joined(separator: " ")
+    }
+}
+
+struct ProjectWatch: Codable, Equatable, Sendable {
+    let owner: UUID
+    let host: UUID
+    let session: UUID
+    let counters: ProjectActivity
+    let expires: Date
+}
+
 struct WatchedCommand {
     let token = UUID().uuidString
 

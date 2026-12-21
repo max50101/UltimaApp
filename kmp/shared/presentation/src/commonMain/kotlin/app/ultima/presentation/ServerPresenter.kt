@@ -463,8 +463,8 @@ class ServerPresenter(
 
     suspend fun handle(intent: ServerIntent) {
         if (intent is ServerIntent.ManageHost) return localHost(intent.action)
-        if (intent == ServerIntent.PollServer) {
-            localHost(HostAction.STATUS)
+        if (intent == ServerIntent.PollServer || intent == ServerIntent.PollDevices) {
+            if (intent == ServerIntent.PollServer) localHost(HostAction.STATUS)
             if (!gate.tryLock()) return
             try {
                 val status = state.value.status
@@ -488,7 +488,7 @@ class ServerPresenter(
     private suspend fun handleLocked(intent: ServerIntent) = gate.withLock {
         protect {
             when (intent) {
-                ServerIntent.FindServers, ServerIntent.PollServer, is ServerIntent.ManageHost -> Unit
+                ServerIntent.FindServers, ServerIntent.PollServer, ServerIntent.PollDevices, is ServerIntent.ManageHost -> Unit
                 ServerIntent.DismissJoinWarning -> {
                     mutable.update { it.copy(joinWarning = null) }
                     return@protect

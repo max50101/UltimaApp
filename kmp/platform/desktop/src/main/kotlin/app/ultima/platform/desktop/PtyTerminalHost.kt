@@ -59,6 +59,11 @@ class PtyTerminalHost(
         checkNotNull(projects).results.browse(folder, query)
     }
 
+    override suspend fun activity(id: String) = withContext(Dispatchers.IO) {
+        val session = synchronized(lock) { checkNotNull(open[id]) }
+        session.activity(checkNotNull(projects).results)
+    }
+
     override suspend fun results(project: Boolean, id: String, query: String): String = withContext(Dispatchers.IO) {
         val registry = checkNotNull(projects)
         val owner = if (project) {
@@ -200,6 +205,15 @@ class PtyTerminalHost(
         @Volatile private var fromShell: String? = null
         private val titles = TitleScanner()
 
+        private var screenshots = emptySet<String>()
+        private var revision = 0L
+        @Synchronized fun activity(results: DesktopResults): Pair<Long, Long> {
+            val current = results.screenshots(project ?: ProjectRequest.ROOT, id)
+            if (current.any { it !in screenshots }) revision++
+            screenshots = current
+            return (if (project != null && !shell) titles.turns else 0L) to revision
+        }
+
         fun describe() =
             TerminalSession(id, named ?: fromShell ?: fallback, cols, rows, process.isAlive, named ?: fallback)
 
@@ -302,7 +316,9 @@ class PtyTerminalHost(
      * in raw output, also when the sequence is split between two chunks. Only the reader thread
      * of one session uses an instance.
      */
-    private class TitleScanner {
+    internal class TitleScanner {
+        @Volatile var turns = 0L
+            private set
         private var state = 0
         private var code = 0
         private val text = java.io.ByteArrayOutputStream()
@@ -321,12 +337,23 @@ class PtyTerminalHost(
                     2 ->
                         when {
                             value in '0'.code..'9'.code && code < 1000 -> code = code * 10 + (value - '0'.code)
+                            value == ';'.code && code == 9 -> state = 4
                             value == ';'.code && (code == 0 || code == 2) -> {
                                 text.reset()
                                 state = 3
                             }
                             else -> state = if (value == 0x1b) 1 else 0
                         }
+                    // OSC 9 is enabled by DesktopProjects for Codex turns. Ignore the payload.
+                    4 -> when (value) {
+                        7 -> { turns++; state = 0 }
+                        27 -> state = 5
+                    }
+                    5 -> {
+                        if (value == '\\'.code) turns++
+                        state = if (value == ']'.code) 2 else 0
+                        code = 0
+                    }
                     else ->
                         when {
                             value == 0x07 || value == 0x1b -> {

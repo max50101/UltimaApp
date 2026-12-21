@@ -20,6 +20,16 @@ import kotlinx.coroutines.runBlocking
 
 class PtyTerminalHostTest {
     @Test
+    fun codexSignalSurvivesSplitReadsAndNeverBecomesATitle() {
+        val scanner = PtyTerminalHost.TitleScanner()
+        assertNull(scanner.scan("\u001b]9;private".encodeToByteArray()))
+        assertEquals(0L, scanner.turns)
+        assertEquals("title", scanner.scan("\u0007\u001b]2;title\u0007\u001b]9;done\u001b".encodeToByteArray()))
+        assertNull(scanner.scan("\\\u0007".encodeToByteArray()))
+        assertEquals(2L, scanner.turns)
+    }
+
+    @Test
     fun projectGitOnlyAppliesACleanConfirmedFastForward() = runBlocking {
         val work = Files.createTempDirectory("ultima-git-test")
         val source = Files.createDirectory(work.resolve("source"))
@@ -109,7 +119,15 @@ class PtyTerminalHostTest {
             val request = ProjectRequest(ProjectOp.SHELL, created.rows.single().id)
             assertFailsWith<SyncFailure> { shell.startProject(request) { false } }
             assertTrue(shell.sessions.value.isEmpty())
-            val io = assertNotNull(shell.io(shell.startProject(request).id))
+            val session = shell.startProject(request).id
+            val io = assertNotNull(shell.io(session))
+            val outputDir = work.resolve("results").resolve(request.id).resolve(session)
+            assertEquals(0L to 0L, shell.activity(session))
+            Files.writeString(outputDir.resolve("plain.txt"), "not a screenshot")
+            assertEquals(0L to 0L, shell.activity(session))
+            Files.writeString(outputDir.resolve("capture.PNG"), "test")
+            assertEquals(0L to 1L, shell.activity(session))
+            assertEquals(0L to 1L, shell.activity(session))
             Capture(this, io).use { output ->
                 io.input("pwd\n".encodeToByteArray())
                 waitFor(output::text, path.toRealPath().toString())

@@ -33,6 +33,16 @@ final class TerminalTests: XCTestCase {
         XCTAssertTrue(bell.waitForExistence(timeout: 5))
     }
 
+    func testProjectActivityCountersArePrivateAndOnlyNotifyOnAdvances() throws {
+        let start = try ProjectActivity("3 5")
+        XCTAssertNil(start.message(since: start, codex: true, images: true))
+        let next = try ProjectActivity("4 6")
+        XCTAssertEqual(next.message(since: start, codex: true, images: false), "Codex finished a turn.")
+        XCTAssertEqual(next.message(since: start, codex: false, images: true), "New screenshots in Results.")
+        XCTAssertNil(start.message(since: next, codex: true, images: true))
+        for bad in ["-1 0", "1", "1 2 3", "text 3"] { XCTAssertThrowsError(try ProjectActivity(bad)) }
+    }
+
     func testNotificationHistory() throws {
         let phone = UUID(), desktop = UUID(), first = UUID(), second = UUID()
         func directory(_ age: Int64?, verified: Bool = true) throws -> DeviceDirectory {

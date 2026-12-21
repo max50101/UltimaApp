@@ -410,17 +410,18 @@ private fun ProjectDetail(
                     }
                 }
                 FlowRow(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                    Text("Saved chats", Modifier.padding(vertical = 10.dp), style = type.titleLarge)
+                    Text("Recent Codex chats", Modifier.padding(vertical = 10.dp), style = type.titleLarge)
                     TextButton({ request(ProjectOp.LATEST, "") }, enabled = enabled) { Text("Continue latest") }
                 }
                 if (chats == null) {
                     if (!state.busy) TextButton({ request(ProjectOp.CHATS, "") }, enabled = enabled) { Text("Load Codex chats") }
                 } else {
                     val saved = chats.rows.filter { row -> active.none { it.detail == row.id } }
+                    var expanded by remember(project.id, device) { mutableStateOf(false) }
                     if (saved.isEmpty() && !chats.more) Text("No other saved chats in this folder.",
                         style = type.bodyLarge, color = colors.onSurfaceVariant)
                     Column {
-                        for (row in saved) {
+                        for (row in if (expanded) saved else saved.take(4)) {
                             Row(Modifier.fillMaxWidth().clickable(enabled = enabled) { request(ProjectOp.RESUME, row.id) }
                                 .padding(horizontal = 8.dp, vertical = 13.dp), verticalAlignment = Alignment.CenterVertically,
                                 horizontalArrangement = Arrangement.spacedBy(12.dp)) {
@@ -431,7 +432,10 @@ private fun ProjectDetail(
                             HorizontalDivider(color = colors.outlineVariant)
                         }
                     }
-                    if (chats.more) TextButton({ request(ProjectOp.CHATS, chats.rows.size.toString()) }, enabled = enabled) {
+                    if (saved.size > 4) TextButton({ expanded = !expanded }) {
+                        Text(if (expanded) "Show recent only" else "Show all loaded chats (${saved.size})")
+                    }
+                    if (chats.more && (expanded || saved.size <= 4)) TextButton({ request(ProjectOp.CHATS, chats.rows.size.toString()) }, enabled = enabled) {
                         Text("Load more chats")
                     }
                 }

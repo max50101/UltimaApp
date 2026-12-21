@@ -23,6 +23,25 @@ class DesktopControllerTest {
             assertFalse(Files.exists(folder.resolve(file.name)))
             repeat(2) { file.save(folder) { "AQIDBA==" } }
             assertContentEquals(byteArrayOf(1, 2, 3, 4), Files.readAllBytes(folder.resolve("1-test.png")))
+            val large = file.copy(name = "large.png", size = 196609)
+            val chunks = mutableListOf<Int>()
+            val fetch: suspend (String) -> String = { query ->
+                java.util.Base64.getEncoder().encodeToString(ByteArray(if (query.endsWith(" 0")) 196608 else 1))
+            }
+            val download = launch {
+                large.save(folder, fetch) { bytes ->
+                    chunks.add(bytes)
+                    cancel()
+                }
+            }
+            download.join()
+            assertTrue(download.isCancelled)
+            assertEquals(listOf(196608), chunks)
+            assertEquals(2L, Files.list(folder).use { it.count() })
+            chunks.clear()
+            large.save(folder, fetch) { chunks.add(it) }
+            assertEquals(listOf(196608, 1), chunks)
+            assertEquals(196609L, Files.size(folder.resolve("large.png")))
         } finally { folder.toFile().deleteRecursively() }
     }
 

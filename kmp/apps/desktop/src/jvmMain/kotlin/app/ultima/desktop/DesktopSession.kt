@@ -164,8 +164,12 @@ internal class DesktopSession(
     override suspend fun stopFolder(id: String) = terminalSharing.stopFolder(id)
     override suspend fun localFiles(folder: SharedFolder, query: String) = terminalHost.folderFiles(folder, query)
     override suspend fun results(device: String?, scope: String, query: String): String =
-        if (device == null) terminalHost.results(scope.startsWith("P:"), scope.drop(2), query)
-        else terminalSharing.results(device, scope, query)
+        when {
+            device != null -> terminalSharing.results(device, scope, query)
+            scope.startsWith("S:") && query == "activity" ->
+                terminalHost.activity(scope.drop(2)).let { "${it.first} ${it.second}" }
+            else -> terminalHost.results(scope.startsWith("P:"), scope.drop(2), query)
+        }
 
     override fun terminalIo(id: String) = terminalHost.io(id)
 

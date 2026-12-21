@@ -82,6 +82,7 @@ final class Workspace {
     var gitLinks: [UUID: [String: ProjectLink]] = [:]
     var projectVisits: [UUID: [ProjectVisit]] = [:]
     var projectHost: UUID?
+    var requestedGallery: (host: UUID, project: ProjectItem)?
     var nextProjectRequest: ContinuousClock.Instant?
     var history = TerminalHistory()
     private(set) var requested: ViewerTarget?
@@ -89,6 +90,7 @@ final class Workspace {
     func clearSessions() {
         startPasswords = RemoteStartPasswords()
         projectNames = [:]
+        requestedGallery = nil
         gitLinks = [:]
         projectVisits = [:]
         projectHost = nil
@@ -131,7 +133,8 @@ final class Workspace {
     private(set) var computerID: UUID?
     var verifying: AccountDevice?
 
-    func openProjects(on computer: UUID) {
+    func openProjects(on computer: UUID, results: ProjectItem? = nil) {
+        requestedGallery = results.map { (computer, $0) }
         projectHost = computer
         tab = .projects
     }
@@ -358,6 +361,7 @@ private struct WorkspaceTabs: View {
             }
         }
         .onChange(of: workspace.tab) { _, tab in
+            if tab != .projects { workspace.requestedGallery = nil }
             if tab == .home, case .connected = workspace.status {
                 Task { await workspace.refresh() }
             }
@@ -402,6 +406,9 @@ private struct WorkspaceTabs: View {
                     continue
                 }
                 await workspace.refresh()
+                if workspace.tab == .home || workspace.tab == .tasks {
+                    await alerts.checkActivity()
+                }
             }
         }
     }

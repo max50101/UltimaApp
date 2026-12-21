@@ -120,6 +120,8 @@ interface TerminalIo {
 
 /** Shell sessions started and owned by this application; nothing here uses the network. */
 interface TerminalHost {
+    /** Completed Codex turns and screenshot revisions only, never terminal output or filenames. */
+    suspend fun activity(id: String): Pair<Long, Long> = error("Activity unavailable")
     suspend fun folderFiles(folder: SharedFolder, query: String): String = error("Files unavailable")
     /** Read explicitly published outputs. Never interprets a viewer-supplied path. */
     suspend fun results(project: Boolean, id: String, query: String): String = error("Results unavailable")

@@ -239,6 +239,15 @@ struct LiveTerminals: View {
                         let text = try await stream.results("S:" + terminal.sessionId, "list")
                         try Task.checkCancellation()
                         publishedCount = try PublishedResult.parse(text).count
+                        let alerts = UltimaAlerts.shared
+                        if alerts.enabled, alerts.codexTurns, isProjectCodex(terminal),
+                           let host = UUID(uuidString: terminal.sourceDeviceId),
+                           let session = UUID(uuidString: terminal.sessionId),
+                           case .connected(let directory) = workspace.status, directory.verifiedIDs.contains(host),
+                           let reply = try? await stream.results("S:" + terminal.sessionId, "activity"),
+                           let counters = try? ProjectActivity(reply), !Task.isCancelled {
+                            alerts.observeProject(counters, owner: directory.local.id, host: host, session: session, live: true)
+                        }
                         try await Task.sleep(for: .seconds(5))
                     } catch {
                         do { try await Task.sleep(for: .seconds(20)) } catch { return }
@@ -913,7 +922,8 @@ struct LiveTerminals: View {
                         }
                         if value.notificationCount > (screen?.notificationCount ?? 0),
                            phase == .active, UltimaAlerts.shared.codexTurns,
-                           let terminal = activeTerminal, isProjectCodex(terminal) {
+                           let terminal = activeTerminal, isProjectCodex(terminal),
+                           !UltimaAlerts.shared.watching(terminal.sessionId) {
                             UltimaAlerts.shared.post("Codex finished a turn.")
                         }
                         if let success = watched?.result(in: value.recentLines) {

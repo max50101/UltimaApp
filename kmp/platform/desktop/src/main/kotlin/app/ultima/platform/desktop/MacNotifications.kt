@@ -30,6 +30,9 @@ class MacNotifications(private val tool: Path = Path.of("/usr/bin/osascript")) :
     override suspend fun submit(reminder: Reminder): NotificationSubmission =
         submit(reminder.title, "Task reminder · ${reminder.localDateTime} (${reminder.zoneId})")
 
+    override suspend fun projectActivity(message: String): NotificationSubmission =
+        submit("Ultima · Projects", message)
+
     override suspend fun connection(device: String): NotificationSubmission =
         submit("Remote access", "Connected · $device")
 

@@ -237,10 +237,29 @@ internal fun DesktopApplication(controller: DesktopController, exit: () -> Unit)
                             remember(session) {
                                 session.terminalState.map { it.preferences.fontSize }.distinctUntilChanged()
                             }
-                        val locations = remember(session) { FileLocations() }
+                        val owner = serverState.status.account?.deviceId
+                        val locations = remember(session, owner) { FileLocations(FileFavorites(session.directory, owner)) }
+                        LaunchedEffect(locations) { locations.restore() }
+                        val watches = remember(session, owner) { mutableStateMapOf<Pair<String?, String>, String>() }
+                        val notifier = remember { app.ultima.platform.desktop.desktopNotifications() }
+                        for (target in watches.keys.toList()) key(target) {
+                            val (host, source) = target
+                            val id = source.drop(2)
+                            val valid = if (host == null) terminalState.sessions.any { it.id == id && it.running }
+                                else terminalState.sharing.remote.any { it.id == id && it.sourceDeviceId == host && it.input }
+                            LaunchedEffect(valid) {
+                                if (!valid) watches.remove(target)
+                                else monitorActivity(notifier, { session.results(host, source, "activity") }) {
+                                    watches[target] = it
+                                }
+                            }
+                        }
                         val resultButton: @Composable (String?, String, (() -> Unit)?) -> Unit = { device, scope, close ->
                             key(session, device, scope) {
-                                ResultsButton(close) { query -> session.results(device, scope, query) }
+                                val target = device to scope
+                                ResultsButton(close, watches[target], if (scope.startsWith("S:")) ({
+                                    if (target in watches) watches.remove(target) else watches[target] = "Connecting…"
+                                }) else null) { query -> session.results(device, scope, query) }
                             }
                         }
                         key(state.directory) {
@@ -278,7 +297,7 @@ internal fun DesktopApplication(controller: DesktopController, exit: () -> Unit)
                                 },
                                 terminals = terminalState,
                                 fileBrowser = { transfers, projects ->
-                                    FilesWorkspace(session, locations, terminalState.sharing, transfers, projects)
+                                    FilesWorkspace(session, locations, terminalState.sharing, serverState.status, transfers, projects)
                                 },
                                 onTerminals = controller::sendTerminals,
                                 terminalSurface = { terminal, modifier ->

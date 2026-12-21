@@ -17,7 +17,57 @@ final class UltimaAlerts: NSObject, UNUserNotificationCenterDelegate {
         didSet { UserDefaults.standard.set(reminders, forKey: "alerts.reminders") }
     }
     var codexTurns = UserDefaults.standard.bool(forKey: "alerts.codexTurns") {
-        didSet { UserDefaults.standard.set(codexTurns, forKey: "alerts.codexTurns") }
+        didSet {
+            UserDefaults.standard.set(codexTurns, forKey: "alerts.codexTurns")
+            if !codexTurns { forgetWatch() }
+            schedule()
+        }
+    }
+    private var watch = UserDefaults.standard.data(forKey: "alerts.projectWatch")
+        .flatMap { try? JSONDecoder().decode(ProjectWatch.self, from: $0) }
+    private var checkingActivity = false
+
+    func forgetWatch() {
+        watch = nil
+        UserDefaults.standard.removeObject(forKey: "alerts.projectWatch")
+    }
+
+    var watchingProject: Bool { (watch?.expires ?? .distantPast) > Date() }
+
+    func watching(_ session: String) -> Bool {
+        guard let watch else { return false }
+        return watch.session.wireID == session && watch.expires > Date()
+    }
+
+    func observeProject(_ counters: ProjectActivity, owner: UUID, host: UUID, session: UUID, live: Bool) {
+        guard enabled, codexTurns else { return }
+        let old = watch
+        let same = old?.owner == owner && old?.host == host && watching(session.wireID)
+        if !live && !same { return }
+        if same, let old {
+            if let message = counters.message(since: old.counters, codex: codexTurns, images: files) { post(message) }
+            if counters == old.counters && (!live || old.expires.timeIntervalSinceNow > 23 * 3600) { return }
+        }
+        let expiry = live ? Date().addingTimeInterval(86400) : old?.expires ?? Date()
+        watch = ProjectWatch(owner: owner, host: host, session: session, counters: counters, expires: expiry)
+        UserDefaults.standard.set(try? JSONEncoder().encode(watch), forKey: "alerts.projectWatch")
+        if !same { schedule() }
+    }
+
+    func checkActivity() async {
+        guard enabled, codexTurns, !checkingActivity, let target = watch else { return }
+        guard target.expires > Date() else { forgetWatch(); return }
+        checkingActivity = true
+        defer { checkingActivity = false }
+        do {
+            let counters = try await TerminalStream().checkActivity(target)
+            guard !Task.isCancelled, target == watch else { return }
+            observeProject(counters, owner: target.owner, host: target.host, session: target.session, live: false)
+        } catch StartError.denied {
+            if target == watch { forgetWatch() }
+        } catch {
+            // An offline computer or a delayed background refresh leaves the previous baseline intact.
+        }
     }
     var commands = UserDefaults.standard.object(forKey: "alerts.commands") as? Bool ?? true {
         didSet { UserDefaults.standard.set(commands, forKey: "alerts.commands") }
@@ -62,6 +112,7 @@ final class UltimaAlerts: NSObject, UNUserNotificationCenterDelegate {
     func disable() {
         enabled = false
         UserDefaults.standard.set(false, forKey: "alerts.enabled")
+        forgetWatch()
         history = AlertHistory()
         UserDefaults.standard.removeObject(forKey: historyKey)
         center.removeAllDeliveredNotifications()
@@ -88,6 +139,9 @@ final class UltimaAlerts: NSObject, UNUserNotificationCenterDelegate {
     }
 
     func observe(_ directory: DeviceDirectory) {
+        if let watch, watch.owner != directory.local.id || !directory.verifiedIDs.contains(watch.host) {
+            forgetWatch()
+        }
         guard enabled, desktops else { return }
         let previous = history
         if let message = history.desktops(directory) { post(message) }
@@ -97,7 +151,7 @@ final class UltimaAlerts: NSObject, UNUserNotificationCenterDelegate {
     private func schedule() {
         BGTaskScheduler.shared.cancel(taskRequestWithIdentifier: Self.refreshID)
         issue = nil
-        guard enabled, desktops || files else { return }
+        guard enabled, desktops || files || (codexTurns && watch != nil) else { return }
         let request = BGAppRefreshTaskRequest(identifier: Self.refreshID)
         request.earliestBeginDate = Date(timeIntervalSinceNow: 900)
         do { try BGTaskScheduler.shared.submit(request) }
@@ -107,8 +161,9 @@ final class UltimaAlerts: NSObject, UNUserNotificationCenterDelegate {
     func backgroundRefresh() async {
         await checkPermission()
         schedule()
-        guard enabled, desktops || files else { return }
-        if desktops { await checkDesktops() }
+        guard enabled else { return }
+        await checkActivity()
+        if desktops && !Task.isCancelled { await checkDesktops() }
         if files, !Task.isCancelled, let account = try? await PairingClient().load() {
             await checkInbox(account.identity.deviceId)
         }
@@ -162,8 +217,12 @@ struct NotificationPreferencesView: View {
                     Toggle("Task reminders", isOn: $alerts.reminders)
                     Toggle("Watched commands", isOn: $alerts.commands)
                     Toggle("Codex turn completed", isOn: $alerts.codexTurns)
+                    if alerts.watchingProject {
+                        Label("Watching the last project chat", systemImage: "bell.badge")
+                            .font(.footnote).foregroundStyle(.secondary)
+                    }
                 } footer: {
-                    Text("Desktop and Inbox checks run while Ultima is open and when iOS allows background refresh. For commands, choose Run & notify in Draft mode and keep the terminal open. For Codex alerts, keep the live project chat open in Ultima. Alerts hide chat text.")
+                    Text("Desktop and Inbox checks run while Ultima is open and when iOS allows background refresh. For commands, choose Run & notify in Draft mode and keep the terminal open. Open a writable Codex chat from Projects to watch it for up to 24 hours. Ultima checks the last watched chat when iOS allows background refresh. Keep the computer running. Enable file alerts for new screenshots too.")
                 }
             }
             .navigationTitle("Notifications")

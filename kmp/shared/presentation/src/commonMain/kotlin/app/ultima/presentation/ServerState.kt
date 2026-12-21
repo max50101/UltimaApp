@@ -84,6 +84,7 @@ data class JoinView(
 
 sealed interface ServerIntent {
     data object PollServer : ServerIntent
+    data object PollDevices : ServerIntent
     data class ManageHost(val action: HostAction) : ServerIntent
     data class Pair(
         val connection: ServerConnection,

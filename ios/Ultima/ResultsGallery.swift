@@ -13,7 +13,7 @@ struct ResultPoll: Equatable {
     let paused: Bool
 }
 
-struct PublishedResult: Identifiable, Sendable {
+struct PublishedResult: Identifiable, Sendable, Codable {
     let id: String
     let size: Int
     let date: Date
@@ -41,7 +41,8 @@ struct PublishedResult: Identifiable, Sendable {
         }
     }
 
-    func download(from stream: TerminalStream, scope: String) async throws -> Data {
+    func download(from stream: TerminalStream, scope: String,
+                  progress: (@MainActor @Sendable (Int) -> Void)? = nil) async throws -> Data {
         var data = Data()
         while data.count < size {
             try Task.checkCancellation()
@@ -49,6 +50,7 @@ struct PublishedResult: Identifiable, Sendable {
             guard let block = Data(base64Encoded: text), block.count == min(196608, size - data.count)
             else { throw StartError.invalid }
             data.append(block)
+            await progress?(data.count)
         }
         return data
     }
@@ -77,6 +79,8 @@ struct ResultsGallery: View {
     var navigate: ((FileLocation) -> Void)? = nil
     @State private var page = 0
     @State private var more = false
+    @State private var progress = 0.0
+    @State private var screenshotsOnly = false
     @State private var query = ""
     @State private var newest = false
     @State private var document: URL?
@@ -95,7 +99,7 @@ struct ResultsGallery: View {
     @State private var saving: Task<Void, Never>?
     @State private var folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
     private var visible: [PublishedResult] {
-        let matches = files.filter { query.isEmpty || $0.name.localizedCaseInsensitiveContains(query) }
+        let matches = files.filter { (!screenshotsOnly || $0.image) && (query.isEmpty || $0.name.localizedCaseInsensitiveContains(query)) }
         return newest ? matches.sorted { $0.date > $1.date } : matches
     }
     private var images: [PublishedResult] { visible.filter(\.image) }
@@ -109,6 +113,13 @@ struct ResultsGallery: View {
             VStack(spacing: 8) {
                 if preview == nil, let location, let locations {
                     browserControls(location, locations)
+                } else if preview == nil, location == nil, !files.isEmpty {
+                    Picker("Show results", selection: $screenshotsOnly) {
+                        Text("All (\(files.count))").tag(false)
+                        Text("Screenshots (\(files.filter(\.image).count))").tag(true)
+                    }
+                    .pickerStyle(.segmented).padding(.horizontal)
+                    .onChange(of: screenshotsOnly) { selected.removeAll() }
                 }
                 if let preview {
                     viewer(preview)
@@ -124,7 +135,9 @@ struct ResultsGallery: View {
                             description: Text("Ask Codex to run ultima publish screenshot.png in your Ultima terminal.")) }
                     }
                 } else if visible.isEmpty {
-                    ContentUnavailableView.search(text: query)
+                    if screenshotsOnly && query.isEmpty {
+                        ContentUnavailableView("No screenshots", systemImage: "photo.stack")
+                    } else { ContentUnavailableView.search(text: query) }
                 } else {
                     ScrollView {
                         if locations?.grid == false {
@@ -143,7 +156,11 @@ struct ResultsGallery: View {
                 }
                 if !status.isEmpty { Text(status).font(.footnote).padding(.horizontal) }
                 if saving != nil {
-                    HStack { ProgressView(); Button("Cancel") { saving?.cancel() } }.frame(minHeight: 44)
+                    HStack {
+                        ProgressView(value: progress)
+                        Text(progress, format: .percent.precision(.fractionLength(0))).monospacedDigit()
+                        Button("Cancel") { saving?.cancel() }
+                    }.frame(minHeight: 44).padding(.horizontal)
                 } else if !batch.isEmpty {
                     HStack(spacing: 20) {
                         Button("Share", systemImage: "square.and.arrow.up") { save(batch, share: true) }
@@ -327,7 +344,7 @@ struct ResultsGallery: View {
             try Task.checkCancellation()
             more = rows.count > 200
             let list = Array(rows.prefix(200))
-            if status.hasPrefix("Results unavailable") { status = "" }
+            if status.hasPrefix("Results unavailable") || status.hasPrefix("Folder unavailable") { status = "" }
             files = list
             selected.formIntersection(list.map(\.id))
             thumbs = thumbs.filter { pair in list.contains { $0.id == pair.key } }
@@ -376,8 +393,11 @@ struct ResultsGallery: View {
 
     private func save(_ items: [PublishedResult], photos: Bool = false, share: Bool = false, inspect: Bool = false) {
         guard saving == nil else { return }
+        progress = 0
         saving = Task {
             defer { saving = nil }
+            let total = Double(items.reduce(0) { $0 + $1.size })
+            var completed = 0
             do {
                 try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
                 var urls: [URL] = []
@@ -385,7 +405,14 @@ struct ResultsGallery: View {
                     status = "Downloading \(i + 1) of \(items.count)"
                     let bytes: Data
                     if let original, original.id == file.id { bytes = original.data }
-                    else { bytes = try await file.download(from: stream, scope: scope) }
+                    else {
+                        let previous = completed
+                        bytes = try await file.download(from: stream, scope: scope) { count in
+                            progress = Double(previous + count) / total
+                        }
+                    }
+                    completed += file.size
+                    progress = Double(completed) / total
                     try Task.checkCancellation()
                     var url = folder.appendingPathComponent(file.name)
                     var counter = 0

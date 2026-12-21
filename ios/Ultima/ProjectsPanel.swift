@@ -239,7 +239,11 @@ struct ProjectsPanel: View {
             pending = nil
             confirmingPull = false
             adding = false
-            if grant != nil && !needsPassword {
+            if grant != nil, let gallery = workspace.requestedGallery, gallery.host == host.id {
+                workspace.requestedGallery = nil
+                selected = gallery.project
+                send(.results, project: gallery.project)
+            } else if grant != nil && !needsPassword {
                 if let selected { send(.overview, project: selected) }
                 else { send(.list) }
             }
@@ -377,6 +381,19 @@ struct ProjectsPanel: View {
         return rows
     }
 
+    private func highlightedPatch(_ patch: String) -> AttributedString {
+        var result = AttributedString()
+        for (i, line) in patch.components(separatedBy: "\n").enumerated() {
+            if i > 0 { result.append(AttributedString("\n")) }
+            var part = AttributedString(line)
+            if line.hasPrefix("@@") { part.foregroundColor = Color.brand }
+            else if line.hasPrefix("+") { part.foregroundColor = Color(uiColor: .systemGreen) }
+            else if line.hasPrefix("-") { part.foregroundColor = Color(uiColor: .systemRed) }
+            result.append(part)
+        }
+        return result
+    }
+
     @ViewBuilder private func gitDetails(_ report: ProjectGitReport) -> some View {
         if let link = report.link {
             let peers = linkedCopies(link)
@@ -392,7 +409,7 @@ struct ProjectsPanel: View {
         }
         if let patch = report.patch {
             ScrollView([.horizontal, .vertical]) {
-                Text(verbatim: patch).font(.system(.caption, design: .monospaced)).textSelection(.enabled)
+                Text(highlightedPatch(patch)).font(.system(.footnote, design: .monospaced)).textSelection(.enabled)
                     .fixedSize().padding(10)
             }.frame(maxWidth: .infinity).frame(height: 220)
                 .background(Color(uiColor: .tertiarySystemFill), in: .rect(cornerRadius: 12))
@@ -515,7 +532,7 @@ struct ProjectsPanel: View {
             }
         }
         HStack {
-            Text("Saved chats").font(.title3.bold())
+            Text("Recent Codex chats").font(.title3.bold())
             Spacer()
             Button("See all") { picker = true }.disabled(busy)
         }

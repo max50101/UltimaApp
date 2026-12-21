@@ -452,7 +452,8 @@ struct StartExchange {
         response = nil
         let plain = try reader.open(bytes, counter: 0, aad: Data("start-result".utf8))
         guard let value = String(data: plain, encoding: .utf8) else { throw StartError.invalid }
-        if fileRequest != nil {
+        if let fileRequest {
+            if fileRequest.hasSuffix(" activity") && value == "denied" { throw StartError.denied }
             guard value.hasPrefix("ok/") else { throw StartError.unavailable }
             return [String(value.dropFirst(3))]
         }

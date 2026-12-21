@@ -8,6 +8,10 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.buildAnnotatedString
+import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.unit.dp
 import app.ultima.domain.*
@@ -63,6 +67,14 @@ internal fun ProjectGitPanel(
             ProjectOp.GIT_BRANCHES to "Branches", ProjectOp.GIT_SYNC to "Sync", ProjectOp.GIT_FETCH to "Fetch")) {
             AppOutlinedButton({ request(op, "") }, enabled = enabled) { Text(label) }
         }
+        for (op in listOf(ProjectOp.GIT_COMMIT, ProjectOp.GIT_PUSH)) {
+            val action = report?.actions?.find { it.op == op }
+            val commit = op == ProjectOp.GIT_COMMIT
+            AppOutlinedButton({
+                if (action != null) pending = action
+                else request(if (commit) ProjectOp.GIT_CHANGES else ProjectOp.GIT_SYNC, "")
+            }, enabled = enabled) { Text(action?.label ?: if (commit) "Review commit" else "Review push") }
+        }
         report?.pull?.let { token ->
             AppButton({ pending = ProjectGitAction(ProjectOp.GIT_PULL, "Pull fetched changes", token) },
                 enabled = enabled) { Text("Pull") }
@@ -86,13 +98,25 @@ internal fun ProjectGitPanel(
     }
     report.patch?.let { patch ->
         SelectionContainer {
-            Text(patch, Modifier.fillMaxWidth().background(colors.surfaceContainer, RoundedCornerShape(10.dp))
+            val styled = buildAnnotatedString {
+                patch.lines().forEachIndexed { index, line ->
+                    if (index > 0) append("\n")
+                    val tint = when {
+                        line.startsWith("@@") -> colors.primary
+                        line.startsWith("+") -> Color(0xFF17673D)
+                        line.startsWith("-") -> colors.error
+                        else -> colors.onSurface
+                    }
+                    withStyle(SpanStyle(color = tint)) { append(line) }
+                }
+            }
+            Text(styled, Modifier.fillMaxWidth().background(colors.surfaceContainer, RoundedCornerShape(10.dp))
                 .horizontalScroll(rememberScrollState()).padding(14.dp),
                 fontFamily = FontFamily.Monospace, style = type.bodyMedium)
         }
     }
     Column {
-        report.actions.forEach { action ->
+        report.actions.filterNot { it.op == ProjectOp.GIT_COMMIT || it.op == ProjectOp.GIT_PUSH }.forEach { action ->
             HorizontalDivider(color = colors.outlineVariant)
             Row(Modifier.fillMaxWidth().clickable(enabled = enabled) {
                 if (action.op.needsConfirmation) pending = action else request(action.op, action.argument)

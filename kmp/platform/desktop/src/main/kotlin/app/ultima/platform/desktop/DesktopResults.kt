@@ -125,6 +125,10 @@ internal class DesktopResults(private val workspace: Path) {
         }.sortedWith(compareByDescending<Item> { it.time }.thenBy { it.name }).take(100)
     }
 
+    fun screenshots(owner: String, session: String): Set<String> =
+        index(owner, session).filter { it.name.substringAfterLast('.').lowercase() in setOf("png", "jpg", "jpeg") }
+            .mapTo(mutableSetOf()) { it.id }
+
     fun read(owner: String, session: String?, query: String): String {
         require(ProjectRequest.uuid.matches(owner) && (session == null || ProjectRequest.uuid.matches(session)))
         if (query == "list") {
