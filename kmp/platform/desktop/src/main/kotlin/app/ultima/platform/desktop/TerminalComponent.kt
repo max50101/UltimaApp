@@ -105,7 +105,13 @@ class TerminalComponent(
 
     // Lives exactly as long as this widget; dispose() cancels it.
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
-    private val connector = Connector(io)
+    private val connector = Connector(io, grid != null)
+    private var target: TermSize? = null
+    private val sendViewport = javax.swing.Timer(300) {
+        target?.let { size ->
+            if (component.isShowing && fixed != size) io.resize(size.columns, size.rows)
+        }
+    }.apply { isRepeats = false }
     private val settings = DarkSettings()
     private val initial = TermSize(initialGrid.first, initialGrid.second)
     @Volatile private var fixed: TermSize? = initial.takeIf { grid != null }
@@ -118,7 +124,7 @@ class TerminalComponent(
                 viewport.background = java.awt.Color(0x15, 0x1A, 0x24)
                 addComponentListener(
                     object : ComponentAdapter() {
-                        override fun componentResized(event: ComponentEvent) = fit()
+                        override fun componentResized(event: ComponentEvent) = fit(requestSize = true)
                     }
                 )
             }
@@ -141,7 +147,7 @@ class TerminalComponent(
                     // bounds after a menu closes. Neither guarantees a componentResized event.
                     SwingUtilities.invokeLater {
                         if (isShowing) {
-                            if (fixed != null) fit() else refit()
+                            if (fixed != null) fit(requestSize = true) else refit()
                             revalidate()
                             repaint()
                         }
@@ -169,8 +175,8 @@ class TerminalComponent(
         fun refit(): Dimension
     }
 
-    /** Keep the source grid intact. An explicit zoom above normal must work even in a small viewport. */
-    private fun fit() {
+    /** Keep parsing at the confirmed source grid until the host accepts our viewport. */
+    private fun fit(requestSize: Boolean = false) {
         val size = fixed ?: return
         val pane = scroller ?: return
         if (pane.width <= 0 || pane.height <= 0) return
@@ -182,8 +188,23 @@ class TerminalComponent(
             return Dimension(size.columns * cell.width + bar + 2 * EDGE, size.rows * cell.height + 2 * EDGE)
         }
 
-        // Recompute from the available area in both directions. A small remote PTY can use
-        // the space recovered from the emulator without changing the source's row wrapping.
+        // Use the chosen font, never the temporary fit font, to calculate the requested grid.
+        // Only a sole writable creator can resize the host. Other viewers keep the fit fallback.
+        val preferred = base.toInt()
+        settings.fontSize = base
+        val cell = panel.refit()
+        val cols = (pane.width - bar - 2 * EDGE) / cell.width.coerceAtLeast(1)
+        val rows = (pane.height - 2 * EDGE) / cell.height.coerceAtLeast(1)
+        target = if (cols >= 20 && rows >= 5) TermSize(cols, rows) else null
+        if (requestSize) sendViewport.restart()
+        if (target == size) {
+            widget.preferredSize = measure(preferred)
+            pane.viewport.revalidate()
+            pane.viewport.repaint()
+            return
+        }
+
+        // Passive mirrors fit the existing source grid without changing line wrapping.
         var low = MIN_FIT_FONT
         var high = MAX_FIT_FONT
         while (low < high) {
@@ -205,7 +226,7 @@ class TerminalComponent(
                 font.collect { size ->
                     SwingUtilities.invokeLater {
                         base = size.toFloat()
-                        if (fixed != null) fit()
+                        if (fixed != null) fit(requestSize = true)
                         else {
                             settings.fontSize = base
                             (widget.terminalPanel as Refit).refit()
@@ -256,12 +277,13 @@ class TerminalComponent(
     }
 
     fun dispose() {
+        sendViewport.stop()
         scope.cancel()
         connector.end()
         widget.close()
     }
 
-    private class Connector(private val io: TerminalIo) : TtyConnector {
+    private class Connector(private val io: TerminalIo, private val mirror: Boolean) : TtyConnector {
         private val chunks = LinkedBlockingQueue<ByteArray>()
         private val finished = CountDownLatch(1)
         private val reader =
@@ -320,7 +342,10 @@ class TerminalComponent(
 
         override fun isConnected() = finished.count > 0
 
-        override fun resize(termSize: TermSize) = io.resize(termSize.columns, termSize.rows)
+        override fun resize(termSize: TermSize) {
+            // Acknowledgements from the host must not feed back as new resize requests.
+            if (!mirror) io.resize(termSize.columns, termSize.rows)
+        }
 
         override fun waitFor(): Int {
             finished.await()

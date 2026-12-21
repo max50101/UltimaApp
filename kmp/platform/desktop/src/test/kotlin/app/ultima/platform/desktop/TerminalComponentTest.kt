@@ -160,6 +160,48 @@ class TerminalComponentTest {
     }
 
     @Test
+    fun remoteWindowRequestsItsUsableAreaAndWaitsForAcknowledgement() = runBlocking {
+        Assume.assumeFalse("Needs a display", GraphicsEnvironment.isHeadless())
+        val grid = MutableStateFlow(80 to 24)
+        val font = MutableStateFlow(14)
+        val requests = CopyOnWriteArrayList<Pair<Int, Int>>()
+        val io = object : TerminalIo {
+            override val output = emptyFlow<ByteArray>()
+            override fun screenThenOutput(maxBytes: Int) = output
+            override fun input(bytes: ByteArray) = Unit
+            override fun resize(cols: Int, rows: Int) { requests += cols to rows }
+        }
+        lateinit var terminal: TerminalComponent
+        lateinit var window: javax.swing.JFrame
+        SwingUtilities.invokeAndWait {
+            terminal = TerminalComponent(io, grid, font)
+            window = javax.swing.JFrame()
+            window.isUndecorated = true
+            window.isAutoRequestFocus = false
+            window.add(terminal.component)
+            window.setBounds(-4000, -4000, 1200, 700)
+            window.isVisible = true
+        }
+        try {
+            val widget = (terminal.component as javax.swing.JScrollPane).viewport.view as JediTermWidget
+            withTimeout(5000) { while (requests.isEmpty()) delay(30) }
+            val large = requests.last()
+            assertTrue(large.first > 80 && large.second > 24, "received $large")
+            assertEquals(80, widget.terminalTextBuffer.width)
+            grid.value = large
+            withTimeout(5000) { while (widget.terminalTextBuffer.width != large.first) delay(30) }
+            val before = requests.size
+            delay(450)
+            assertEquals(before, requests.size)
+            font.value = 20
+            withTimeout(5000) { while (requests.last() == large) delay(30) }
+            assertTrue(requests.last().first < large.first)
+        } finally {
+            SwingUtilities.invokeAndWait { window.dispose(); terminal.dispose() }
+        }
+    }
+
+    @Test
     fun aWatchedTerminalIsHeldToTheGridOfItsSourceWhateverTheWindowSize() = runBlocking {
         Assume.assumeFalse("Needs a display", GraphicsEnvironment.isHeadless())
         val io =

@@ -165,6 +165,8 @@ class PtyTerminalHostTest {
                             dict(id='$id', cwd=params['cwd'], name='My chat', updatedAt=150)]
                         print(json.dumps(dict(id=msg['id'],result=dict(data=data))),flush=True)
                 else:
+                    output = os.environ['ULTIMA_OUTPUT_DIR']
+                    assert os.path.isdir(output)
                     print(' '.join(sys.argv[1:]),os.getcwd(),flush=True)
                     input()
             """.trimIndent())
@@ -185,6 +187,7 @@ class PtyTerminalHostTest {
             val opened = shell.startProject(ProjectRequest(ProjectOp.LATEST, project.id))
             Capture(this, assertNotNull(shell.io(opened.id))).use { output ->
                 waitFor(output::text, "resume $id")
+                assertFalse("--add-dir" in output.text())
                 assertContains(output.text(), """tui.notifications=["agent-turn-complete"]""")
                 assertContains(output.text(), "tui.notification_method=\"osc9\"")
                 assertContains(output.text(), "tui.notification_condition=\"always\"")
@@ -209,6 +212,17 @@ class PtyTerminalHostTest {
             shell.close(opened.id)
             assertTrue(shell.projects(sessions, false).rows.isEmpty())
             assertFailsWith<SyncFailure> { shell.projects(changes, false) }
+
+            val resumed = shell.startProject(ProjectRequest(ProjectOp.RESUME, project.id, id))
+            Capture(this, assertNotNull(shell.io(resumed.id))).use { output ->
+                waitFor(output::text, "resume $id")
+                assertFalse("--add-dir" in output.text())
+            }
+            val fresh = shell.startProject(ProjectRequest(ProjectOp.NEW, project.id))
+            Capture(this, assertNotNull(shell.io(fresh.id))).use { output ->
+                waitFor(output::text, "--add-dir ")
+                assertContains(output.text(), fresh.id)
+            }
             Unit
         } finally {
             shell.closeAll()

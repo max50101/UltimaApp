@@ -175,7 +175,7 @@ internal class SecureRelay(private val account: LinkedAccount, private val ident
 
     /** Capture authorization at enqueue time. A backlog must never be sealed with a
      * replacement key after a permission change, reattachment or reconnection. */
-    class Queued(val frame: TerminalFrame, val epoch: Any?)
+    class Queued(val frame: TerminalFrame, val epoch: Any?, val viewport: Size? = null)
 
     @Synchronized
     fun inputEpoch(source: String, id: String, screen: Boolean = false): Any? =
@@ -191,6 +191,10 @@ internal class SecureRelay(private val account: LinkedAccount, private val ident
     fun outgoing(queued: Queued): List<TerminalFrame> {
         if (queued.frame is Input || queued.frame is ScreenInput) {
             if (queued.epoch == null || queued.epoch !== queue(queued.frame).epoch) return emptyList()
+        }
+        queued.viewport?.let { size ->
+            val input = queued.frame as Input
+            return listOfNotNull(resize(input.sourceDeviceId, input.sessionId, size))
         }
         return outgoing(queued.frame)
     }

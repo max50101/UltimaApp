@@ -711,6 +711,17 @@ class DesktopTerminalSharing(
             private val key = RemoteKey(remote.sourceDeviceId, remote.id)
             /** Collectors of [output]; typing is sent only while someone watches. */
             private val watching = java.util.concurrent.atomic.AtomicInteger()
+            @Volatile private var viewport: SecureRelay.Size? = null
+
+            private fun requestSize() {
+                val size = viewport ?: return
+                val line = outbound ?: return
+                if (watching.get() == 0) return
+                val listed = state.value.remote.find { it.sourceDeviceId == key.sourceDeviceId && it.id == key.sessionId }
+                if (listed?.input != true || (size.cols == listed.cols && size.rows == listed.rows)) return
+                val epoch = line.secure.inputEpoch(key.sourceDeviceId, key.sessionId) ?: return
+                line.control.trySend(Queued(Input(key.sourceDeviceId, key.sessionId, ""), epoch, size))
+            }
 
             override val output: Flow<ByteArray> = flow {
                 val watch = Watch()
@@ -736,6 +747,8 @@ class DesktopTerminalSharing(
                             is Snapshot -> {
                                 val data = Base64.getDecoder().decode(frame.data)
                                 emit(RESET + data)
+                                // Layout may have finished before the viewer handshake or reconnect.
+                                requestSize()
                                 expected = frame.seq + data.size
                             }
                             is Output -> {
@@ -802,7 +815,11 @@ class DesktopTerminalSharing(
                 }
             }
 
-            override fun resize(cols: Int, rows: Int) = Unit
+            override fun resize(cols: Int, rows: Int) {
+                if (cols <= 0 || rows <= 0) return
+                viewport = SecureRelay.Size(cols.coerceAtMost(TERMINAL_MAX_COLUMNS), rows.coerceAtMost(TERMINAL_MAX_ROWS))
+                requestSize()
+            }
         }
 
     private fun publish(session: TerminalSession, share: Share) {

@@ -128,7 +128,9 @@ class PtyTerminalHost(
             val output = try {
                 projects?.results?.create(request?.id ?: ProjectRequest.ROOT, id)
             } catch (_: IOException) { null } catch (_: IllegalArgumentException) { null }
-            val argv = if (output != null && launch != null && request?.op != ProjectOp.SHELL) {
+            // Codex cannot confirm a new --add-dir before resuming a saved chat.
+            // Keep ULTIMA_OUTPUT_DIR available under the resumed session's own permissions.
+            val argv = if (output != null && launch != null && request?.op == ProjectOp.NEW) {
                 launch.command.take(1) + listOf("--add-dir", output.toString()) + launch.command.drop(1)
             } else launch?.command ?: command
             val bin = if (launch != null && argv != command) java.nio.file.Path.of(argv.first()).parent.toString() + ":" else ""

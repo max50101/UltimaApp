@@ -124,7 +124,9 @@ class TerminalSharingTest {
                     synchronized(keys) { keys.write(bytes) }
                 }
 
-                override fun resize(cols: Int, rows: Int) = Unit
+                override fun resize(cols: Int, rows: Int) {
+                    session = session.copy(cols = cols, rows = rows)
+                }
             }
 
         suspend fun print(bytes: ByteArray) {
@@ -657,9 +659,15 @@ class TerminalSharingTest {
                             assertTrue(opened.input)
                             assertFailsWith<SyncFailure> { viewer.results(source.deviceId, "S:$sessionId", "list") }
                             assertFailsWith<SyncFailure> { viewer.results(source.deviceId, "S:$sessionId", "activity") }
-                            val watch = launch { viewer.view(opened).output.collect {} }
+                            val projectIo = viewer.view(opened)
+                            projectIo.resize(142, 41) // Layout before the handshake completes.
+                            val watch = launch { projectIo.output.collect {} }
                             try {
                                 until("attached") { base.collectors.get() > 0 }
+                                until("creator viewport acknowledged") {
+                                    viewer.status.value.remote.any { it.id == sessionId && it.cols == 142 && it.rows == 41 }
+                                }
+                                assertEquals(0, base.typed.get())
                                 assertEquals("private.png", viewer.results(source.deviceId, "S:$sessionId", "list"))
                                 assertEquals(chunk, viewer.results(source.deviceId, "S:$sessionId", "read test 0"))
                                 assertFailsWith<SyncFailure> { viewer.results(source.deviceId, "S:$hiddenId", "list") }
@@ -1383,7 +1391,8 @@ class TerminalSharingTest {
                         until("typed") { host.received == "ls\n$paste" }
                         assertEquals(laptop, source.fileRecipient("t1"))
                         until("typing just now") { source.status.value.shares.getValue("t1").typingNow == setOf(laptop) }
-                        io.resize(10, 10)
+                        io.resize(100, 30)
+                        delay(300)
                         assertEquals(80, host.session.cols)
 
                         // The source checks for itself what a faulty relay might pass on: another
