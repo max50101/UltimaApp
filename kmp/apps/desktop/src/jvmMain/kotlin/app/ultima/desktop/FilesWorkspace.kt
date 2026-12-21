@@ -7,7 +7,10 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.input.key.*
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -17,10 +20,13 @@ import app.ultima.domain.*
 import app.ultima.presentation.FileIntent
 import app.ultima.presentation.ServerIntent
 import app.ultima.platform.desktop.chooseWorkspaceDirectory
+import app.ultima.platform.desktop.pasteTransferImage
 import app.ultima.platform.desktop.selectedFolder
 import java.nio.file.Files
 import java.nio.file.Path
 import java.text.DateFormat
+import java.time.LocalDateTime
+import java.time.format.DateTimeFormatter
 import java.util.Date
 import kotlinx.coroutines.*
 
@@ -90,10 +96,62 @@ internal class FileLocations(private val store: FileFavorites? = null) {
     }
 }
 
+/** The transfer repository makes its own private snapshot before Queue returns. */
+internal suspend fun withTransferSource(name: String, prepare: suspend (Path) -> Unit, queue: suspend (Path) -> Unit) =
+    withContext(Dispatchers.IO) {
+        require(name.isNotBlank() && name !in listOf(".", "..") && Path.of(name).fileName.toString() == name)
+        val directory = Files.createTempDirectory("ultima-drop-")
+        val source = directory.resolve(name)
+        try {
+            prepare(directory)
+            ensureActive()
+            queue(source)
+        } finally {
+            Files.deleteIfExists(source)
+            Files.deleteIfExists(directory)
+        }
+    }
+
+private class PastedImage(val png: ByteArray, val preview: ImageBitmap, val initialPeer: String?) {
+    val name = "Screenshot-${LocalDateTime.now().format(DateTimeFormatter.ofPattern("yyyyMMdd-HHmmss-SSS"))}.png"
+}
+
+@Composable
+private fun PasteImageDialog(
+    image: PastedImage, peers: List<PairedDevice>, dismiss: () -> Unit, send: (String) -> Unit,
+) {
+    var selected by remember(image) { mutableStateOf(image.initialPeer) }
+    val recipient = peers.firstOrNull { it.id == selected }
+    AlertDialog(
+        onDismissRequest = dismiss,
+        title = { Text("Send image to Inbox") },
+        text = {
+            Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Image(image.preview, "Clipboard preview", Modifier.fillMaxWidth().height(164.dp))
+                Text("PNG · ${image.preview.width} × ${image.preview.height} px · ${(image.png.size + 1023) / 1024} KB")
+                Text("Send to", style = MaterialTheme.typography.titleSmall)
+                if (peers.isEmpty()) Text("Reconnect a verified device to send this image.")
+                for (peer in peers) Row(Modifier.fillMaxWidth().clickable { selected = peer.id },
+                    verticalAlignment = Alignment.CenterVertically) {
+                    RadioButton(selected == peer.id, { selected = peer.id })
+                    Text("${peer.name} · ${peer.id.take(8)}")
+                }
+                Text("Inbox uploads are stored on the server and readable by it. Shared folders remain read-only.",
+                    style = MaterialTheme.typography.bodySmall)
+            }
+        },
+        confirmButton = {
+            Button({ recipient?.let { send(it.id) } }, enabled = recipient != null) { Text("Send image") }
+        },
+        dismissButton = { TextButton(dismiss) { Text("Cancel") } },
+    )
+}
+
 @Composable
 internal fun FilesWorkspace(
     session: WorkspaceSession, locations: FileLocations, sharing: TerminalSharingStatus, server: ServerStatus,
     transfers: () -> Unit, projects: (() -> Unit)?,
+    readImage: suspend () -> ByteArray = { pasteTransferImage() },
 ) {
     val scope = rememberCoroutineScope()
     LaunchedEffect(session, server.connected, server.locked, server.reconnecting) {
@@ -111,6 +169,55 @@ internal fun FilesWorkspace(
     val drops = remember(locations) { FileDrops() }
     var sending by remember { mutableStateOf(false) }
     val place = locations.current
+    var reading by remember { mutableStateOf(false) }
+    var pasted by remember { mutableStateOf<PastedImage?>(null) }
+    fun paste() {
+        if (reading || sending || pasted != null || choose != null || drops.pending != null) return
+        if (peers.isEmpty()) {
+            issue = "Connect a verified device to send an image."
+            return
+        }
+        issue = ""
+        val initialPeer = place.peer ?: peers.singleOrNull()?.id
+        reading = true
+        scope.launch {
+            try {
+                pasted = withContext(Dispatchers.IO) {
+                    val bytes = readImage()
+                    PastedImage(bytes, decodePicture(bytes), initialPeer)
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: SyncFailure) {
+                issue = e.message.orEmpty()
+            } catch (_: Exception) {
+                issue = "Couldn’t read the clipboard. Copy the image again and retry."
+            } finally { reading = false }
+        }
+    }
+    fun send(recipient: String, name: String, prepare: suspend (Path) -> Unit) {
+        if (sending) return
+        sending = true
+        issue = ""
+        scope.launch {
+            try {
+                withTransferSource(name, prepare) { source ->
+                    val current = session.terminalState.value.sharing
+                    check(recipient in current.filePeers && current.devices.any { it.id == recipient && !it.revoked })
+                    session.handleFiles(FileIntent.Queue(recipient, source.toString()))
+                }
+                transfers()
+            } catch (e: CancellationException) { throw e } catch (_: Exception) {
+                issue = "Couldn’t send the file. Check the device connection and available disk space."
+            } finally { sending = false }
+        }
+    }
+    pasted?.let { image ->
+        PasteImageDialog(image, peers, { pasted = null }) { recipient ->
+            pasted = null
+            send(recipient, image.name) { directory -> Files.write(directory.resolve(image.name), image.png) }
+        }
+    }
     drops.pending?.let { drop ->
         drop.recipient?.let { recipient ->
             val file = drop.drag.file
@@ -123,27 +230,10 @@ internal fun FilesWorkspace(
                 confirmButton = {
                     Button({
                         drops.pending = null
-                        sending = true
-                        scope.launch {
-                            try {
-                                withContext(Dispatchers.IO) {
-                                    val directory = Files.createTempDirectory("ultima-drop-")
-                                    try {
-                                        file.save(directory, { session.localFiles(checkNotNull(drop.drag.from.local), it) })
-                                        ensureActive()
-                                        check(session.terminalState.value.sharing.filePeers.contains(recipient.id))
-                                        session.handleFiles(FileIntent.Queue(recipient.id, directory.resolve(file.name).toString()))
-                                    } finally {
-                                        Files.deleteIfExists(directory.resolve(file.name))
-                                        Files.deleteIfExists(directory)
-                                    }
-                                }
-                                transfers()
-                            } catch (e: CancellationException) { throw e } catch (_: Exception) {
-                                issue = "Couldn’t send the file. Refresh the folder and verify the device."
-                            } finally { sending = false }
+                        send(recipient.id, file.name) { directory ->
+                            file.save(directory, { session.localFiles(checkNotNull(drop.drag.from.local), it) })
                         }
-                    }, enabled = valid && !sending) { Text("Send file") }
+                    }, enabled = valid && !sending && !reading) { Text("Send file") }
                 },
                 dismissButton = { TextButton({ drops.pending = null }) { Text("Cancel") } })
         }
@@ -204,7 +294,15 @@ internal fun FilesWorkspace(
             },
             dismissButton = { TextButton({ choose = null }) { Text("Cancel") } })
     }
-    BoxWithConstraints(Modifier.fillMaxSize()) {
+    val focus = remember { FocusRequester() }
+    LaunchedEffect(Unit) { focus.requestFocus() }
+    BoxWithConstraints(Modifier.fillMaxSize().onKeyEvent {
+        // Let the folder search field consume text paste before handling the shortcut here.
+        if (it.key == Key.V && (it.isCtrlPressed || it.isMetaPressed) && !it.isAltPressed && !it.isShiftPressed) {
+            if (it.type == KeyEventType.KeyDown) paste()
+            true
+        } else false
+    }.focusRequester(focus).focusable()) {
         val panelWidth = maxWidth
         val compact = panelWidth < 760.dp
         LaunchedEffect(compact) { if (!compact) sources = false }
@@ -222,7 +320,14 @@ internal fun FilesWorkspace(
             }
             if (!compact || !sources) Column(Modifier.weight(1f).fillMaxHeight().padding(16.dp),
                 verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                if (compact) TextButton({ sources = true }) { Text("Locations and sharing") }
+                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                    if (compact) TextButton({ sources = true }) { Text("Locations and sharing") }
+                    Spacer(Modifier.weight(1f))
+                    val shortcut = if (System.getProperty("os.name").startsWith("Mac")) "⌘V" else "Ctrl+V"
+                    OutlinedButton(::paste, enabled = !sending && !reading) {
+                        Text(if (reading) "Reading image…" else "Paste image  $shortcut")
+                    }
+                }
                 if (sending) Text("Preparing Inbox transfer…")
                 if (locations.warning.isNotBlank()) Text(locations.warning, color = MaterialTheme.colorScheme.error)
                 if (issue.isNotBlank()) Text(issue, color = MaterialTheme.colorScheme.error)

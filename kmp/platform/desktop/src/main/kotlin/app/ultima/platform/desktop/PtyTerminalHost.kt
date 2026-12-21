@@ -64,8 +64,23 @@ class PtyTerminalHost(
         session.activity(checkNotNull(projects).results)
     }
 
+    /** Resolved only for the local CLI. The viewer never supplies a filesystem path. */
+    fun resultDirectory(id: String): String? = synchronized(lock) {
+        open[id]?.takeIf { it.describe().running }?.outputDirectory
+    }
+
     override suspend fun results(project: Boolean, id: String, query: String): String = withContext(Dispatchers.IO) {
         val registry = checkNotNull(projects)
+        if (!project && query == "publish-helper") {
+            checkNotNull(resultDirectory(id))
+            return@withContext checkNotNull(appCommands?.invoke()).substringAfterLast('/') + " " + id
+        }
+        if (!project && query.startsWith("preview-")) {
+            val session = synchronized(lock) { checkNotNull(open[id]) }
+            return@withContext session.pictures.request(query) { token, png ->
+                registry.results.savePreview(session.project ?: ProjectRequest.ROOT, id, token, png)
+            }
+        }
         val owner = if (project) {
             registry.resolve(id)
             id
@@ -145,7 +160,8 @@ class PtyTerminalHost(
                         (System.getenv() - "NO_COLOR" - "ULTIMA_OUTPUT_DIR" - "ULTIMA_SESSION_ID") +
                             mapOf("PATH" to path) +
                             (if (output == null) emptyMap() else mapOf("ULTIMA_OUTPUT_DIR" to output.toString())) +
-                            mapOf("TERM" to "xterm-256color", "COLORTERM" to "truecolor") +
+                            // Advertise the graphics dialect while keeping standard xterm key bindings.
+                            mapOf("TERM" to "xterm-256color", "COLORTERM" to "truecolor", "TERM_PROGRAM" to "kitty") +
                             (if (tools == null) emptyMap() else mapOf("ULTIMA_SESSION_ID" to id))
                     )
                     .setDirectory(launch?.path?.toString() ?: directory)
@@ -154,7 +170,7 @@ class PtyTerminalHost(
                     .start()
             val session =
                 Session(id, "Terminal $number", process, ::announce, launch?.chat, request?.id,
-                    request?.op == ProjectOp.SHELL, baseline)
+                    request?.op == ProjectOp.SHELL, baseline, output?.toString())
             synchronized(lock) { open[session.id] = session }
             announce()
             session.read()
@@ -193,6 +209,7 @@ class PtyTerminalHost(
         val project: String?,
         val shell: Boolean,
         val baseline: SessionGitSnapshot?,
+        val outputDirectory: String?,
     ) : TerminalIo {
         private val ring = ByteArray(RING_BYTES)
         private var written = 0L
@@ -206,6 +223,7 @@ class PtyTerminalHost(
         @Volatile var named: String? = null
         @Volatile private var fromShell: String? = null
         private val titles = TitleScanner()
+        val pictures = TerminalPictures()
 
         private var screenshots = emptySet<String>()
         private var revision = 0L
@@ -226,7 +244,10 @@ class PtyTerminalHost(
                     while (true) {
                         val count = process.inputStream.read(buffer)
                         if (count < 0) break
-                        if (count > 0) publish(buffer.copyOf(count))
+                        if (count > 0) {
+                            val text = pictures.filter(buffer.copyOf(count))
+                            if (text.isNotEmpty()) publish(text)
+                        }
                     }
                 } catch (_: IOException) {
                     // The PTY closes with its process; the session then reports "not running".

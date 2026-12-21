@@ -153,6 +153,34 @@ fun TerminalsScreen(
         }
         if (appSettings) AppAccessDialog(state, onIntent) { appSettings = false }
         val viewing = state.viewing
+        val closeTarget = viewing?.takeIf { it.input && it.canClose && state.sharing.relay == RelayState.ONLINE }
+        val closeHost = state.sharing.starters.find { it.deviceId == closeTarget?.sourceDeviceId }
+        var confirming by remember(closeTarget?.id, closeTarget?.sourceDeviceId, closeHost) { mutableStateOf(false) }
+        if (confirming && closeTarget != null && closeHost != null) {
+            var password by remember { mutableStateOf("") }
+            AlertDialog(
+                onDismissRequest = { confirming = false },
+                title = { Text("Close remote terminal?") },
+                text = {
+                    Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                        Text("This stops “${closeTarget.title.shortened()}” on ${closeHost.name.shortened()} and ends its running commands. Unsaved work may be lost.")
+                        if (closeHost.needsPassword) OutlinedTextField(password, { if (it.length <= 256) password = it },
+                            singleLine = true, label = { Text("Remote start password") },
+                            visualTransformation = PasswordVisualTransformation())
+                    }
+                },
+                confirmButton = {
+                    TextButton({
+                        confirming = false
+                        onIntent(TerminalsIntent.CloseRemote(closeHost.deviceId, closeTarget.id, password))
+                        password = ""
+                    }, enabled = !state.busy && (!closeHost.needsPassword || password.isNotBlank())) {
+                        Text("Close terminal", color = MaterialTheme.colorScheme.error)
+                    }
+                },
+                dismissButton = { TextButton({ confirming = false }) { Text("Cancel") } },
+            )
+        }
         val current = state.sessions.find { it.id == state.selected }.takeIf { viewing == null }
         // A second click on a tab soon after the first starts renaming it.
         var renaming by remember { mutableStateOf<String?>(null) }
@@ -422,6 +450,10 @@ fun TerminalsScreen(
                                 .padding(horizontal = 10.dp, vertical = 5.dp), color = tint,
                                 style = MaterialTheme.typography.labelLarge, maxLines = 1)
                         }
+                        if (closeHost != null) IconButton(
+                            onClick = { confirming = true }, enabled = !state.busy,
+                            modifier = Modifier.size(34.dp).semantics { contentDescription = "Close remote terminal" },
+                        ) { TerminalControlIcon(ControlIcon.CLOSE, LocalContentColor.current) }
                         if (current != null) {
                             if (current.running) {
                                 val shared = current.id in state.sharing.shares
@@ -494,7 +526,7 @@ fun TerminalsScreen(
                         )
                     val terminal: @Composable (Modifier) -> Unit = { modifier ->
                         // Swing draws above Compose popups. The desktop keeps the widget and shell alive.
-                        if (prompt != null || appSettings || fileSettings || menu != null) Box(modifier)
+                        if (confirming || prompt != null || appSettings || fileSettings || menu != null) Box(modifier)
                         else if (settingsOpen && (viewing != null || current != null))
                             Box(
                                 modifier.background(ShellSurface, RoundedCornerShape(14.dp)),

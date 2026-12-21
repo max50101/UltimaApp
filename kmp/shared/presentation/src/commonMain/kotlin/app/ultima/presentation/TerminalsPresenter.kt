@@ -197,6 +197,7 @@ sealed interface TerminalsIntent {
     data class View(val sourceDeviceId: String, val id: String) : TerminalsIntent
 
     data class Close(val id: String) : TerminalsIntent
+    class CloseRemote(val device: String, val id: String, val password: String) : TerminalsIntent
 
     /** Shares with every other active device of the account, or stops sharing. */
     data class Share(val id: String, val shared: Boolean) : TerminalsIntent
@@ -750,7 +751,15 @@ class TerminalsPresenter(
         }
     }
 
-    private var lastProjectRequest: kotlin.time.TimeMark? = null
+    private var lastRemoteRequest: kotlin.time.TimeMark? = null
+
+    // Starts, project commands and session edits share the relay's five-second cooldown.
+    private suspend fun awaitRemoteRequest() {
+        lastRemoteRequest?.let {
+            val wait = 5200 - it.elapsedNow().inWholeMilliseconds
+            if (wait > 0) delay(wait)
+        }
+    }
 
     private suspend fun localOverview(id: String): ProjectOverview {
         val status = ProjectRequest(ProjectOp.GIT_STATUS, id)
@@ -777,10 +786,7 @@ class TerminalsPresenter(
             it.copy(gitReports = it.gitReports - key, gitLinks = if (invalidate) it.gitLinks - key else it.gitLinks)
         }
         val relay = if (device != null) {
-            lastProjectRequest?.let {
-                val wait = 5200 - it.elapsedNow().inWholeMilliseconds
-                if (wait > 0) delay(wait)
-            }
+            awaitRemoteRequest()
             val connected = sharing ?: throw SyncFailure("Connect to the host computer.")
             val target = connected.status.value.starters.find { it.deviceId == device }
                 ?: throw SyncFailure("This computer is offline or remote starts are disabled.")
@@ -842,7 +848,7 @@ class TerminalsPresenter(
                 } else state.copy(projects = state.projects + (device to merged(state.projects[device])))
             }
         } finally {
-            if (device != null) lastProjectRequest = kotlin.time.TimeSource.Monotonic.markNow()
+            if (device != null) lastRemoteRequest = kotlin.time.TimeSource.Monotonic.markNow()
         }
     }
 
@@ -1105,12 +1111,14 @@ class TerminalsPresenter(
                     is TerminalsIntent.Project -> project(intent)
                     TerminalsIntent.DisconnectAll -> disconnectAll()
                     is TerminalsIntent.StartRemote -> {
+                        awaitRemoteRequest()
                         val relay = sharing ?: throw SyncFailure("Connect to a server to start a remote terminal.")
                         val target = relay.status.value.starters.find { it.deviceId == intent.deviceId }
                             ?: throw SyncFailure("This computer is no longer offering remote terminals.")
                         if (target.needsPassword && intent.password.isBlank())
                             throw SyncFailure("Enter the password set on that computer.")
                         val opened = relay.startRemote(target.deviceId, intent.password)
+                        lastRemoteRequest = kotlin.time.TimeSource.Monotonic.markNow()
                         mutable.update { it.copy(pane = it.pane.copy(tiled = false), viewing = opened) }
                     }
                     TerminalsIntent.New -> {
@@ -1118,6 +1126,14 @@ class TerminalsPresenter(
                         val id = host.start()
                         mutable.update { it.copy(pane = it.pane.copy(tiled = false), selected = id, viewing = null) }
                         shareNew(id)
+                    }
+                    is TerminalsIntent.CloseRemote -> {
+                        awaitRemoteRequest()
+                        val target = mutable.value.viewing
+                        if (target == null || !target.canClose || target.sourceDeviceId != intent.device || target.id != intent.id)
+                            throw SyncFailure("The remote terminal changed. Select it again.")
+                        checkNotNull(sharing).closeRemote(intent.device, intent.id, intent.password)
+                        lastRemoteRequest = kotlin.time.TimeSource.Monotonic.markNow()
                     }
                     is TerminalsIntent.Close -> {
                         sharing?.stopSharing(intent.id)

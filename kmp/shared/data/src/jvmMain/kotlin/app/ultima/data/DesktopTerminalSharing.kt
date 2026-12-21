@@ -128,6 +128,7 @@ class DesktopTerminalSharing(
 
     /** One collector of a remote session. Frames it cannot take are dropped and flagged. */
     private class Watch {
+        var canClose = false
         val frames = Channel<TerminalFrame>(WATCH_FRAMES)
         @Volatile var lost = false
 
@@ -225,7 +226,9 @@ class DesktopTerminalSharing(
         }
         val target = authorized() ?: return "denied"
         return try {
-            val value = if (activity) {
+            val value = if (!project && query == "can-close") {
+                gate.withLock { if (shares[id]?.creator == viewer) "yes" else "no" }
+            } else if (activity) {
                 val (turns, screenshots) = host.activity(target)
                 "$turns $screenshots"
             } else host.results(project, target, query)
@@ -281,7 +284,10 @@ class DesktopTerminalSharing(
                 },
                 devices,
                 notice,
-                remote,
+                remote.map { item ->
+                    val watching = watches[RemoteKey(item.sourceDeviceId, item.id)]
+                    if (item.input && watching?.any { it.canClose } == true) item.copy(canClose = true) else item
+                },
                 protocol >= TERMINAL_PROTOCOL_INPUT,
                 typingNotice,
                 starters = starters.map { it.copy(remembered = it.password && it.deviceId in passwords) },
@@ -319,7 +325,7 @@ class DesktopTerminalSharing(
         }
     }
 
-    private suspend fun startRequest(deviceId: String, entered: String, request: ProjectRequest? = null): String {
+    private suspend fun startRequest(deviceId: String, entered: String, edit: SessionEdit? = null): String {
         val (channel, password) = gate.withLock {
             val target = starters.singleOrNull { it.deviceId == deviceId }
             val channel = starts
@@ -328,7 +334,6 @@ class DesktopTerminalSharing(
             if (value == null || target.password != value.isNotEmpty()) throw SyncFailure("Check the remote start password.")
             channel to value
         }
-        val edit = request?.let { SessionEdit(it.id, null, it) }
         val result = channel.request(deviceId, password, edit) {
             change {
                 if (starts === channel) forgetPasswordsIf { id, _ -> id == deviceId }
@@ -348,16 +353,24 @@ class DesktopTerminalSharing(
 
     override suspend fun projects(deviceId: String, password: String, request: ProjectRequest): ProjectPage {
         require(!request.launch)
-        return ProjectPage.decode(startRequest(deviceId, password, request))
+        return ProjectPage.decode(startRequest(deviceId, password, SessionEdit(request.id, null, request)))
     }
 
     override suspend fun startProject(deviceId: String, password: String, request: ProjectRequest): RemoteTerminal {
         require(request.launch)
-        return awaitSession(deviceId, startRequest(deviceId, password, request))
+        return awaitSession(deviceId, startRequest(deviceId, password, SessionEdit(request.id, null, request)))
     }
 
     override suspend fun startRemote(deviceId: String, password: String): RemoteTerminal =
         awaitSession(deviceId, startRequest(deviceId, password))
+
+    override suspend fun closeRemote(deviceId: String, sessionId: String, password: String) {
+        if (!ProjectRequest.uuid.matches(sessionId) || state.value.remote.none {
+                it.sourceDeviceId == deviceId && it.id == sessionId && it.canClose
+            }) throw SyncFailure("You can only close a terminal started by this device.")
+        if (startRequest(deviceId, password, SessionEdit(sessionId, null)) != sessionId)
+            throw SyncFailure("Could not confirm terminal closure. Check the terminal list.")
+    }
 
     private suspend fun awaitSession(deviceId: String, session: String): RemoteTerminal {
         // The relay can deliver the directory before or after the authenticated result.
@@ -526,6 +539,7 @@ class DesktopTerminalSharing(
                         val share = shares[edit.id]
                         if (!current() || !identity.active() || streamIdentity !== identity || viewer !in identity.peers ||
                             devices.none { it.id == viewer && !it.revoked } || share == null || !share.typing ||
+                            (edit.title == null && share.creator != viewer) ||
                             viewer !in share.recipients || viewer !in share.viewers ||
                             host.sessions.value.none { it.id == edit.id && it.running }
                         ) return@editLock "not_allowed"
@@ -725,6 +739,8 @@ class DesktopTerminalSharing(
 
             override val output: Flow<ByteArray> = flow {
                 val watch = Watch()
+                val scope = CoroutineScope(currentCoroutineContext())
+                var checking: Job? = null
                 suspend fun attach() =
                     gate.withLock {
                         outbound?.offer(Attach(key.sourceDeviceId, key.sessionId))
@@ -749,6 +765,22 @@ class DesktopTerminalSharing(
                                 emit(RESET + data)
                                 // Layout may have finished before the viewer handshake or reconnect.
                                 requestSize()
+                                // Ask the owner over the existing authenticated live-session channel.
+                                // Do not block output or infer ownership from a reused chat.
+                                if (checking?.isActive != true && !watch.canClose &&
+                                    state.value.remote.any { it.sourceDeviceId == key.sourceDeviceId && it.id == key.sessionId && it.input }) {
+                                    checking = scope.launch {
+                                        val permitted = try {
+                                            results(key.sourceDeviceId, "S:${key.sessionId}", "can-close") == "yes"
+                                        } catch (e: CancellationException) { throw e } catch (_: Exception) { false }
+                                        if (permitted) gate.withLock {
+                                            if (watches[key]?.contains(watch) == true) {
+                                                watch.canClose = true
+                                                announce()
+                                            }
+                                        }
+                                    }
+                                }
                                 expected = frame.seq + data.size
                             }
                             is Output -> {
@@ -776,11 +808,13 @@ class DesktopTerminalSharing(
                         }
                     }
                 } finally {
+                    checking?.cancel()
                     watching.decrementAndGet()
                     withContext(NonCancellable) {
                         gate.withLock {
                             watches[key]?.let {
                                 it -= watch
+                                if (watch.canClose) announce()
                                 if (it.isEmpty()) {
                                     watches -= key
                                     outbound?.offer(Detach(key.sourceDeviceId, key.sessionId))

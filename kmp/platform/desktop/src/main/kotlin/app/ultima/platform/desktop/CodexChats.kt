@@ -1,6 +1,7 @@
 package app.ultima.platform.desktop
 
 import app.ultima.domain.*
+import java.io.IOException
 import java.nio.file.*
 import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.*
@@ -18,6 +19,52 @@ class CodexChats(private val path: String = System.getenv("PATH").orEmpty()) {
         } else emptyList()
         return (fromPath + versions).firstOrNull { Files.isRegularFile(it) && Files.isExecutable(it) }?.toString()
             ?: throw SyncFailure("Codex is not installed on this computer.")
+    }
+
+    /** A shared Codex daemon runs commands with its own environment, possibly another
+     * session's Results directory. Only join it when an existing writer may own this chat.
+     * Codex keeps empty lock files after exit. Probe flock without changing or deleting them. */
+    internal fun resumeCommand(exe: String, id: String, home: Path = codexHome()): List<String> {
+        require(ProjectRequest.uuid.matches(id))
+        val shared = listOf(exe, "resume", id)
+        val file = home.resolve("thread-writer-locks/$id.lock")
+        if (!Files.notExists(file) && !writerAvailable(file)) return shared
+        // Older versions have no daemon and reject the flag.
+        val help = ProcessBuilder(exe, "resume", "--help").redirectErrorStream(true)
+        help.environment()["PATH"] = Path.of(exe).parent.toString() + ":" + path
+        val process = try { help.start() } catch (_: IOException) { return shared }
+        return try {
+            process.outputStream.close()
+            if (process.waitFor(2, TimeUnit.SECONDS) && process.exitValue() == 0 &&
+                "--no-daemon" in process.inputStream.bufferedReader().use { it.readText() })
+                listOf(exe, "--no-daemon", "resume", id)
+            else shared
+        } finally {
+            if (process.isAlive) process.destroyForcibly()
+            process.inputStream.close()
+        }
+    }
+
+    private fun codexHome(): Path = System.getenv("CODEX_HOME")?.takeIf { it.isNotBlank() }?.let { Path.of(it) }
+        ?: Path.of(System.getProperty("user.home"), ".codex")
+
+    private fun writerAvailable(file: Path): Boolean {
+        // Java FileChannel locks use fcntl, which does not see Codex's flock on Linux.
+        val probe = """
+            import fcntl, os, stat, sys
+            fd = os.open(sys.argv[1], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+            if not stat.S_ISREG(os.fstat(fd).st_mode): sys.exit(1)
+            fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        """.trimIndent()
+        val process = try {
+            ProcessBuilder("/usr/bin/python3", "-I", "-c", probe, file.toString())
+                .redirectError(ProcessBuilder.Redirect.DISCARD).start()
+        } catch (_: IOException) { return false }
+        return try {
+            process.waitFor(1, TimeUnit.SECONDS) && process.exitValue() == 0
+        } finally {
+            if (process.isAlive) process.destroyForcibly()
+        }
     }
 
     internal suspend fun list(folder: Path, count: Int, match: String? = null): List<ProjectRow> = coroutineScope {

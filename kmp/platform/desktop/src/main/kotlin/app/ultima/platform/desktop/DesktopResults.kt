@@ -46,6 +46,22 @@ internal class DesktopResults(private val workspace: Path) {
         return Files.createDirectory(root.resolve(owner).resolve(session), privateDir)
     }
 
+    fun savePreview(owner: String, session: String, token: String, png: ByteArray): String {
+        require(listOf(owner, session, token).all { ProjectRequest.uuid.matches(it) })
+        val folder = base.resolve(owner).resolve(session)
+        require(folder.toRealPath() == folder)
+        val name = "preview-$token.png"
+        val file = folder.resolve(name)
+        val temp = Files.createTempFile(folder, ".preview-", ".part")
+        try {
+            Files.write(temp, png)
+            Files.createLink(file, temp)
+        } catch (_: FileAlreadyExistsException) {
+            require(item(file)?.bytes == png.size.toLong() && Files.mismatch(temp, file) == -1L)
+        } finally { Files.deleteIfExists(temp) }
+        return name
+    }
+
     private class Item(val path: Path, val attributes: BasicFileAttributes, val grant: String? = null,
                        val session: String = path.parent.fileName.toString()) {
         val name = path.fileName.toString()

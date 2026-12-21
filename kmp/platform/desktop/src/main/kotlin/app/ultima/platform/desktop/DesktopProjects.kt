@@ -115,9 +115,7 @@ class DesktopProjects(
             else -> codex.list(path, 10016, request.argument).find { it.id == request.argument }?.id
                 ?: throw SyncFailure("Chat unavailable in this project.")
         }
-        // Even a TUI-only -c override forces an isolated Codex server, which cannot
-        // resume a chat already held by the shared daemon. Let the CLI attach normally.
-        if (chat != null) return@withContext Launch(resolve(request.id), listOf(executable, "resume", chat), chat)
+        if (chat != null) return@withContext Launch(resolve(request.id), codex.resumeCommand(executable, chat), chat)
         // Scope notifications to new chats. Leave config.toml and external notify hooks alone.
         val args = listOf(
             executable,

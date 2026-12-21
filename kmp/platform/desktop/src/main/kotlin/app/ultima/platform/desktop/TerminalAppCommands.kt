@@ -16,6 +16,7 @@ import kotlinx.coroutines.*
 /** A private local endpoint for a workspace's shells. No shell text is evaluated by the app. */
 class TerminalAppCommands : TerminalCommands {
     var files: TerminalFiles? = null
+    var resultDirectory: (String) -> String? = { null }
     @Volatile var directory: String? = null
         private set
 
@@ -41,6 +42,8 @@ class TerminalAppCommands : TerminalCommands {
                                 val command = readCommand(client) ?: return@clientSession
                                 val reply = if (command == "results-skill") {
                                     checkNotNull(TerminalAppCommands::class.java.getResource("SKILL.md")).readText()
+                                } else if (command.startsWith("results-directory\t")) {
+                                    resultDirectory(command.substringAfter('\t')).orEmpty()
                                 } else if (command.startsWith("file\t")) {
                                     files?.execute(folder(), command) ?: "File access unavailable."
                                 } else handle(command)

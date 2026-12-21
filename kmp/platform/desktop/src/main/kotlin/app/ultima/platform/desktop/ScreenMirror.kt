@@ -35,8 +35,17 @@ import java.nio.charset.CodingErrorAction
 internal class ScreenMirror(cols: Int, rows: Int) {
     private val styles = StyleState()
     private val buffer = TerminalTextBuffer(cols, rows, styles, HISTORY_LINES)
-    private val display = Display()
+    private val display = Display { picture = null }
     private val terminal = JediTerminal(display, buffer, styles)
+    private var picture: PictureRef? = null
+    init {
+        terminal.addCustomCommandListener { args ->
+            if (args.firstOrNull() == PictureRef.TAG) {
+                val pos = terminal.cursorPosition
+                picture = PictureRef.parse(args, pos.x, pos.y)
+            }
+        }
+    }
     private val pending = Pending()
     private val emulator = JediEmulator(pending, terminal)
     private val decoder =
@@ -91,6 +100,9 @@ internal class ScreenMirror(cols: Int, rows: Int) {
             if (alternate) tail.write("\u001b[?1049h\u001b[H".toByteArray())
             tail.write(display.mouseTracking().toByteArray())
             for (row in 0 until rows) tail.write(line(buffer.getLine(row), row == rows - 1, true))
+            picture?.let {
+                tail.write(("\u001b[${it.y};${it.x}H" + it.marker()).toByteArray())
+            }
             val cursor = terminal.cursorPosition
             tail.write((sgr(styles.current) + "\u001b[${cursor.y};${cursor.x}H").toByteArray())
             if (!display.cursorShown) tail.write("\u001b[?25l".toByteArray())
@@ -217,7 +229,7 @@ internal class ScreenMirror(cols: Int, rows: Int) {
         override fun isEmpty() = position >= chars.length
     }
 
-    private class Display : TerminalDisplay {
+    private class Display(private val clearPicture: () -> Unit) : TerminalDisplay {
         var cursorShown = true
             private set
         private var title = ""
@@ -234,7 +246,9 @@ internal class ScreenMirror(cols: Int, rows: Int) {
             cursorShown = visible
         }
 
-        override fun useAlternateScreenBuffer(enabled: Boolean) = Unit
+        override fun useAlternateScreenBuffer(enabled: Boolean) {
+            if (!enabled) clearPicture()
+        }
 
         override fun getWindowTitle() = title
 

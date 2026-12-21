@@ -21,6 +21,9 @@ import com.jediterm.terminal.ui.TerminalActionPresentation
 import com.jediterm.terminal.ui.TerminalActionProvider
 import com.jediterm.terminal.ui.settings.DefaultSettingsProvider
 import java.awt.Dimension
+import java.awt.Graphics
+import java.awt.Rectangle
+import java.awt.event.MouseEvent
 import java.awt.event.ComponentAdapter
 import java.awt.event.ComponentEvent
 import java.awt.event.InputEvent
@@ -39,6 +42,11 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.launch
@@ -95,7 +103,14 @@ class TerminalComponent(
     font: Flow<Int>? = null,
     /** Output can arrive before Swing layout or the first size event. Parse it at the known PTY size. */
     initialGrid: Pair<Int, Int> = 80 to 24,
+    private val pictureRequest: (suspend (String) -> String)? = null,
 ) {
+    private val picture = MutableStateFlow<PictureRef?>(null)
+    private val expanded = MutableStateFlow<TerminalPreview?>(null)
+    val preview = expanded.asStateFlow()
+    fun dismissPreview() { expanded.value = null }
+    private var loaded: TerminalPreview? = null
+    private var failed = false
     private val issued = MutableSharedFlow<TerminalCommand>(extraBufferCapacity = 8)
 
     /**
@@ -143,6 +158,54 @@ class TerminalComponent(
         ): TerminalPanel =
             object : TerminalPanel(settingsProvider, textBuffer, styleState), Refit {
                 private var wheelRemainder = 0.0
+                private var imageBounds: Rectangle? = null
+                private var pressed: TerminalPreview? = null
+
+                override fun useAlternateScreenBuffer(enabled: Boolean) {
+                    super.useAlternateScreenBuffer(enabled)
+                    if (!enabled) picture.value = null
+                }
+
+                override fun paintComponent(g: Graphics) {
+                    super.paintComponent(g)
+                    imageBounds = null
+                    val ref = picture.value ?: return
+                    val area = Rectangle(insetX + (ref.x - 1) * myCharSize.width,
+                        (ref.y - 1 - myClientScrollOrigin) * myCharSize.height,
+                        ref.cols * myCharSize.width, ref.rows * myCharSize.height)
+                    if (!area.intersects(visibleRect)) return
+                    val image = loaded?.takeIf { it.id == ref.id }?.image
+                    if (image != null) {
+                        val scale = minOf(area.width.toDouble() / image.width, area.height.toDouble() / image.height)
+                        val w = (image.width * scale).toInt().coerceAtLeast(1)
+                        val h = (image.height * scale).toInt().coerceAtLeast(1)
+                        val bounds = Rectangle(area.x + (area.width - w) / 2, area.y + (area.height - h) / 2, w, h)
+                        imageBounds = bounds
+                        g.drawImage(image, bounds.x, bounds.y, w, h, null)
+                    } else if (area.width > 110) {
+                        val copy = g.create(area.x, area.y, area.width, area.height)
+                        try {
+                            copy.color = java.awt.Color.LIGHT_GRAY
+                            copy.drawString(if (failed) "Preview unavailable" else "Loading image…", 3, 18)
+                        } finally { copy.dispose() }
+                    }
+                }
+
+                override fun processMouseEvent(event: MouseEvent) {
+                    if (SwingUtilities.isLeftMouseButton(event) && !event.isShiftDown) {
+                        val inside = imageBounds?.contains(event.point) == true
+                        if (event.id == MouseEvent.MOUSE_PRESSED) pressed = loaded.takeIf { inside }
+                        if (pressed != null || (inside && event.id == MouseEvent.MOUSE_CLICKED)) {
+                            if (event.id == MouseEvent.MOUSE_RELEASED) {
+                                if (inside && pressed === loaded && loaded?.id == picture.value?.id) expanded.value = loaded
+                                pressed = null
+                            }
+                            event.consume()
+                            return
+                        }
+                    }
+                    super.processMouseEvent(event)
+                }
 
                 override fun processMouseWheelEvent(event: MouseWheelEvent) {
                     // Trackpads can send fractional deltas with wheelRotation == 0.
@@ -245,6 +308,38 @@ class TerminalComponent(
     }
 
     init {
+        if (pictureRequest != null) {
+            val terminal = widget.terminal
+            terminal.addCustomCommandListener { args ->
+                if (args.firstOrNull() == PictureRef.TAG) {
+                    val pos = terminal.cursorPosition
+                    picture.value = PictureRef.parse(args, pos.x, pos.y)
+                }
+            }
+            scope.launch {
+                picture.collectLatest { ref ->
+                    SwingUtilities.invokeLater {
+                        failed = false
+                        loaded = null
+                        widget.terminalPanel.repaint()
+                    }
+                    if (ref == null) return@collectLatest
+                    // Codex animates its side pane with many progressively larger PNGs.
+                    delay(150)
+                    val value = try {
+                        val (bytes, image) = TerminalPictures.load(ref, pictureRequest)
+                        TerminalPreview(ref.id, bytes, image, pictureRequest)
+                    } catch (e: CancellationException) { throw e } catch (_: Exception) { null }
+                    SwingUtilities.invokeLater {
+                        if (picture.value == ref) {
+                            loaded = value
+                            failed = value == null
+                            widget.terminalPanel.repaint()
+                        }
+                    }
+                }
+            }
+        }
         scope.launch { io.output.collect(connector::feed) }
         if (font != null)
             scope.launch {
@@ -302,6 +397,7 @@ class TerminalComponent(
     }
 
     fun dispose() {
+        expanded.value = null
         sendViewport.stop()
         scope.cancel()
         connector.end()

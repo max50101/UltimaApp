@@ -6,6 +6,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.ui.Alignment
@@ -54,6 +55,8 @@ internal fun TerminalSurface(
     if (terminal == null) return
     val currentCommand = rememberUpdatedState(onCommand)
     LaunchedEffect(terminal) { terminal.commands.collect { currentCommand.value(it) } }
+    val preview = terminal.preview.collectAsState().value
+    if (!covered && preview != null) TerminalImageWindow(preview, terminal::dismissPreview)
     if (covered)
         Box(
             modifier.background(MaterialTheme.colorScheme.surfaceVariant),

@@ -168,6 +168,8 @@ data class RemoteTerminal(
     val cols: Int,
     val rows: Int,
     val input: Boolean = false,
+    /** Confirmed by the host for the current attachment. */
+    val canClose: Boolean = false,
 )
 
 /**
@@ -257,6 +259,9 @@ interface TerminalSharing {
     /** Opens the target's default shell. The caller must not store the password. */
     suspend fun startRemote(deviceId: String, password: String): RemoteTerminal =
         throw SyncFailure("This device cannot start a remote terminal.")
+
+    suspend fun closeRemote(deviceId: String, sessionId: String, password: String): Unit =
+        throw SyncFailure("Remote close unavailable.")
 
     suspend fun share(id: String, recipientDeviceIds: List<String>)
 

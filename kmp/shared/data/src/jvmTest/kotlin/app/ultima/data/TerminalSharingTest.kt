@@ -569,6 +569,10 @@ class TerminalSharingTest {
                         val projectId = project.id
                         val chunk = "A".repeat(262144)
                         val host = object : TerminalHost by base {
+                            override suspend fun close(id: String) {
+                                check(id == sessionId)
+                                base.session = base.session.copy(running = false)
+                            }
                             override suspend fun folderFiles(folder: SharedFolder, query: String): String {
                                 check(folder.viewer == laptop.deviceId)
                                 return "private folder data"
@@ -705,6 +709,16 @@ class TerminalSharingTest {
                             delay(5_200)
                             viewer.projects(source.deviceId, secret, ProjectRequest(ProjectOp.LIST))
                             assertFalse(viewer.status.value.starters.single().needsPassword)
+                            assertFailsWith<SyncFailure> { viewer.closeRemote(source.deviceId, hiddenId, "") }
+                            val reattached = launch { viewer.view(opened).output.collect {} }
+                            try {
+                                until("creator can close after reattach") {
+                                    viewer.status.value.remote.any { it.id == sessionId && it.canClose }
+                                }
+                                delay(5200)
+                                viewer.closeRemote(source.deviceId, sessionId, "")
+                                until("remote closed") { !base.session.running && viewer.status.value.remote.none { it.id == sessionId } }
+                            } finally { reattached.cancelAndJoin() }
                             sender.configureStarts(policy.copy(startNew = false))
                             until("password offer withdrawn") { viewer.status.value.starters.isEmpty() }
                             sender.configureStarts(policy, reenable = true)

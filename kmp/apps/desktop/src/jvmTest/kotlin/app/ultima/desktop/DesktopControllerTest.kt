@@ -1,6 +1,17 @@
 package app.ultima.desktop
 
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.ui.input.key.Key
+import androidx.compose.ui.test.*
+import app.ultima.domain.PairedDevice
+import app.ultima.domain.SyncFailure
+import app.ultima.domain.TerminalSharingStatus
 import app.ultima.platform.desktop.WorkspaceSelection
+import app.ultima.platform.desktop.pasteTransferImage
+import app.ultima.ui.WorkspaceTheme
+import java.awt.datatransfer.*
+import java.awt.image.BufferedImage
+import javax.imageio.ImageIO
 import app.ultima.presentation.*
 import java.nio.file.Files
 import java.nio.file.Path
@@ -10,6 +21,94 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.first
 
 class DesktopControllerTest {
+    @Test
+    fun publishingPromptOnlyAcceptsTheLiveSessionAndAnUltimaHelper() {
+        val id = java.util.UUID.randomUUID().toString()
+        assertContains(publishInstructions("ultima-apps-123 $id", id), "/tmp/ultima-apps-123/ultima publish-session $id")
+        assertFails { publishInstructions("ultima-apps-123 other", id) }
+        assertFails { publishInstructions("ultima-apps-123/other $id", id) }
+        assertFails { publishInstructions("ultima-apps-123\nrun $id", id) }
+    }
+
+    @OptIn(ExperimentalTestApi::class)
+    @Test
+    fun filesPasteConfirmsTheSnapshotAndRechecksTheRecipient() = runDesktopComposeUiTest(width = 1120, height = 800) {
+        val clipboard = Clipboard("test")
+        val image = BufferedImage(32, 12, BufferedImage.TYPE_INT_ARGB)
+        val pixel = 0x7f3399aa
+        image.setRGB(1, 1, pixel)
+        clipboard.setContents(object : Transferable {
+            override fun getTransferDataFlavors() = arrayOf(DataFlavor.imageFlavor)
+            override fun isDataFlavorSupported(flavor: DataFlavor) = flavor == DataFlavor.imageFlavor
+            override fun getTransferData(flavor: DataFlavor) = image
+        }, null)
+        val peers = listOf(PairedDevice("mac", "Mac", false), PairedDevice("pc", "PC", false))
+        val status = TerminalSharingStatus(devices = peers, filePeers = setOf("mac", "pc"))
+        val sharing = mutableStateOf(status)
+        val locations = FileLocations().apply { visit(FileLocation("mac", "Mac")) }
+        val queued = CompletableDeferred<Pair<FileIntent.Queue, Int>>()
+        val finished = CompletableDeferred<Unit>()
+        val base = Session(Path.of("workspace"), mutableListOf())
+        base.terminalState.value = TerminalsState(sharing = status)
+        val session = object : WorkspaceSession by base {
+            override suspend fun handleFiles(intent: FileIntent) {
+                val job = assertIs<FileIntent.Queue>(intent)
+                queued.complete(job to ImageIO.read(Path.of(job.source).toFile()).getRGB(1, 1))
+            }
+        }
+        setContent {
+            WorkspaceTheme {
+                FilesWorkspace(session, locations, sharing.value, base.serverState.value.status,
+                    { finished.complete(Unit) }, null) { pasteTransferImage(clipboard) }
+            }
+        }
+        fun awaitImage() = waitUntil(timeoutMillis = 5000) { onAllNodesWithText("Send image").fetchSemanticsNodes().isNotEmpty() }
+        onRoot().performKeyInput {
+            keyDown(Key.CtrlLeft)
+            pressKey(Key.V)
+            keyUp(Key.CtrlLeft)
+        }
+        awaitImage()
+        onNodeWithText("Send image").assertIsEnabled()
+        onNodeWithText("Cancel").performClick()
+        assertFalse(queued.isCompleted)
+        onRoot().performKeyInput {
+            keyDown(Key.MetaLeft)
+            pressKey(Key.V)
+            keyUp(Key.MetaLeft)
+        }
+        awaitImage()
+        onNodeWithText("Cancel").performClick()
+        assertFalse(queued.isCompleted)
+        onNodeWithText("Paste image", substring = true).performClick()
+        awaitImage()
+        sharing.value = status.copy(filePeers = setOf("pc"))
+        onNodeWithText("Send image").assertIsNotEnabled()
+        onNodeWithText("PC · pc").performClick()
+        clipboard.setContents(StringSelection("no image"), null)
+        image.setRGB(1, 1, 0)
+        onNodeWithText("Send image").performClick()
+        waitUntil(timeoutMillis = 5000) { finished.isCompleted }
+        val (job, received) = runBlocking { queued.await() }
+        assertEquals("pc", job.recipient)
+        assertEquals(pixel, received)
+        assertTrue(job.source.endsWith(".png"))
+        assertFalse(Files.exists(Path.of(job.source).parent))
+        runBlocking { assertFailsWith<SyncFailure> { pasteTransferImage(clipboard) } }
+    }
+
+    @Test
+    fun failedTransferDoesNotLeaveAPastedFile() = runBlocking {
+        lateinit var temp: Path
+        assertFailsWith<SyncFailure> {
+            withTransferSource("test.png", { Files.write(it.resolve("test.png"), byteArrayOf(1)) }) {
+                temp = it
+                throw SyncFailure("Disconnected")
+            }
+        }
+        assertFalse(Files.exists(temp.parent))
+    }
+
     @Test
     fun resultDownloadsValidateNamesChunksAndKeepBothCopies() = runBlocking {
         val folder = Files.createTempDirectory("results-test")

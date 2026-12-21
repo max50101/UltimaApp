@@ -259,7 +259,9 @@ internal fun DesktopApplication(controller: DesktopController, exit: () -> Unit)
                                 val target = device to scope
                                 ResultsButton(close, watches[target], if (scope.startsWith("S:")) ({
                                     if (target in watches) watches.remove(target) else watches[target] = "Connecting…"
-                                }) else null) { query -> session.results(device, scope, query) }
+                                }) else null, sessionId = scope.takeIf { it.startsWith("S:") }?.drop(2)) { query ->
+                                    session.results(device, scope, query)
+                                }
                             }
                         }
                         key(state.directory) {
@@ -304,7 +306,8 @@ internal fun DesktopApplication(controller: DesktopController, exit: () -> Unit)
                                     TerminalSurface(
                                         widgets.get(terminal.id) {
                                             session.terminalIo(terminal.id)?.let {
-                                                TerminalComponent(it, font = terminalFont, initialGrid = terminal.cols to terminal.rows)
+                                                TerminalComponent(it, font = terminalFont, initialGrid = terminal.cols to terminal.rows,
+                                                    pictureRequest = { query -> session.results(null, "S:${terminal.id}", query) })
                                             }
                                         },
                                         terminalCovered,
@@ -330,6 +333,7 @@ internal fun DesktopApplication(controller: DesktopController, exit: () -> Unit)
                                                     .distinctUntilChanged(),
                                                 terminalFont,
                                                 initialGrid = remote.cols to remote.rows,
+                                                pictureRequest = { query -> session.results(remote.sourceDeviceId, "S:${remote.id}", query) },
                                             )
                                         },
                                         terminalCovered,

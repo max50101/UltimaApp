@@ -18,6 +18,11 @@ import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.DialogWindow
+import androidx.compose.ui.window.Window
+import androidx.compose.ui.window.WindowPlacement
+import androidx.compose.ui.window.rememberWindowState
+import androidx.compose.ui.input.key.*
+import app.ultima.platform.desktop.TerminalPreview
 import androidx.compose.ui.window.rememberDialogState
 import app.ultima.domain.ProjectRequest
 import app.ultima.domain.SyncFailure
@@ -56,17 +61,22 @@ internal data class PublishedFile(val id: String, val size: Int, val time: Long,
 
     suspend fun save(folder: Path, fetch: suspend (String) -> String) = save(folder, fetch) {}
 
-    suspend fun save(folder: Path, fetch: suspend (String) -> String, progress: (Int) -> Unit) = withContext(Dispatchers.IO) {
-        val context = currentCoroutineContext()
+    suspend fun save(folder: Path, fetch: suspend (String) -> String, progress: (Int) -> Unit) =
+        saveDownload(folder, name) { out ->
+            val context = currentCoroutineContext()
+            read(fetch) { block ->
+                out.write(block)
+                progress(block.size)
+                context.ensureActive()
+            }
+        }
+}
+
+private suspend fun saveDownload(folder: Path, name: String, write: suspend (java.io.OutputStream) -> Unit) =
+    withContext(Dispatchers.IO) {
         val temp = Files.createTempFile(folder, ".ultima-", ".part")
         try {
-            Files.newOutputStream(temp).use { out ->
-                read(fetch) { block ->
-                    out.write(block)
-                    progress(block.size)
-                    context.ensureActive()
-                }
-            }
+            Files.newOutputStream(temp).use { write(it) }
             for (i in 0..999) {
                 val destination = folder.resolve(if (i == 0) name else "$i-$name")
                 try {
@@ -77,6 +87,9 @@ internal data class PublishedFile(val id: String, val size: Int, val time: Long,
             error("Name conflict")
         } finally { Files.deleteIfExists(temp) }
     }
+
+private suspend fun downloadsFolder() = withContext(Dispatchers.IO) {
+    Files.createDirectories(Path.of(System.getProperty("user.home"), "Downloads"))
 }
 
 internal suspend fun downloadBatch(
@@ -87,9 +100,7 @@ internal suspend fun downloadBatch(
     var bytes = 0L
     val total = files.sumOf { it.size.toLong() }
     try {
-        val folder = withContext(Dispatchers.IO) {
-            Files.createDirectories(Path.of(System.getProperty("user.home"), "Downloads"))
-        }
+        val folder = downloadsFolder()
         for (file in files) {
             status("Saving ${completed + 1} of ${files.size} · ${file.name}")
             file.save(folder, fetch) {
@@ -116,7 +127,7 @@ internal fun DownloadProgress(progress: Float, cancel: () -> Unit) {
     }
 }
 
-private fun decodePicture(bytes: ByteArray): ImageBitmap = org.jetbrains.skia.Image.makeFromEncoded(bytes).use {
+internal fun decodePicture(bytes: ByteArray): ImageBitmap = org.jetbrains.skia.Image.makeFromEncoded(bytes).use {
     require(it.width in 1..16384 && it.height in 1..16384 && it.width.toLong() * it.height <= 32000000)
     it.toComposeImageBitmap()
 }
@@ -151,8 +162,17 @@ internal suspend fun monitorActivity(
     }
 }
 
+internal fun publishInstructions(helper: String, sessionId: String): String {
+    val directory = helper.substringBefore(' ')
+    require(Regex("ultima-apps-[0-9]{1,20}").matches(directory))
+    require(ProjectRequest.uuid.matches(sessionId) && helper == "$directory $sessionId")
+    return "Publish only the files I requested to this Ultima session. Run /tmp/$directory/ultima " +
+        "publish-session $sessionId followed by the exact quoted file paths. " +
+        "Use this command even if ULTIMA_OUTPUT_DIR is missing. If it fails, stop and tell me."
+}
+
 @Composable
-internal fun ResultsButton(close: (() -> Unit)?, watch: String?, toggleWatch: (() -> Unit)?, fetch: suspend (String) -> String) {
+internal fun ResultsButton(close: (() -> Unit)?, watch: String?, toggleWatch: (() -> Unit)?, sessionId: String? = null, fetch: suspend (String) -> String) {
     var open by remember { mutableStateOf(close != null) }
     var files by remember { mutableStateOf<List<PublishedFile>?>(null) }
     var failure by remember { mutableStateOf<String?>(null) }
@@ -224,7 +244,23 @@ internal fun ResultsButton(close: (() -> Unit)?, watch: String?, toggleWatch: ((
                         Row(verticalAlignment = Alignment.CenterVertically) {
                             Checkbox(watch != null, { toggleWatch() })
                             Text(watch ?: "Notify me about screenshots and completed Codex turns in this session",
-                                style = MaterialTheme.typography.bodyMedium)
+                                modifier = Modifier.weight(1f), style = MaterialTheme.typography.bodyMedium)
+                            if (sessionId != null) {
+                                var copying by remember { mutableStateOf(false) }
+                                TextButton({
+                                    copying = true
+                                    scope.launch {
+                                        try {
+                                            val text = publishInstructions(fetch("publish-helper"), sessionId)
+                                            java.awt.Toolkit.getDefaultToolkit().systemClipboard.setContents(
+                                                java.awt.datatransfer.StringSelection(text), null)
+                                            message = "Copied. Paste into this Codex chat and specify which files to publish."
+                                        } catch (e: CancellationException) { throw e } catch (_: Exception) {
+                                            message = "Couldn’t copy instructions. Check the host version and terminal access."
+                                        } finally { copying = false }
+                                    }
+                                }, enabled = !copying) { Text("Copy for Codex") }
+                            }
                         }
                     }
                     if (message.isNotBlank()) Text(message, style = MaterialTheme.typography.bodySmall)
@@ -246,7 +282,8 @@ internal fun ResultsButton(close: (() -> Unit)?, watch: String?, toggleWatch: ((
                         items.isEmpty() -> Column(Modifier.fillMaxSize(), verticalArrangement = Arrangement.Center,
                             horizontalAlignment = Alignment.CenterHorizontally) {
                             Text("No results yet", style = MaterialTheme.typography.titleLarge)
-                            Text("Ask Codex to run ultima publish screenshot.png in your Ultima terminal.")
+                            Text(if (sessionId != null) "Use Copy for Codex if this chat can’t find ultima publish."
+                                else "Ask Codex to run ultima publish screenshot.png in your Ultima terminal.")
                         }
                         else -> LazyVerticalGrid(GridCells.Adaptive(170.dp), horizontalArrangement = Arrangement.spacedBy(12.dp),
                             verticalArrangement = Arrangement.spacedBy(12.dp)) {
@@ -312,6 +349,84 @@ internal fun ResultPicture(file: PublishedFile, thumbnail: Boolean, fetch: suspe
                 translationX = pan.x
                 translationY = pan.y
             })
+        }
+    }
+}
+
+/** Codex sends a scaled PNG. A published original stays a separate, explicitly chosen file. */
+@Composable
+internal fun TerminalImageWindow(preview: TerminalPreview, close: () -> Unit) {
+    Window(
+        onCloseRequest = close, title = "Ultima · Image preview",
+        state = rememberWindowState(placement = WindowPlacement.Fullscreen),
+        onPreviewKeyEvent = {
+            if (it.key == Key.Escape && it.type == KeyEventType.KeyDown) { close(); true } else false
+        },
+    ) {
+        WorkspaceTheme {
+            Surface(Modifier.fillMaxSize()) {
+                val scope = rememberCoroutineScope()
+                var zoom by remember { mutableStateOf(1f) }
+                var pan by remember { mutableStateOf(Offset.Zero) }
+                var status by remember { mutableStateOf("") }
+                var saving by remember { mutableStateOf(false) }
+                var originals by remember { mutableStateOf(false) }
+                val image = remember(preview) { decodePicture(preview.bytes) }
+                fun scale(value: Float) {
+                    zoom = value.coerceIn(1f, 8f)
+                    if (zoom == 1f) pan = Offset.Zero
+                }
+                fun save(publish: Boolean) {
+                    saving = true
+                    scope.launch {
+                        try {
+                            if (publish) {
+                                preview.request("preview-save ${preview.id}")
+                                status = "Preview saved to Results"
+                            } else {
+                                saveDownload(downloadsFolder(), "preview-${preview.id}.png") { it.write(preview.bytes) }
+                                status = "Preview saved to Downloads"
+                            }
+                        } catch (e: CancellationException) { throw e } catch (_: Exception) {
+                            status = if (publish) "Keep the image open and check typing permission."
+                                else "Could not save to Downloads. Check disk space and permissions."
+                        } finally { saving = false }
+                    }
+                }
+                Column(Modifier.fillMaxSize().padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Text("Image preview", Modifier.weight(1f), style = MaterialTheme.typography.titleLarge)
+                        TextButton({ scale(zoom / 1.5f) }, enabled = zoom > 1f) { Text("−") }
+                        TextButton({ scale(1f) }) { Text("${(zoom * 100).toInt()}%") }
+                        TextButton({ scale(zoom * 1.5f) }, enabled = zoom < 8f) { Text("+") }
+                        TextButton({ close() }) { Text("Close") }
+                    }
+                    Box(Modifier.weight(1f).fillMaxWidth().clipToBounds()) {
+                        Image(image, "Terminal image", Modifier.fillMaxSize()
+                            .pointerInput(Unit) { detectTapGestures(onDoubleTap = { scale(if (zoom == 1f) 2.5f else 1f) }) }
+                            .pointerInput(Unit) {
+                                detectTransformGestures { _, move, factor, _ ->
+                                    scale(zoom * factor)
+                                    val boundX = size.width * (zoom - 1) / 2
+                                    val boundY = size.height * (zoom - 1) / 2
+                                    pan = Offset((pan.x + move.x).coerceIn(-boundX, boundX), (pan.y + move.y).coerceIn(-boundY, boundY))
+                                }
+                            }.graphicsLayer {
+                                scaleX = zoom
+                                scaleY = zoom
+                                translationX = pan.x
+                                translationY = pan.y
+                            })
+                    }
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Text(status.ifEmpty { "Preview · ${image.width} × ${image.height} px" }, Modifier.weight(1f))
+                        TextButton({ originals = true }) { Text("Published originals") }
+                        OutlinedButton({ save(true) }, enabled = !saving) { Text("Add to Results") }
+                        Button({ save(false) }, enabled = !saving) { Text("Save preview") }
+                    }
+                }
+                if (originals) ResultsButton({ originals = false }, null, null, fetch = preview.request)
+            }
         }
     }
 }

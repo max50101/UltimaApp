@@ -374,6 +374,8 @@ private fun ProjectDetail(
                     }
                 }
                 Text("Active sessions", style = type.titleLarge)
+                Text("Terminals and Codex chats running from this project. Open reconnects to the same session.",
+                    color = colors.onSurfaceVariant, style = type.bodyMedium)
                 if (active.isEmpty()) {
                     if (sessions == null && !state.busy) TextButton({ request(ProjectOp.SESSIONS, "") }, enabled = enabled) {
                         Text("Find active sessions")

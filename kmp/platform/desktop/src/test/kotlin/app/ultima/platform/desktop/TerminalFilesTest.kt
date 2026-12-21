@@ -103,6 +103,38 @@ class TerminalFilesTest {
     }
 
     @Test
+    fun explicitPublishWorksWithoutTheDaemonEnvironmentAndCannotFallBackToAnotherTerminal() = runBlocking {
+        val temp = Files.createTempDirectory("ultima-explicit").toRealPath()
+        val commands = TerminalAppCommands()
+        val host = PtyTerminalHost(listOf("/bin/sh"), projects = DesktopProjects(temp), appCommands = { commands.directory })
+        commands.resultDirectory = host::resultDirectory
+        val server = launch { commands.serve({ TerminalFolder() }) { error("Unexpected command") } }
+        try {
+            withTimeout(5000) { while (commands.directory == null) delay(10) }
+            val session = host.start()
+            val other = host.start()
+            val image = Files.writeString(temp.resolve("output.txt"), "test")
+            assertEquals("${java.nio.file.Path.of(commands.directory).fileName} $session", host.results(false, session, "publish-helper"))
+            suspend fun publish(stale: Boolean) = withContext(Dispatchers.IO) {
+                val process = ProcessBuilder("${commands.directory}/ultima", "publish-session", session, image.toString())
+                process.environment().remove("ULTIMA_OUTPUT_DIR")
+                if (stale) process.environment()["ULTIMA_OUTPUT_DIR"] = checkNotNull(host.resultDirectory(other))
+                process.start().waitFor()
+            }
+            assertEquals(0, publish(false))
+            assertEquals(0, publish(true))
+            assertContains(host.results(false, session, "list"), "output-1.txt")
+            host.close(session)
+            assertNotEquals(0, publish(true))
+            assertEquals("", host.results(false, other, "list"))
+        } finally {
+            host.closeAll()
+            server.cancelAndJoin()
+            temp.toFile().deleteRecursively()
+        }
+    }
+
+    @Test
     fun publishedResultsStayInsideTheChosenSession() = runBlocking {
         val temp = Files.createTempDirectory("ultima-results-test").toRealPath()
         val commands = TerminalAppCommands()

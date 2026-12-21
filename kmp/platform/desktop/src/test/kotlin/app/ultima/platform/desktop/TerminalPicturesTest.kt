@@ -1,0 +1,134 @@
+package app.ultima.platform.desktop
+
+import app.ultima.domain.TerminalIo
+import com.jediterm.terminal.ui.JediTermWidget
+import java.awt.GraphicsEnvironment
+import java.awt.event.MouseEvent
+import java.awt.image.BufferedImage
+import java.io.ByteArrayOutputStream
+import java.nio.file.Files
+import java.util.Base64
+import java.util.UUID
+import javax.imageio.ImageIO
+import javax.swing.JScrollPane
+import javax.swing.SwingUtilities
+import kotlin.test.*
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.emptyFlow
+import kotlinx.coroutines.flow.flowOf
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
+import org.junit.Assume
+
+class TerminalPicturesTest {
+    private val esc = "\u001b"
+    private val png = ByteArrayOutputStream().apply {
+        val image = BufferedImage(12, 12, BufferedImage.TYPE_INT_RGB)
+        for (x in 0..11) for (y in 0..11) image.setRGB(x, y, 0x00ff00)
+        ImageIO.write(image, "png", this)
+    }.toByteArray()
+    private val encoded = Base64.getEncoder().encodeToString(png)
+    private val transfer = "${esc}_Ga=T,t=d,f=100,c=12,r=6,q=2,i=49408,m=1,C=1;${encoded.take(24)}$esc\\" +
+        "${esc}_Gm=0,q=2;${encoded.drop(24)}$esc\\"
+    private val remove = "${esc}_Ga=d,d=I,i=49408,q=2;$esc\\"
+
+    @Test
+    fun splitTransfersKeepOnlyAnOpaqueReferenceAndExplicitlyPublishOnce() = runBlocking {
+        val host = TerminalPictures()
+        val out = ByteArrayOutputStream()
+        ("before" + transfer + "after").toByteArray().forEach { out.write(host.filter(byteArrayOf(it))) }
+        val text = out.toString(Charsets.UTF_8)
+        assertTrue(text.startsWith("before$esc]1341;"))
+        assertTrue(text.endsWith("\u0007after"))
+        assertFalse("iVBOR" in text)
+        val ref = assertNotNull(PictureRef.parse(text.substringAfter("1341;").substringBefore('\u0007').split(';'), 1, 1))
+        val root = Files.createTempDirectory("ultima-photos")
+        try {
+            val owner = UUID.randomUUID().toString()
+            val id = UUID.randomUUID().toString()
+            val results = DesktopResults(root)
+            val path = results.create(owner, id)
+            fun request(query: String) = host.request(query) { token, data -> results.savePreview(owner, id, token, data) }
+            val (bytes, image) = TerminalPictures.load(ref, ::request)
+            assertContentEquals(png, bytes)
+            assertEquals(12, image.width)
+            assertEquals("", results.read(owner, id, "list"))
+            assertFails { request("preview-read $owner 0") }
+            assertFails { request("preview-read ${ref.id} -1") }
+            val name = request("preview-save ${ref.id}")
+            assertEquals(name, request("preview-save ${ref.id}"))
+            assertContentEquals(png, Files.readAllBytes(path.resolve(name)))
+            assertContains(results.read(owner, id, "list"), name)
+            assertEquals(PictureRef.CLEAR, host.filter(remove.toByteArray()).decodeToString())
+            assertFails { request("preview-read ${ref.id} 0") }
+        } finally { root.toFile().deleteRecursively() }
+        Unit
+    }
+
+    @Test
+    fun rejectsIndirectAndOversizedPacketsAndRecoversText() {
+        for (bad in listOf(transfer.replace("t=d", "t=f"), transfer.replace("t=d", "t=s"),
+            transfer.replace("c=12", "c=20000"), transfer.replace(encoded.take(24), "!".repeat(5000)))) {
+            assertEquals("ok", TerminalPictures().filter((bad + "ok").toByteArray()).decodeToString())
+        }
+    }
+
+    @Test
+    fun remoteSnapshotPaintsTheImageAtTheSavedCursorAndClickOpensIt() = runBlocking {
+        Assume.assumeFalse(GraphicsEnvironment.isHeadless())
+        val host = TerminalPictures()
+        val mirror = ScreenMirror(80, 24)
+        mirror.feed(host.filter(("$esc[?1049h$esc[3;9H" + transfer + "$esc[20;1Hprompt").toByteArray()))
+        val screen = mirror.render(100_000)
+        assertContains(screen.decodeToString(), "$esc[3;9H$esc]1341;")
+        val io = object : TerminalIo {
+            override val output = flowOf(screen)
+            override fun screenThenOutput(maxBytes: Int) = output
+            override fun input(bytes: ByteArray) = Unit
+            override fun resize(cols: Int, rows: Int) = Unit
+        }
+        lateinit var terminal: TerminalComponent
+        lateinit var window: javax.swing.JFrame
+        SwingUtilities.invokeAndWait {
+            terminal = TerminalComponent(io, emptyFlow(), pictureRequest = { query ->
+                host.request(query) { _, _ -> error("Viewing must never publish") }
+            })
+            window = javax.swing.JFrame().apply {
+                isUndecorated = true
+                isAutoRequestFocus = false
+                add(terminal.component)
+                setBounds(-4000, -4000, 880, 550)
+                isVisible = true
+            }
+        }
+        try {
+            val panel = ((terminal.component as JScrollPane).viewport.view as JediTermWidget).terminalPanel
+            val frame = BufferedImage(880, 550, BufferedImage.TYPE_INT_RGB)
+            withTimeout(5000) {
+                while (terminal.preview.value == null) {
+                    delay(40)
+                    SwingUtilities.invokeAndWait {
+                        val g = frame.createGraphics()
+                        try { panel.paint(g) } finally { g.dispose() }
+                        val green = (40..270 step 3).firstOrNull { (frame.getRGB(it, 90) and 0xffffff) == 0x00ff00 }
+                        if (green != null) {
+                            assertTrue(green > 60)
+                            for (type in listOf(MouseEvent.MOUSE_PRESSED, MouseEvent.MOUSE_RELEASED))
+                                panel.dispatchEvent(MouseEvent(panel, type, 0, 0, green + 2, 90, 1, false, MouseEvent.BUTTON1))
+                        }
+                    }
+                }
+            }
+            assertContentEquals(png, terminal.preview.value?.bytes)
+            mirror.feed(host.filter(remove.toByteArray()))
+            assertFalse(PictureRef.TAG in mirror.render(100_000).decodeToString())
+            mirror.feed(host.filter(transfer.toByteArray()))
+            mirror.feed("$esc[?1049l".toByteArray())
+            assertFalse(PictureRef.TAG in mirror.render(100_000).decodeToString())
+            terminal.dismissPreview()
+            assertNull(terminal.preview.value)
+        } finally {
+            SwingUtilities.invokeAndWait { window.dispose(); terminal.dispose() }
+        }
+    }
+}

@@ -100,11 +100,10 @@ def browse(path):
                 input('Enter to return > ')
 
 
-def publish(paths):
+def publish(paths, root):
     import stat
     import tempfile
     import unicodedata
-    root = os.getenv('ULTIMA_OUTPUT_DIR')
     if not root or not os.path.isdir(root) or os.path.realpath(root) != root:
         sys.exit('Results unavailable. Open a new Ultima terminal.')
     for path in paths:
@@ -161,7 +160,11 @@ def main(args):
             sys.exit('The ultima-results skill already exists. No files changed.')
         print('Installed ultima-results for this user. Start a new Codex session to use it.')
     elif len(args) > 1 and args[0] == 'publish':
-        publish(args[1:])
+        publish(args[1:], os.getenv('ULTIMA_OUTPUT_DIR'))
+    elif len(args) > 2 and args[0] == 'publish-session':
+        # A Codex daemon can inherit an unrelated terminal's environment.
+        # An explicit session must never fall back to that environment.
+        publish(args[2:], request('results-directory', args[1]))
     elif args == ['files'] or (len(args) == 2 and args[0] == 'files'):
         browse(os.path.abspath(args[1]) if len(args) == 2 else '')
     elif len(args) == 2 and args[0] in ('preview', 'send', 'download'):

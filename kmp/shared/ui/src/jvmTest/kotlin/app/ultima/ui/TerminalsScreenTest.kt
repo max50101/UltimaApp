@@ -539,6 +539,31 @@ class TerminalsScreenTest {
         }
 
     @org.junit.Test(timeout = 30000)
+    fun onlyCreatorCanConfirmRemoteCloseAndRevocationCancelsConfirmation() =
+        runDesktopComposeUiTest(width = 1440, height = 900) {
+            val remote = RemoteTerminal("pc", "PC", "r1", "Shell", 80, 24, input = true)
+            fun state(item: RemoteTerminal) = TerminalsState(viewing = item,
+                sharing = TerminalSharingStatus(true, RelayState.ONLINE, remote = listOf(item),
+                    starters = listOf(RemoteStarter("pc", "PC", false))))
+            var value by mutableStateOf(state(remote))
+            val events = mutableListOf<TerminalsIntent>()
+            setContent { TerminalsScreen(value, events::add, { _, _ -> }) }
+            onNodeWithContentDescription("Close remote terminal").assertDoesNotExist()
+            value = state(remote.copy(canClose = true))
+            onNodeWithContentDescription("Close remote terminal").performClick()
+            onNodeWithText("Close remote terminal?").assertExists()
+            value = state(remote.copy(input = false))
+            onNodeWithText("Close remote terminal?").assertDoesNotExist()
+            assertTrue(events.isEmpty())
+            value = state(remote.copy(canClose = true))
+            onNodeWithContentDescription("Close remote terminal").performClick()
+            onNodeWithText("Close terminal").performClick()
+            val close = assertIs<TerminalsIntent.CloseRemote>(events.single())
+            assertEquals("pc", close.device)
+            assertEquals("r1", close.id)
+        }
+
+    @org.junit.Test(timeout = 30000)
     fun aSharedRemoteTerminalIsListedAndShownViewOnlyWithoutLocalControls() =
         runDesktopComposeUiTest(width = 1440, height = 1000) {
             val remote = RemoteTerminal("laptop", "Laptop", "r1", "Terminal 3", 120, 40)

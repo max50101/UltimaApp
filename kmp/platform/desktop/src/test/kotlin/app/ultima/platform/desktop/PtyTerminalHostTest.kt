@@ -20,6 +20,36 @@ import kotlinx.coroutines.runBlocking
 
 class PtyTerminalHostTest {
     @Test
+    fun codexResumeUsesSessionEnvironmentUnlessAnotherWriterOwnsTheChat() {
+        val home = Files.createTempDirectory("ultima-codex")
+        try {
+            val cli = home.resolve("codex")
+            val id = java.util.UUID.randomUUID().toString()
+            val chats = CodexChats()
+            fun command() = chats.resumeCommand(cli.toString(), id, home).drop(1)
+            Files.writeString(cli, "#!/bin/sh\necho --no-daemon\n")
+            cli.toFile().setExecutable(true)
+            val standalone = listOf("--no-daemon", "resume", id)
+            assertEquals(standalone, command())
+            val lock = Files.createDirectory(home.resolve("thread-writer-locks")).resolve("$id.lock")
+            val writer = ProcessBuilder("/usr/bin/python3", "-I", "-c", """
+                import fcntl, sys
+                f = open(sys.argv[1], 'w')
+                fcntl.flock(f, fcntl.LOCK_EX)
+                print("ready", flush=True)
+                sys.stdin.read()
+            """.trimIndent(), lock.toString()).start()
+            try {
+                assertEquals("ready", writer.inputStream.bufferedReader().readLine())
+                assertEquals(listOf("resume", id), command())
+            } finally { writer.outputStream.close(); writer.waitFor() }
+            assertEquals(standalone, command())
+            Files.writeString(cli, "#!/bin/sh\necho legacy\n")
+            assertEquals(listOf("resume", id), command())
+        } finally { home.toFile().deleteRecursively() }
+    }
+
+    @Test
     fun codexSignalSurvivesSplitReadsAndNeverBecomesATitle() {
         val scanner = PtyTerminalHost.TitleScanner()
         assertNull(scanner.scan("\u001b]9;private".encodeToByteArray()))
