@@ -1,12 +1,11 @@
 ---
 name: ultima-results
-description: Publish test screenshots and requested output files to the Results gallery of the current Ultima terminal. Use when someone asks to see or download test artifacts in Ultima.
+description: Publish requested screenshots and files to Ultima Results from an Ultima terminal or from a registered project in any local terminal, including when Ultima is closed.
 ---
 
-Check that ULTIMA_OUTPUT_DIR names an existing directory and that the task is running in an Ultima terminal. Otherwise keep files local and explain where they were saved.
+Use the computer where the files were created. Work from the requested project's folder or a subfolder. Never publish secrets, credentials or unrelated files. Review screenshots for sensitive content and use exact filenames without globs.
 
-For requested screenshots, save each finished PNG or JPEG with a short descriptive name in the session directory, for example `adb exec-out screencap -p > "$ULTIMA_OUTPUT_DIR/01-login.png"`. Select the correct test device before capturing. Prefer unique file names for repeated runs.
-
-For files already created elsewhere, run `ultima publish "path/to/01-login.png" "path/to/02-settings.png"`. Check the exit status. Publish only files the user requested. Never publish secrets, credentials or unrelated files. Avoid broad globs and remove sensitive information before publishing. Project outputs remain on this host and can be retrieved by authorized project viewers.
-
-Report the names and count in Results. If publishing fails, keep the originals and explain the issue. Do not send through Inbox as a fallback.
+1. If the user pasted a session-specific instruction from Copy for Codex, use its exact publish-session command for this request. If it fails, stop and report the problem. Do not silently switch destinations.
+2. Otherwise check the destination with `ultima status`. If the command is missing, try `~/.local/bin/ultima status`. A terminal destination belongs to the current Ultima session. A project destination uses the nearest registered project and works with Ultima closed. If the terminal environment is missing, stale or belongs to another project, use `~/.local/bin/ultima status` and confirm the project matches before using that executable. Do not guess a Results directory.
+3. Save requested artifacts locally with descriptive names. For Android screenshots, select the intended device before capture. Run the same executable that reported the intended destination, for example `ultima publish "01-login.png" "02-settings.png"`. Check the exit status and reported filenames. If the sandbox requires approval to write Results, request it for this specific publication.
+4. Report the names, count and destination. Project publications appear in Projects → Results when the host is running and connected. If publication fails, retain the originals and explain where they are. Never send them through Inbox as a fallback.

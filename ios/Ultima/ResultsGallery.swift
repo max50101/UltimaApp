@@ -2,6 +2,8 @@ import SwiftUI
 import Photos
 import ImageIO
 import QuickLook
+import UIKit
+import UniformTypeIdentifiers
 
 struct ResultScope: Identifiable {
     let id: String
@@ -71,6 +73,46 @@ private struct ResultExport: UIViewControllerRepresentable {
     func updateUIViewController(_ controller: UIViewController, context: Context) {}
 }
 
+private struct CodexPublishButton: View {
+    let stream: TerminalStream
+    let scope: String
+    @Environment(\.scenePhase) private var phase
+    @State private var copying = false
+    @State private var message = ""
+
+    var body: some View {
+        VStack(spacing: 4) {
+            Button(copying ? "Preparing…" : "Copy for Codex", systemImage: "doc.on.doc") {
+                message = ""
+                copying = true
+            }
+            .buttonStyle(.bordered)
+            .disabled(copying || phase != .active)
+            if !message.isEmpty {
+                Text(message).font(.footnote).foregroundStyle(.secondary).multilineTextAlignment(.center)
+            }
+        }
+        .padding(.horizontal)
+        .onChange(of: phase) { if phase != .active { copying = false } }
+        .task(id: copying) {
+            guard copying, phase == .active else { return }
+            defer { if !Task.isCancelled { copying = false } }
+            do {
+                let reply = try await stream.results(scope, "publish-helper")
+                let prompt = try CodexPublishing.instructions(scope: scope, reply: reply)
+                guard !Task.isCancelled, phase == .active else { return }
+                UIPasteboard.general.setItems([[UTType.utf8PlainText.identifier: prompt]],
+                    options: [.localOnly: true, .expirationDate: Date().addingTimeInterval(300)])
+                message = "Copied for 5 minutes. Paste into this Codex chat and name the files to publish."
+            } catch {
+                if !Task.isCancelled {
+                    message = "Update and restart Ultima on the computer, then reopen a terminal with typing enabled."
+                }
+            }
+        }
+    }
+}
+
 struct ResultsGallery: View {
     let stream: TerminalStream
     let scope: String
@@ -111,6 +153,9 @@ struct ResultsGallery: View {
     var body: some View {
         NavigationStack {
             VStack(spacing: 8) {
+                if preview == nil, location == nil, scope.hasPrefix("S:"), saving == nil, !selecting {
+                    CodexPublishButton(stream: stream, scope: scope).id(scope)
+                }
                 if preview == nil, let location, let locations {
                     browserControls(location, locations)
                 } else if preview == nil, location == nil, !files.isEmpty {
@@ -132,7 +177,9 @@ struct ResultsGallery: View {
                                     ? "On the computer, choose Files → Share folder and select this iPhone."
                                     : "Hidden files, links and files above 64 MiB are excluded."))
                         } else { ContentUnavailableView("No results yet", systemImage: "photo.stack",
-                            description: Text("Ask Codex to run ultima publish screenshot.png in your Ultima terminal.")) }
+                            description: Text(scope.hasPrefix("S:")
+                                ? "If Codex can’t find ultima publish, use Copy for Codex above."
+                                : "Open a project terminal and ask Codex to publish the files to Results.")) }
                     }
                 } else if visible.isEmpty {
                     if screenshotsOnly && query.isEmpty {

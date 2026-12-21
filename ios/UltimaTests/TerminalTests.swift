@@ -3,6 +3,23 @@ import CryptoKit
 import XCTest
 
 final class TerminalTests: XCTestCase {
+    func testCodexPublishingRequiresTheAttachedSessionAndExactHelperName() throws {
+        let id = UUID().wireID
+        let scope = "S:" + id
+        let helper = "ultima-apps-18446744073709551615"
+        let reply = helper + " " + id
+        let prompt = try CodexPublishing.instructions(scope: scope, reply: reply)
+        XCTAssertTrue(prompt.contains("/tmp/\(helper)/ultima publish-session \(id) "))
+        XCTAssertNotNil(TerminalInput.text(prompt, enter: false))
+        for target in ["P:" + id, "F:" + id, "S:" + UUID().wireID, "S:"] {
+            XCTAssertThrowsError(try CodexPublishing.instructions(scope: target, reply: reply))
+        }
+        for invalid in ["", reply + "\n", reply + " extra", "ultima-apps- \(id)",
+                        "ultima-apps-123/other \(id)", "ultima-apps-1;echo \(id)", helper + "0 " + id] {
+            XCTAssertThrowsError(try CodexPublishing.instructions(scope: scope, reply: invalid))
+        }
+    }
+
     @MainActor
     func testProjectsTabOpensWithoutStartingATerminal() {
         let app = XCUIApplication()

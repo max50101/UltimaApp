@@ -154,13 +154,14 @@ struct LiveTerminals: View {
                 } else if let screen, phase == .active {
                     VStack(spacing: 0) {
                         if management != nil { ProgressView("Updating terminal…") }
-                        if publishedCount > 0, let terminal = activeTerminal, inputEpoch != nil,
-                           !fullScreen, !keyboardOpen {
+                        if let terminal = activeTerminal, inputEpoch != nil, management == nil,
+                           !fullScreen, !keyboardOpen, frozen == nil {
                             Button {
                                 gallery = ResultScope(id: "S:" + terminal.sessionId)
                             } label: {
                                 HStack {
-                                    Label("Results (\(publishedCount))", systemImage: "photo.stack")
+                                    Label(publishedCount > 0 ? "Results (\(publishedCount))" : "Results",
+                                          systemImage: "photo.stack")
                                     Spacer()
                                     Image(systemName: "chevron.right")
                                 }.padding(.horizontal).frame(minHeight: 44)

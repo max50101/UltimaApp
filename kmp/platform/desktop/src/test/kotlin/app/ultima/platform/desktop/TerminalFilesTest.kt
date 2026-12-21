@@ -135,6 +135,85 @@ class TerminalFilesTest {
     }
 
     @Test
+    fun standaloneCliPublishesToNearestRegisteredProjectAfterTheHostStops() = runBlocking {
+        val temp = Files.createTempDirectory("ultima-offline").toRealPath()
+        val commands = TerminalAppCommands()
+        val server = launch { commands.serve({ TerminalFolder() }) { error("Unexpected command") } }
+        try {
+            val bin = temp.resolve(".local/bin/ultima")
+            val skill = temp.resolve(".agents/skills/ultima-results/SKILL.md")
+            val base = temp.resolve("data/ultima")
+            val workspace = Files.createDirectory(temp.resolve("chosen workspace"))
+            val project = Files.createDirectory(temp.resolve("App"))
+            val nested = Files.createDirectory(project.resolve("Nested"))
+            val cwd = Files.createDirectory(nested.resolve("screens"))
+            val outside = Files.createDirectory(temp.resolve("App-other"))
+            val stale = Files.createDirectory(temp.resolve("stale"))
+            val image = Files.writeString(cwd.resolve("ui screen.txt"), "hello")
+            val settings = DesktopWorkspaces(base.resolve("selected-workspace"), base)
+            assertTrue(settings.select(workspace))
+            val registry = DesktopProjects(workspace)
+            suspend fun register(path: java.nio.file.Path) =
+                registry.page(ProjectRequest(ProjectOp.IMPORT, argument = path.toString()), false).rows.single().id
+            val parent = register(project)
+            val child = register(nested)
+            suspend fun run(vararg args: String, from: java.nio.file.Path = cwd,
+                            override: java.nio.file.Path? = null, success: Boolean = true): String =
+                withContext(Dispatchers.IO) {
+                    val cli = if (args.first() == "install-cli") "${commands.directory}/ultima" else bin.toString()
+                    val proc = ProcessBuilder(cli, *args).directory(from.toFile()).redirectErrorStream(true).apply {
+                        environment()["HOME"] = temp.toString()
+                        environment()["XDG_DATA_HOME"] = temp.resolve("data").toString()
+                        environment()["ULTIMA_OUTPUT_DIR"] = stale.toString()
+                        environment().remove("ULTIMA_DATA_DIR")
+                        if (override != null) environment()["ULTIMA_DATA_DIR"] = override.toString()
+                    }.start()
+                    val log = proc.inputStream.bufferedReader().readText()
+                    assertEquals(success, proc.waitFor() == 0, log)
+                    log
+                }
+            withTimeout(5000) { while (commands.directory == null) delay(10) }
+            run("install-cli")
+            assertTrue(Files.isExecutable(bin))
+            assertContains(Files.readString(skill), "ultima status")
+            run("install-cli")
+            Files.writeString(skill, "custom skill")
+            run("install-cli", success = false)
+            assertEquals("custom skill", Files.readString(skill))
+            val backup = Files.move(bin, bin.resolveSibling("original"))
+            Files.writeString(bin, "my CLI")
+            run("install-cli", success = false)
+            assertEquals("my CLI", Files.readString(bin))
+            Files.move(backup, bin, java.nio.file.StandardCopyOption.REPLACE_EXISTING)
+            server.cancelAndJoin()
+
+            assertContains(run("status"), nested.toString())
+            assertFalse(Files.exists(workspace.resolve("results")))
+            run("publish", image.toString(), from = outside, success = false)
+            run("publish", image.toString(), override = temp, success = false)
+            val link = Files.createSymbolicLink(cwd.resolve("alias"), image)
+            run("publish", image.toString(), link.toString(), success = false)
+            val store = DesktopResults(workspace)
+            assertEquals("", store.read(child, null, "list"))
+            run("publish", "ui screen.txt", "ui screen.txt")
+            run("publish", "ui screen.txt")
+            val rows = DesktopResults(workspace).read(child, null, "list").lines()
+            assertEquals(3, rows.size)
+            assertEquals(2, rows.map { it.split('\t')[3] }.distinct().size)
+            assertTrue(rows.any { it.endsWith("ui screen-1.txt") })
+            assertEquals("aGVsbG8=", store.read(child, null, "read ${rows.first().substringBefore('\t')} 0"))
+            assertEquals("", store.read(parent, null, "list"))
+            Files.createSymbolicLink(workspace.resolve("results").resolve(parent), stale)
+            run("publish", image.toString(), from = project, success = false)
+            assertEquals(0L, Files.list(stale).use { it.count() })
+            assertFalse(Files.exists(outside.resolve("results")))
+        } finally {
+            server.cancelAndJoin()
+            temp.toFile().deleteRecursively()
+        }
+    }
+
+    @Test
     fun publishedResultsStayInsideTheChosenSession() = runBlocking {
         val temp = Files.createTempDirectory("ultima-results-test").toRealPath()
         val commands = TerminalAppCommands()

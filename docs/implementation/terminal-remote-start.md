@@ -102,15 +102,28 @@ In a new desktop terminal, open a local image link in Codex. Click the side prev
 
 The desktop host accepts one current Kitty direct PNG (up to 8 MiB and 8 megapixels), ignores indirect file references and replaces the transfer with an opaque marker for terminal replay. The viewer fetches the image in bounded blocks through the encrypted live Results channel. Only an explicit save creates a gallery file.
 
+## Publish from a regular terminal
+
+On each Linux or Mac host, import the project in Ultima. Run `ultima install-cli` once **inside a new Ultima terminal** to install the per-user publisher and Codex skill. It preserves unrelated files. In an ordinary terminal or IDE, work from the project or any subdirectory. Use `~/.local/bin/ultima` if that directory is missing from PATH.
+
+```sh
+ultima status
+ultima publish "login screen.png" settings.png
+```
+
+The standalone command chooses the closest registered ancestor of the current directory. It ignores inherited terminal destinations, works with Ultima closed and requires no network connection. Workspace selection follows `ULTIMA_DATA_DIR`, then the desktop's selected workspace, then the default under `XDG_DATA_HOME` or `~/.local/share`. If you override the app workspace, use the same absolute override in the shell. Unregistered folders cannot publish.
+
+Open **Projects → the project → Results** on a connected device once Ultima is running again. Each external publication is a separate batch in project history. It grants no access to the shell. Inside an Ultima terminal, `ultima publish` continues to use its own session. To publish directly to the nearest registered project instead, use `ultima publish --project FILE...`.
+
 ## Results · 2026-12-20
 
 Use an updated relay, desktop host and viewer. Open a new Ultima terminal. For history across sessions, launch it from Projects. A shell opened elsewhere and changed into the project with `cd` keeps its own session gallery.
 
 - Save finished screenshots in `$ULTIMA_OUTPUT_DIR`, or run `ultima publish "login screen.png" settings.png` from the host shell. The command copies the selected files into this session's private directory, preserving older copies. Only direct, visible, regular files between 1 byte and 64 MiB are listed. Links and nested directories are excluded.
-- To let Codex discover the publishing instructions across projects, run `ultima install-skill` once per host user. This creates `~/.agents/skills/ultima-results/SKILL.md` without replacing an existing skill. Start a fresh Codex chat and ask it to use `$ultima-results` to publish the requested screenshots. New Codex chats launched through Projects receive the session output directory as an additional writable directory. Resuming a chat keeps its existing permissions because Codex can reject `--add-dir` during resume. The terminal receives `$ULTIMA_OUTPUT_DIR`, but a shared Codex daemon can run tools with a different environment. Codex may ask for approval to write to Results.
+- To let Codex discover the publishing instructions across projects, run `ultima install-skill` once per host user. This creates `~/.agents/skills/ultima-results/SKILL.md` and updates the previous bundled version while preserving customized skills. Start a fresh Codex chat and ask it to use `$ultima-results` to publish the requested screenshots. New Codex chats launched through Projects receive the session output directory as an additional writable directory. Resuming a chat keeps its existing permissions because Codex can reject `--add-dir` during resume. The terminal receives `$ULTIMA_OUTPUT_DIR`, but a shared Codex daemon can run tools with a different environment. Codex may ask for approval to write to Results.
 - If the chat is already running elsewhere, the command is missing, or the destination is uncertain, open **Results → Copy for Codex** in the live desktop terminal. Paste the instructions into that chat and specify the files to publish. The local helper resolves the selected running session through the host’s workspace socket. It ignores any inherited Results directory for this command. After reopening a terminal, copy fresh instructions. Do not reuse commands across chats. Both desktop apps need the update. For a manually started new CLI chat, use `codex --no-daemon` if supported.
 - Open **Results** in the terminal toolbar or the iPhone terminal menu. The count refreshes while the session is visible. Open a PNG or JPEG to inspect it. Select two images on desktop to compare them. Save selected originals or all files to Downloads on desktop, or use Files, Photos (images only) or the share sheet on iPhone.
-- **Projects → Results** shows recent publications from project launches, including past sessions. The gallery lists up to 100 recent files from the most recent 100 session folders, scanning at most 1,000 entries per folder. Files persist under the host workspace's `results/<project>/<session>` until removed locally. Closing a terminal stops live access. It does not erase project history.
+- **Projects → Results** shows recent project publications, including past sessions and external batches. The gallery lists up to 100 recent files from the most recent 100 session folders, scanning at most 1,000 entries per folder. Files persist under the host workspace's `results/<project>/<session>` until removed locally. Closing a terminal stops live access. It does not erase project history.
 
 The relay advertises Results in its protocol 4 hello. The four `files_` exchange messages reuse the signed exchange with a distinct `results` purpose. Requests address a session or an authenticated project history grant and an opaque file ID. Names, previews and original file chunks travel encrypted. The relay can observe the endpoints, timing and sizes. Results uses no Inbox storage. The host must be connected.
 

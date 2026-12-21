@@ -5,6 +5,24 @@ enum StartError: Error {
     case unavailable, busy, denied, invalid, timeout, limit, projectUnavailable, projectActive
 }
 
+// A daemon-backed Codex chat may lack the PTY environment. Accept only the
+// host helper's numeric directory suffix and the exact attached session ID.
+enum CodexPublishing {
+    static func instructions(scope: String, reply: String) throws -> String {
+        let session = String(scope.dropFirst(2))
+        let prefix = "ultima-apps-"
+        let directory = String(reply.prefix { $0 != " " })
+        let suffix = directory.utf8.dropFirst(prefix.utf8.count)
+        guard scope.hasPrefix("S:"), UUID(uuidString: session)?.wireID == session,
+              directory.hasPrefix(prefix), (1...20).contains(suffix.count),
+              suffix.allSatisfy({ (48...57).contains($0) }),
+              reply == directory + " " + session else { throw StartError.invalid }
+        return "Publish only the files I requested to this Ultima session. Run /tmp/\(directory)/ultima " +
+            "publish-session \(session) followed by the exact quoted file paths. " +
+            "Use this command even if ULTIMA_OUTPUT_DIR is missing. If it fails, stop and tell me."
+    }
+}
+
 struct TerminalStartGrant: Equatable {
     let id = UUID()
     let account: UUID

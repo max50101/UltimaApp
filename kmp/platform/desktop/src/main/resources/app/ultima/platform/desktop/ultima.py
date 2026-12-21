@@ -1,8 +1,18 @@
 #!/usr/bin/python3 -I
-"""Workspace-local client. All paths and device permissions are checked by Ultima."""
+"""Local terminal commands and offline publication to registered Ultima projects."""
+import hashlib
+import json
 import os
+from pathlib import Path
 import socket
+import stat
 import sys
+import tempfile
+import uuid
+
+
+USER_CLI = Path.home() / '.local/bin/ultima'
+STANDALONE = Path(__file__).resolve() == USER_CLI.resolve()
 
 
 def request(*parts):
@@ -100,10 +110,112 @@ def browse(path):
                 input('Enter to return > ')
 
 
+def read_private(path, installing=False):
+    # Only use Ultima's own local preferences, never configuration inside a checkout.
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(fd, 'rb') as source:
+        info = os.fstat(fd)
+        if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid()
+                or (not installing and info.st_mode & 0o022)):
+            sys.exit('Unsafe Ultima settings file: ' + str(path))
+        return source.read()
+
+
+def registered_project():
+    # Keep selection precedence in sync with Main.kt and DesktopWorkspaces.
+    data = os.getenv('XDG_DATA_HOME', '')
+    default = (Path(data) if data.strip() else Path.home() / '.local/share') / 'ultima'
+    selected = os.getenv('ULTIMA_DATA_DIR', '')
+    if not selected.strip():
+        try:
+            selected = read_private(default / 'selected-workspace').decode('utf-8')
+        except FileNotFoundError:
+            selected = str(default)
+    if not Path(selected).is_absolute():
+        sys.exit('Use an absolute Ultima workspace path.')
+    try:
+        workspace = Path(selected).resolve(strict=True)
+        index = json.loads(read_private(workspace / 'projects.json'))
+    except FileNotFoundError:
+        sys.exit('No registered projects here. Import the project in Ultima first.')
+    if not isinstance(index, dict):
+        raise ValueError()
+    cwd = Path.cwd()
+    matches = {}
+    for key, value in index.items():
+        project_id = uuid.UUID(key)
+        if not isinstance(value, str) or str(project_id) != key or not project_id.int:
+            raise ValueError()
+        folder = Path(value)
+        if not folder.is_absolute() or folder.parent == folder or folder in matches:
+            raise ValueError()
+        matches[folder] = key
+    for folder in (cwd, *cwd.parents):
+        if folder in matches:
+            if folder.resolve(strict=True) != folder:
+                sys.exit('Project moved. Check the folder in Ultima.')
+            return workspace, matches[folder], folder
+    sys.exit('No registered project contains this folder. Import the project in Ultima first.')
+
+
+def project_publish(paths):
+    workspace, project, folder = registered_project()
+    print('Project Results:', folder)
+    if not paths:
+        return
+    root = workspace
+    for part in ('results', project):
+        root = root / part
+        root.mkdir(mode=0o700, exist_ok=True)
+        info = root.lstat()
+        if (not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid()
+                or info.st_mode & 0o077 or root.resolve(strict=True) != root):
+            sys.exit('Unsafe Results folder. Check ownership and permissions.')
+    # The gallery indexes UUID directories only. An incomplete batch stays invisible.
+    with tempfile.TemporaryDirectory(prefix='.publishing-', dir=root) as staging:
+        batch = Path(staging) / str(uuid.uuid4())
+        batch.mkdir(mode=0o700)
+        labels = publish(paths, str(batch))
+        batch.rename(root / batch.name)
+    for label in labels:
+        print('Published to project Results:', label)
+
+
+def install_file(target, content, mode, previous=None):
+    target.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    try:
+        existing = read_private(target, installing=True)
+    except FileNotFoundError:
+        existing = None
+    if existing is not None:
+        if existing == content:
+            print('Already installed:', target)
+            return
+        if not previous or hashlib.sha256(existing).hexdigest() != previous:
+            sys.exit('Existing file left unchanged: ' + str(target))
+    with tempfile.TemporaryDirectory(dir=target.parent) as temp:
+        staged = Path(temp) / target.name
+        staged.write_bytes(content)
+        staged.chmod(mode)
+        if existing is None:
+            os.link(staged, target)
+        else:
+            os.replace(staged, target)
+    print('Installed:', target)
+
+
+def install_skill():
+    # Also support installing directly from the source distribution.
+    script = Path(__file__).resolve()
+    skill = (script.with_name('SKILL.md').read_bytes() if script.name == 'ultima.py'
+             else request('results-skill').encode('utf-8'))
+    install_file(Path.home() / '.agents/skills/ultima-results/SKILL.md', skill, 0o600,
+                 previous='95c8783039dffa22d250c1931cfd833cb6937b27fd252feadd8ff1454e1da470')
+
+
 def publish(paths, root):
-    import stat
-    import tempfile
     import unicodedata
+    labels = []
     if not root or not os.path.isdir(root) or os.path.realpath(root) != root:
         sys.exit('Results unavailable. Open a new Ultima terminal.')
     for path in paths:
@@ -140,31 +252,46 @@ def publish(paths, root):
                         continue
                 else:
                     sys.exit('Too many files with the same name.')
-            print('Published to Results:', label)
+            labels.append(label)
+    return labels
+
+
+def publish_session(paths, root):
+    for label in publish(paths, root):
+        print('Published to Results:', label)
 
 
 def main(args):
-    if args in (['initialize', 'project'], ['project', 'init']):
+    if args == ['install-cli'] and not STANDALONE:
+        install_file(USER_CLI, Path(__file__).read_bytes(), 0o700)
+        install_skill()
+        print('Use ~/.local/bin/ultima if ~/.local/bin is not on PATH. Start a fresh Codex chat.')
+    elif args == ['status'] or (len(args) > 1 and args[0] == 'publish'):
+        paths = args[1:]
+        root = os.getenv('ULTIMA_OUTPUT_DIR')
+        if paths[:1] == ['--project']:
+            if len(paths) < 2:
+                sys.exit('Usage: ultima publish --project FILE...')
+            project_publish(paths[1:])
+        elif STANDALONE or not root:
+            project_publish(paths)
+        elif paths:
+            publish_session(paths, root)
+        else:
+            print('Terminal Results:', root)
+    elif STANDALONE:
+        sys.exit('Usage: ultima status | ultima publish FILE...  (other commands require an Ultima terminal)')
+    elif args in (['initialize', 'project'], ['project', 'init']):
         reply = request('project', os.getcwd())
         print(reply)
         if not reply.startswith('Registered '):
             sys.exit(1)
     elif args == ['install-skill']:
-        skill = request('results-skill')
-        root = os.path.expanduser('~/.agents/skills/ultima-results')
-        os.makedirs(root, mode=0o700, exist_ok=True)
-        try:
-            with open(os.path.join(root, 'SKILL.md'), 'x', encoding='utf-8') as target:
-                target.write(skill)
-        except FileExistsError:
-            sys.exit('The ultima-results skill already exists. No files changed.')
-        print('Installed ultima-results for this user. Start a new Codex session to use it.')
-    elif len(args) > 1 and args[0] == 'publish':
-        publish(args[1:], os.getenv('ULTIMA_OUTPUT_DIR'))
+        install_skill()
     elif len(args) > 2 and args[0] == 'publish-session':
         # A Codex daemon can inherit an unrelated terminal's environment.
         # An explicit session must never fall back to that environment.
-        publish(args[2:], request('results-directory', args[1]))
+        publish_session(args[2:], request('results-directory', args[1]))
     elif args == ['files'] or (len(args) == 2 and args[0] == 'files'):
         browse(os.path.abspath(args[1]) if len(args) == 2 else '')
     elif len(args) == 2 and args[0] in ('preview', 'send', 'download'):
@@ -180,7 +307,7 @@ def main(args):
         if args[0] == 'open' and not reply.startswith('Sharing '):
             sys.exit(1)
     else:
-        sys.exit('Usage: ultima initialize project | ultima publish FILE... | ultima install-skill | ultima files [folder] | ultima preview|send|download FILE | ultima apps | ultima open telegram|chrome|chromium|studio | ultima stop')
+        sys.exit('Usage: ultima initialize project | ultima publish FILE... | ultima install-cli | ultima install-skill | ultima files [folder] | ultima preview|send|download FILE | ultima apps | ultima open telegram|chrome|chromium|studio | ultima stop')
 
 
 try:
@@ -188,6 +315,8 @@ try:
 except (KeyboardInterrupt, EOFError):
     print()
 except ValueError:
-    sys.exit('Invalid input.')
-except OSError:
+    sys.exit('Invalid input or Ultima project settings.')
+except OSError as error:
+    if STANDALONE or sys.argv[1:2] in (['publish'], ['status'], ['install-cli'], ['install-skill']):
+        sys.exit('Ultima: ' + str(error))
     sys.exit('Ultima session unavailable. Open a new Ultima terminal.')
