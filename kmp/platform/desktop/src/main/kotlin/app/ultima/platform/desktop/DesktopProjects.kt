@@ -85,6 +85,18 @@ class DesktopProjects(
 
     @Synchronized private fun snapshot() = entries.toList()
 
+    @Synchronized internal fun sidebarProject(id: String): ProjectRow? =
+        entries[id]?.fileName?.let { ProjectRow(id, cleanLabel(it.toString()), "") }
+
+    /** As in the standalone publisher, a nested registration takes precedence. */
+    internal fun projectAt(directory: Path): String? {
+        val path = directory.toRealPath()
+        val entry = snapshot().filter { (id, folder) ->
+            id != ProjectRequest.ROOT && folder.parent != null && path.startsWith(folder)
+        }.maxByOrNull { it.second.nameCount } ?: return null
+        return entry.first.takeIf { entry.second.toRealPath() == entry.second }
+    }
+
     suspend fun page(request: ProjectRequest, remote: Boolean, allowed: suspend () -> Boolean = { true }): ProjectPage = withContext(Dispatchers.IO) {
         require(request.valid())
         if (request.op.git) return@withContext git.run(request, resolve(request.id), allowed)

@@ -3,6 +3,7 @@ package app.ultima.platform.desktop
 import app.ultima.domain.TERMINAL_SESSION_LIMIT
 import app.ultima.domain.TERMINAL_TITLE_LIMIT
 import app.ultima.domain.TerminalHost
+import app.ultima.domain.isGalleryQuery
 import app.ultima.domain.ProjectRequest
 import app.ultima.domain.ProjectOp
 import app.ultima.domain.ProjectRow
@@ -15,11 +16,16 @@ import com.pty4j.PtyProcess
 import com.pty4j.PtyProcessBuilder
 import com.pty4j.WinSize
 import java.io.IOException
+import java.nio.file.Path
 import java.util.UUID
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicLong
 import kotlin.concurrent.thread
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.channels.BufferOverflow
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -47,8 +53,34 @@ class PtyTerminalHost(
     private val listed = MutableStateFlow(emptyList<TerminalSession>())
     override val sessions: StateFlow<List<TerminalSession>> = listed.asStateFlow()
 
+    // Coalesce bursts of shell output. Directory lookup must never block PTY reads
+    // or run on every frame of a busy CLI. Idle shells need no polling.
+    private val projectChanges = MutableSharedFlow<Unit>(replay = 1, onBufferOverflow = BufferOverflow.DROP_OLDEST)
+    override val sessionProjects: Flow<Map<String, ProjectRow>> = flow {
+        val registry = projects ?: return@flow
+        // Avoid probing every idle shell on macOS when just one CLI is printing.
+        val checked = mutableMapOf<String, Pair<Long, ProjectRow?>>()
+        projectChanges.collect {
+            val sessions = synchronized(lock) { open.values.toList() }
+            val groups = withContext(Dispatchers.IO) {
+                checked.keys.retainAll(sessions.map { it.id }.toSet())
+                sessions.mapNotNull { session ->
+                    val revision = session.projectRevision.get()
+                    if (checked[session.id]?.first != revision) {
+                        val id = session.project ?: session.shellProject(registry)
+                        checked[session.id] = revision to id?.let(registry::sidebarProject)
+                    }
+                    checked[session.id]?.second?.let { session.id to it }
+                }.toMap()
+            }
+            emit(groups)
+            delay(1200)
+        }
+    }
+
     private fun announce() {
         listed.value = synchronized(lock) { open.values.map { it.describe() } }
+        projectChanges.tryEmit(Unit)
     }
 
     // A local and a remote start can race for the last slot. Serialize admission through
@@ -64,7 +96,21 @@ class PtyTerminalHost(
         session.activity(checkNotNull(projects).results)
     }
 
-    override fun projectForSession(id: String): String? = synchronized(lock) { open[id]?.project }
+    override suspend fun terminalResults(
+        session: String, query: String, canReadHistory: (String) -> Boolean,
+    ): String = withContext(Dispatchers.IO) {
+        if (!isGalleryQuery(query)) return@withContext results(false, session, query)
+        val current = synchronized(lock) { checkNotNull(open[session]) }
+        val registry = checkNotNull(projects)
+        val owner = current.project ?: current.shellProject(registry)
+        if (owner == null || !canReadHistory(owner)) return@withContext results(false, session, query)
+        if (current.project != null) return@withContext results(true, owner, query)
+        // A shell's own output directory never changes on cd. Include only that exact
+        // directory alongside the registered project, never another shell's publications.
+        val value = registry.results.read(owner, null, query, shell = session.takeIf { current.outputDirectory != null })
+        check(synchronized(lock) { open[session] === current } && current.shellProject(registry) == owner)
+        value
+    }
 
     /** Resolved only for the local CLI. The viewer never supplies a filesystem path. */
     fun resultDirectory(id: String): String? = synchronized(lock) {
@@ -94,7 +140,12 @@ class PtyTerminalHost(
         val registry = projects ?: throw SyncFailure("Projects unavailable.")
         require(request.valid())
         if (request.op != ProjectOp.SESSIONS && request.op != ProjectOp.GIT_SESSION)
-            return registry.page(request, remote, allowed)
+            return registry.page(request, remote, allowed).also {
+                if (request.op == ProjectOp.IMPORT || request.op == ProjectOp.CREATE) {
+                    synchronized(lock) { open.values.forEach { it.projectRevision.incrementAndGet() } }
+                    projectChanges.tryEmit(Unit)
+                }
+            }
         if (!allowed()) throw SyncFailure("Project access changed.")
         val sessions = synchronized(lock) {
             open.values.filter { it.project == request.id && it.describe().running }
@@ -171,7 +222,7 @@ class PtyTerminalHost(
                     .setInitialRows(24)
                     .start()
             val session =
-                Session(id, "Terminal $number", process, ::announce, launch?.chat, request?.id,
+                Session(id, "Terminal $number", process, ::announce, projectChanges, launch?.chat, request?.id,
                     request?.op == ProjectOp.SHELL, baseline, output?.toString())
             synchronized(lock) { open[session.id] = session }
             announce()
@@ -207,12 +258,14 @@ class PtyTerminalHost(
         private val fallback: String,
         private val process: PtyProcess,
         private val changed: () -> Unit,
+        private val projectChanges: MutableSharedFlow<Unit>,
         val chat: String?,
         val project: String?,
         val shell: Boolean,
         val baseline: SessionGitSnapshot?,
         val outputDirectory: String?,
     ) : TerminalIo {
+        val projectRevision = AtomicLong()
         private val ring = ByteArray(RING_BYTES)
         private var written = 0L
         private val collectors = mutableSetOf<Channel<ByteArray>>()
@@ -226,6 +279,35 @@ class PtyTerminalHost(
         @Volatile private var fromShell: String? = null
         private val titles = TitleScanner()
         val pictures = TerminalPictures()
+
+        /** Use the host process, never an escape sequence, title or viewer-supplied path. */
+        fun shellProject(registry: DesktopProjects): String? {
+            if (!process.isAlive) return null
+            return try {
+                val pid = process.pid()
+                val cwd = when {
+                    System.getProperty("os.name").startsWith("Linux") -> Path.of("/proc/$pid/cwd")
+                    System.getProperty("os.name").startsWith("Mac") -> macDirectory(pid) ?: return null
+                    else -> return null
+                }
+                registry.projectAt(cwd)?.takeIf { process.isAlive }
+            } catch (_: IOException) { null } catch (_: SecurityException) { null }
+            catch (_: IllegalArgumentException) { null } // A malformed project index must not break the terminal list.
+        }
+
+        private fun macDirectory(pid: Long): Path? {
+            val probe = ProcessBuilder("/usr/sbin/lsof", "-nP", "-a", "-p", pid.toString(), "-d", "cwd", "-Fn0")
+                .redirectError(ProcessBuilder.Redirect.DISCARD).start()
+            return try {
+                if (!probe.waitFor(1, TimeUnit.SECONDS) || probe.exitValue() != 0) return null
+                val field = probe.inputStream.readNBytes(8192).decodeToString().split('\u0000')
+                    .singleOrNull { it.startsWith("n/") } ?: return null
+                Path.of(field.drop(1))
+            } finally {
+                if (probe.isAlive) probe.destroyForcibly()
+                probe.inputStream.close()
+            }
+        }
 
         private var screenshots = emptySet<String>()
         private var revision = 0L
@@ -255,11 +337,16 @@ class PtyTerminalHost(
                     // The PTY closes with its process; the session then reports "not running".
                 }
                 process.waitFor(2, TimeUnit.SECONDS)
+                projectRevision.incrementAndGet()
                 changed()
             }
         }
 
         private fun publish(bytes: ByteArray) {
+            if (project == null) {
+                projectRevision.incrementAndGet()
+                projectChanges.tryEmit(Unit)
+            }
             titles.scan(bytes)?.let {
                 val title = clean(it)
                 if (title != fromShell) {

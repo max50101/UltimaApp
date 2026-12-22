@@ -259,7 +259,7 @@ internal fun DesktopApplication(controller: DesktopController, exit: () -> Unit)
                                 val target = device to scope
                                 ResultsButton(close, watches[target], if (scope.startsWith("S:")) ({
                                     if (target in watches) watches.remove(target) else watches[target] = "Connecting…"
-                                }) else null, sessionId = scope.takeIf { it.startsWith("S:") }?.drop(2)) { query ->
+                                }) else null, sessionId = scope.takeIf { it.startsWith("S:") }?.drop(2), remote = device != null) { query ->
                                     session.results(device, scope, query)
                                 }
                             }

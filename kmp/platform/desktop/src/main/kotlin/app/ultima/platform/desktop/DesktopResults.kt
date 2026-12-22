@@ -145,10 +145,17 @@ internal class DesktopResults(private val workspace: Path) {
         index(owner, session).filter { it.name.substringAfterLast('.').lowercase() in setOf("png", "jpg", "jpeg") }
             .mapTo(mutableSetOf()) { it.id }
 
-    fun read(owner: String, session: String?, query: String): String {
+    fun read(owner: String, session: String?, query: String, shell: String? = null): String {
         require(ProjectRequest.uuid.matches(owner) && (session == null || ProjectRequest.uuid.matches(session)))
+        require(shell == null || (session == null && owner != ProjectRequest.ROOT && ProjectRequest.uuid.matches(shell)))
+        fun entries(): List<Item> {
+            val files = index(owner, session)
+            if (shell == null) return files
+            return (files + index(ProjectRequest.ROOT, shell))
+                .sortedWith(compareByDescending<Item> { it.time }.thenBy { it.name }).take(100)
+        }
         if (query == "list") {
-            val entries = index(owner, session)
+            val entries = entries()
             synchronized(recent) {
                 for (entry in entries) {
                     recent.remove(entry.id)
@@ -161,9 +168,11 @@ internal class DesktopResults(private val workspace: Path) {
         val parts = query.split(' ')
         require(parts.size == 3 && ProjectRequest.uuid.matches(parts[1]))
         val entry = synchronized(recent) { recent[parts[1]] }
-            ?: index(owner, session).single { it.id == parts[1] }
+            ?: entries().single { it.id == parts[1] }
         val path = entry.path
-        require(entry.grant == null && path.parent.parent == base.resolve(owner) && (session == null || session == entry.session))
+        val inScope = path.parent.parent == base.resolve(owner) && (session == null || session == entry.session)
+        val inShell = shell != null && path.parent == base.resolve(ProjectRequest.ROOT).resolve(shell)
+        require(entry.grant == null && (inScope || inShell))
         return content(entry, parts)
     }
 

@@ -49,6 +49,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 
 /** Tab actions the widget takes from the keyboard itself, so they never reach the shell. */
@@ -112,6 +113,8 @@ class TerminalComponent(
     // Owned by Swing. A null result represents a failed load for that marker only.
     private val loaded = mutableMapOf<String, TerminalPreview?>()
     private val loading = mutableMapOf<String, Job>()
+    private var displayed = emptyList<PictureRef>()
+    private val frameTimeout = javax.swing.Timer(90) { presentPictures(force = true) }.apply { isRepeats = false }
     private val issued = MutableSharedFlow<TerminalCommand>(extraBufferCapacity = 8)
 
     /**
@@ -170,7 +173,7 @@ class TerminalComponent(
                 override fun paintComponent(g: Graphics) {
                     super.paintComponent(g)
                     imageBounds.clear()
-                    for (ref in pictures.refs.value) paintPicture(g, ref)
+                    for (ref in displayed) paintPicture(g, ref)
                 }
 
                 private fun paintPicture(g: Graphics, ref: PictureRef) {
@@ -197,7 +200,7 @@ class TerminalComponent(
 
                 override fun processMouseEvent(event: MouseEvent) {
                     if (SwingUtilities.isLeftMouseButton(event) && !event.isShiftDown) {
-                        val hit = pictures.refs.value.lastOrNull { imageBounds[it.id]?.contains(event.point) == true }
+                        val hit = displayed.lastOrNull { it in pictures.refs.value && imageBounds[it.id]?.contains(event.point) == true }
                             ?.let { loaded[it.id] }
                         if (event.id == MouseEvent.MOUSE_PRESSED) pressed = hit
                         if (pressed != null || (hit != null && event.id == MouseEvent.MOUSE_CLICKED)) {
@@ -312,16 +315,30 @@ class TerminalComponent(
         pane.viewport.repaint()
     }
 
-    private fun syncPictures(fetch: suspend (String) -> String) {
+    // A clipped image can be retransmitted as a new PNG on each wheel event. Keep the
+    // last painted frame briefly while decoding, without making obsolete images clickable.
+    private fun presentPictures(force: Boolean = false) {
+        if (!scope.isActive) return
         val refs = pictures.refs.value
-        val ids = refs.map { it.id }
-        loaded.keys.retainAll(ids)
-        for (id in loading.keys - ids.toSet()) loading.remove(id)?.cancel()
+        if (!force && displayed.isNotEmpty() && refs.any { it.id !in loaded }) {
+            if (!frameTimeout.isRunning) frameTimeout.start()
+            return
+        }
+        frameTimeout.stop()
+        displayed = refs
+        loaded.keys.retainAll(refs.map { it.id }.toSet())
+        widget.terminalPanel.repaint()
+    }
+
+    private fun syncPictures(fetch: suspend (String) -> String) {
+        if (!scope.isActive) return
+        val refs = pictures.refs.value
+        val ids = refs.map { it.id }.toSet()
+        loaded.keys.retainAll(ids + displayed.map { it.id })
+        for (id in loading.keys - ids) loading.remove(id)?.cancel()
         for (ref in refs) {
             if (ref.id in loaded || ref.id in loading) continue
             loading[ref.id] = scope.launch {
-                // Debounce each animated Codex preview independently.
-                delay(150)
                 val value = try {
                     val (bytes, image) = TerminalPictures.load(ref, fetch)
                     TerminalPreview(ref.id, bytes, image, fetch)
@@ -330,13 +347,20 @@ class TerminalComponent(
                 SwingUtilities.invokeLater {
                     if (loading[ref.id] === job) {
                         loading.remove(ref.id)
-                        if (ref in pictures.refs.value) loaded[ref.id] = value
-                        widget.terminalPanel.repaint()
+                        // Scrolling can move an unchanged PNG while its read is in flight.
+                        val current = pictures.refs.value.find { it.id == ref.id }
+                        if (current != null && value == null && current != ref) {
+                            // A block requested between hide and place may have been refused.
+                            syncPictures(fetch)
+                        } else {
+                            if (current != null) loaded[ref.id] = value
+                            presentPictures()
+                        }
                     }
                 }
             }
         }
-        widget.terminalPanel.repaint()
+        presentPictures()
     }
 
     init {
@@ -350,6 +374,9 @@ class TerminalComponent(
             }
             scope.launch {
                 pictures.refs.collect {
+                    // Coalesce adjacent hide/place packets once per frame. Continuous
+                    // scrolling must not restart a per-image delay and starve every load.
+                    delay(16)
                     SwingUtilities.invokeLater { syncPictures(pictureRequest) }
                 }
             }
@@ -413,6 +440,7 @@ class TerminalComponent(
     fun dispose() {
         expanded.value = null
         sendViewport.stop()
+        frameTimeout.stop()
         scope.cancel()
         connector.end()
         widget.close()

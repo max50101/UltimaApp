@@ -1,6 +1,7 @@
 package app.ultima.presentation
 
 import app.ultima.domain.ProjectRequest
+import app.ultima.domain.ProjectRow
 import app.ultima.domain.ProjectOp
 import app.ultima.domain.ProjectPage
 import app.ultima.domain.ProjectOverview
@@ -175,6 +176,8 @@ data class TerminalsState(
     val gitReports: Map<Pair<String?, String>, ProjectGitReport> = emptyMap(),
     val projects: Map<String?, ProjectPage> = emptyMap(),
     val chats: Map<Pair<String?, String>, ProjectPage> = emptyMap(),
+    val localSessionProjects: Map<String, ProjectRow> = emptyMap(),
+    val remoteSessionProjects: Map<Pair<String, String>, ProjectRow> = emptyMap(),
 ) {
     val canStart
         get() = sessions.size < TERMINAL_SESSION_LIMIT
@@ -340,6 +343,11 @@ class TerminalsPresenter(
                 }
             }
             launch { log.warning.collect { message -> mutable.update { it.copy(connectionWarning = message) } } }
+        }
+        launch {
+            host.sessionProjects.distinctUntilChanged().collect { projects ->
+                mutable.update { it.copy(localSessionProjects = projects) }
+            }
         }
         if (sharing != null) launch { sharing.run() }
         commands?.let {
@@ -775,6 +783,14 @@ class TerminalsPresenter(
         return ProjectOverview(git, sessions, chats)
     }
 
+    // Only use project information already obtained from an authenticated Projects request.
+    // These associations survive closing the picker, but never outlive a shared session.
+    private fun TerminalsState.rememberRemoteProject(device: String?, project: String, sessions: List<String>): TerminalsState {
+        if (device == null || sessions.isEmpty()) return this
+        val row = projects[device]?.rows?.find { it.id == project } ?: return this
+        return copy(remoteSessionProjects = remoteSessionProjects + sessions.associate { (device to it) to row })
+    }
+
     private suspend fun project(intent: TerminalsIntent.Project) {
         val request = intent.request
         val device = intent.device
@@ -797,7 +813,11 @@ class TerminalsPresenter(
             if (request.launch) {
                 if (device != null) {
                     val opened = checkNotNull(relay).startProject(device, intent.password, request)
-                    mutable.update { it.copy(viewing = opened, pane = it.pane.copy(tiled = false), projectsOpen = false, chats = emptyMap(), gitReports = emptyMap(), projectSessions = emptyMap()) }
+                    mutable.update {
+                        it.rememberRemoteProject(device, request.id, listOf(opened.id)).copy(
+                            viewing = opened, pane = it.pane.copy(tiled = false), projectsOpen = false,
+                            chats = emptyMap(), gitReports = emptyMap(), projectSessions = emptyMap())
+                    }
                 } else {
                     val opened = host.startProject(request)
                     mutable.update { it.copy(selected = opened.id, viewing = null, pane = it.pane.copy(tiled = false),
@@ -816,7 +836,7 @@ class TerminalsPresenter(
                 val overview = if (device == null) localOverview(request.id) else ProjectOverview.read(
                     checkNotNull(relay).projects(device, intent.password, request), request.id)
                 mutable.update { state ->
-                    state.copy(
+                    state.rememberRemoteProject(device, request.id, overview.sessions.rows.map { it.id }).copy(
                         gitReports = state.gitReports + (key to overview.git),
                         projectSessions = state.projectSessions + (key to overview.sessions),
                         chats = overview.chats?.let { state.chats + (key to it) } ?: (state.chats - key),
@@ -842,7 +862,8 @@ class TerminalsPresenter(
                     state.copy(gitReports = state.gitReports + (key to report),
                         gitLinks = report.link?.let { state.gitLinks + (key to it) } ?: state.gitLinks)
                 } else if (request.op == ProjectOp.SESSIONS) {
-                    state.copy(projectSessions = state.projectSessions + (key to page))
+                    state.rememberRemoteProject(device, request.id, page.rows.map { it.id }).copy(
+                        projectSessions = state.projectSessions + (key to page))
                 } else if (request.op == ProjectOp.CHATS) {
                     state.copy(chats = state.chats + (key to merged(state.chats[key])))
                 } else state.copy(projects = state.projects + (device to merged(state.projects[device])))
@@ -1291,6 +1312,9 @@ class TerminalsPresenter(
             state.copy(
                 sessions = sessions,
                 sharing = shared,
+                remoteSessionProjects = state.remoteSessionProjects.filterKeys { (device, session) ->
+                    shared.remote.any { it.sourceDeviceId == device && it.id == session }
+                },
                 gitLinks = state.gitLinks.filterKeys { (device, _) ->
                     device == null || shared.devices.any { it.id == device && !it.revoked &&
                         (it.trust == KeyTrust.CONFIRMED || it.trust == KeyTrust.VOUCHED) }

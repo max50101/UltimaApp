@@ -118,21 +118,17 @@ interface TerminalIo {
     fun resize(cols: Int, rows: Int)
 }
 
-/** Only gallery operations may use project history. Live controls always target the PTY. */
-fun TerminalHost.galleryProject(session: String, query: String): String? =
-    if (query == "list" || query.startsWith("thumb ") || query.startsWith("read ")) projectForSession(session)
-    else null
-
-/** Local owners already have access to their registered projects. */
-suspend fun TerminalHost.localTerminalResults(session: String, query: String): String {
-    val project = galleryProject(session, query)
-    return results(project != null, project ?: session, query)
-}
+/** Live controls and publishing always target the PTY, even in a project gallery. */
+fun isGalleryQuery(query: String) = query == "list" || query.startsWith("thumb ") || query.startsWith("read ")
 
 /** Shell sessions started and owned by this application; nothing here uses the network. */
 interface TerminalHost {
-    /** Canonical project registered at launch, never inferred from the shell's working directory. */
-    fun projectForSession(id: String): String? = null
+    /** Only the local owner may bypass the per-project authorization check. */
+    suspend fun localTerminalResults(session: String, query: String): String = terminalResults(session, query) { true }
+
+    suspend fun terminalResults(session: String, query: String, canReadHistory: (String) -> Boolean): String =
+        results(false, session, query)
+
     /** Completed Codex turns and screenshot revisions only, never terminal output or filenames. */
     suspend fun activity(id: String): Pair<Long, Long> = error("Activity unavailable")
     suspend fun folderFiles(folder: SharedFolder, query: String): String = error("Files unavailable")
@@ -155,6 +151,9 @@ interface TerminalHost {
 
     /** A new value whenever a session starts, closes, ends by itself or changes size. */
     val sessions: StateFlow<List<TerminalSession>>
+
+    /** Local sidebar metadata only. Never include a path or change the shared terminal label. */
+    val sessionProjects: Flow<Map<String, ProjectRow>> get() = kotlinx.coroutines.flow.emptyFlow()
 
     /** Null once the session has been closed. */
     fun io(id: String): TerminalIo?

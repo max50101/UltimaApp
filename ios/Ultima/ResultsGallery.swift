@@ -206,7 +206,7 @@ struct ResultsGallery: View {
                                     : "Hidden files, links and files above 64 MiB are excluded."))
                         } else { ContentUnavailableView("No results yet", systemImage: "photo.stack",
                             description: Text(scope.hasPrefix("S:")
-                                ? "If Codex can’t find ultima publish, use Copy for Codex above."
+                                ? "For project files, open Projects → Results on this iPhone, then return here. To publish new files, use Copy for Codex."
                                 : "Open a project terminal and ask Codex to publish the files to Results.")) }
                     }
                 } else if visible.isEmpty {

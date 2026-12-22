@@ -108,6 +108,56 @@ private fun SharedAppRow(
     }
 }
 
+private data class SidebarTerminal(val id: String, val label: String, val project: ProjectRow?)
+
+@Composable
+private fun TerminalGroups(
+    sessions: List<SidebarTerminal>, selected: String?, ungrouped: String, onSelect: (String) -> Unit,
+) {
+    if (sessions.none { it.project != null }) {
+        sessions.forEach { SideEntry(it.label, selected == it.id, { onSelect(it.id) }) }
+        return
+    }
+    val groups = sessions.groupBy { it.project?.id }
+    val names = groups.values.mapNotNull { it.first().project?.name }
+    for ((id, members) in groups.entries.sortedBy { it.key == null }) key(id) {
+        val name = members.first().project?.name
+        val title = when {
+            name == null -> ungrouped
+            names.count { it == name } > 1 -> "$name · ${id?.takeLast(6)}"
+            else -> name
+        }
+        val active = members.any { it.id == selected }
+        var expanded by remember { mutableStateOf(true) }
+        LaunchedEffect(selected, active) { if (active) expanded = true }
+        val color = if (active) ShellAccent else ShellMuted
+        Row(
+            Modifier.fillMaxWidth().testTag("terminal-group-${id ?: "other"}")
+                .clickable(onClickLabel = if (expanded) "Collapse" else "Expand") { expanded = !expanded }
+                .semantics { stateDescription = if (expanded) "Expanded" else "Collapsed" }
+                .padding(horizontal = 10.dp, vertical = 8.dp),
+            verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Canvas(Modifier.size(10.dp)) {
+                val a = if (expanded) size.width * 0.1f else size.width * 0.3f
+                val b = if (expanded) size.height * 0.3f else size.height * 0.1f
+                val start = androidx.compose.ui.geometry.Offset(a, b)
+                val tip = if (expanded) center.copy(y = size.height - b) else center.copy(x = size.width - a)
+                val end = if (expanded) start.copy(x = size.width - a) else start.copy(y = size.height - b)
+                drawLine(color, start, tip, 1.5.dp.toPx())
+                drawLine(color, tip, end, 1.5.dp.toPx())
+            }
+            if (id != null) FolderMark(Modifier.size(17.dp), small = true)
+            Text(title, Modifier.weight(1f), color = if (active) ShellAccent else MaterialTheme.colorScheme.onSurface,
+                fontSize = 14.sp, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            Text(members.size.toString(), color = color, fontSize = 12.sp)
+        }
+        if (expanded) for (session in members) {
+            SideEntry(session.label, selected == session.id, { onSelect(session.id) }, Modifier.padding(start = 10.dp))
+        }
+    }
+}
+
 @Composable
 internal fun TerminalSidebar(
     state: TerminalsState, onIntent: (TerminalsIntent) -> Unit, start: (RemoteStarter) -> Unit,
@@ -137,9 +187,12 @@ internal fun TerminalSidebar(
             val pane = state.pane
             SharedAppsSection(state, onIntent, raise)
             Section("This computer")
-            state.sessions.forEachIndexed { index, session ->
-                SideEntry("${index + 1}   ${session.title}", !state.pane.tiled && state.viewing == null && state.selected == session.id,
-                    { onIntent(TerminalsIntent.Select(session.id)) })
+            // Keep the tab numbers even when projects interleave in the original list.
+            val local = state.sessions.mapIndexed { index, session ->
+                SidebarTerminal(session.id, "${index + 1}   ${session.title}", state.localSessionProjects[session.id])
+            }
+            TerminalGroups(local, state.selected.takeIf { !pane.tiled && state.viewing == null }, "No project") {
+                onIntent(TerminalsIntent.Select(it))
             }
             if (!state.pane.tiled) TextButton(onClick = { onIntent(TerminalsIntent.New) }, enabled = !state.busy && state.canStart) {
                 Text("New terminal")
@@ -154,9 +207,12 @@ internal fun TerminalSidebar(
                         fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
                     if (state.sharing.relay == RelayState.ONLINE) Box(Modifier.size(8.dp).background(Color(0xFF18CA99), RoundedCornerShape(4.dp)))
                 }
-                sessions.forEach { session ->
-                    SideEntry(session.title, !state.pane.tiled && state.viewing?.let { it.sourceDeviceId == id && it.id == session.id } == true,
-                        { onIntent(TerminalsIntent.View(id, session.id)) }, Modifier.padding(start = 8.dp))
+                key(id) {
+                    val current = state.viewing?.takeIf { !pane.tiled && it.sourceDeviceId == id }
+                    val remote = sessions.map { SidebarTerminal(it.id, it.title, state.remoteSessionProjects[id to it.id]) }
+                    Column(Modifier.padding(start = 8.dp)) {
+                        TerminalGroups(remote, current?.id, "Other terminals") { onIntent(TerminalsIntent.View(id, it)) }
+                    }
                 }
             }
             state.sharing.starters.forEach { target ->

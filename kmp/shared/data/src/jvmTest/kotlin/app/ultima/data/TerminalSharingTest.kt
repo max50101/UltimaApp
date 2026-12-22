@@ -573,6 +573,25 @@ class TerminalSharingTest {
         } finally { watch.cancelAndJoin() }
     }
 
+    private suspend fun checkSharedShellHistory(
+        sender: DesktopTerminalSharing, viewer: DesktopTerminalSharing, base: Host,
+        device: String, peer: String, session: String, policy: TerminalPreferences,
+    ) = coroutineScope {
+        // A new local shell shared with this viewer has no launch or close privileges.
+        base.session = base.session.copy(id = session, running = true)
+        sender.share(session, listOf(peer))
+        sender.allowTyping(session, true)
+        until("shared shell") { viewer.status.value.remote.any { it.id == session && it.input } }
+        val shell = viewer.status.value.remote.single { it.id == session }
+        val watch = launch { viewer.view(shell).output.collect {} }
+        try {
+            until("watching shell") { sender.status.value.shares[session]?.viewers == 1 }
+            assertEquals("private.png", viewer.results(device, "S:$session", "list"))
+            sender.configureStarts(policy.copy(startNew = false))
+            assertEquals("", viewer.results(device, "S:$session", "list"))
+        } finally { watch.cancelAndJoin() }
+    }
+
     @Test
     fun aConfirmedComputerCanRequestOneEncryptedAuditedTerminal() = runBlocking<Unit> {
         org.junit.Assume.assumeTrue("Dedicated PostgreSQL required", System.getenv("ULTIMA_TEST_DATABASE_URL") != null)
@@ -619,9 +638,15 @@ class TerminalSharingTest {
                                 check(id == sessionId)
                                 return 3L to 7L
                             }
-                            override fun projectForSession(id: String) = projectId.takeIf { id == sessionId }
+                            override suspend fun terminalResults(
+                                session: String, query: String, canReadHistory: (String) -> Boolean,
+                            ): String {
+                                check(session in setOf(sessionId, hiddenId) && isGalleryQuery(query))
+                                return if (canReadHistory(projectId)) results(true, projectId, query)
+                                else results(false, session, query)
+                            }
                             override suspend fun results(project: Boolean, id: String, query: String): String {
-                                check(id == if (project) projectId else sessionId)
+                                check(if (project) id == projectId else id in setOf(sessionId, hiddenId))
                                 if (query == "publish-helper") {
                                     check(!project)
                                     return "session helper"
@@ -747,7 +772,7 @@ class TerminalSharingTest {
                                 viewer.closeRemote(source.deviceId, sessionId, "")
                                 until("remote closed") { !base.session.running && viewer.status.value.remote.none { it.id == sessionId } }
                             } finally { reattached.cancelAndJoin() }
-                            sender.configureStarts(policy.copy(startNew = false))
+                            checkSharedShellHistory(sender, viewer, base, source.deviceId, laptop.deviceId, hiddenId, policy)
                             until("password offer withdrawn") { viewer.status.value.starters.isEmpty() }
                             sender.configureStarts(policy, reenable = true)
                             until("password requested again") { viewer.status.value.starters.singleOrNull()?.needsPassword == true }

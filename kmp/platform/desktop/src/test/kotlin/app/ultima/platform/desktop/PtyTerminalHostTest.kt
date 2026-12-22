@@ -7,8 +7,7 @@ import app.ultima.domain.ProjectOp
 import app.ultima.domain.ProjectPage
 import app.ultima.domain.ProjectGitReport
 import app.ultima.domain.SyncFailure
-import app.ultima.domain.galleryProject
-import app.ultima.domain.localTerminalResults
+import app.ultima.domain.isGalleryQuery
 import java.nio.file.Files
 import java.io.ByteArrayOutputStream
 import kotlin.test.*
@@ -152,6 +151,7 @@ class PtyTerminalHostTest {
             assertFailsWith<SyncFailure> { shell.startProject(request) { false } }
             assertTrue(shell.sessions.value.isEmpty())
             val session = shell.startProject(request).id
+            assertEquals(request.id, shell.sessionProjects.first()[session]?.id)
             val io = assertNotNull(shell.io(session))
             val outputDir = work.resolve("results").resolve(request.id).resolve(session)
             assertEquals(0L to 0L, shell.activity(session))
@@ -168,6 +168,57 @@ class PtyTerminalHostTest {
             Files.move(path, work.resolve("moved"))
             Files.createSymbolicLink(path, work.resolve("moved"))
             assertFailsWith<SyncFailure> { shell.startProject(request) }
+            Unit
+        } finally {
+            shell.closeAll()
+            work.toFile().deleteRecursively()
+        }
+    }
+
+    @Test
+    fun ordinaryShellFollowsRegisteredFoldersWithoutSharingOtherShells() = runBlocking {
+        val work = Files.createTempDirectory("ultima-gallery").toRealPath()
+        val projects = DesktopProjects(work, work)
+        val shell = PtyTerminalHost(listOf("/bin/sh"), work.toString(), projects)
+        try {
+            val id = shell.start()
+            val io = assertNotNull(shell.io(id))
+            val own = java.nio.file.Path.of(assertNotNull(shell.resultDirectory(id)))
+            Files.writeString(own.resolve("local.txt"), "a")
+            val other = projects.results.create(ProjectRequest.ROOT, java.util.UUID.randomUUID().toString())
+            Files.writeString(other.resolve("private.txt"), "b")
+            val otherToken = projects.results.read(ProjectRequest.ROOT, other.fileName.toString(), "list").substringBefore('\t')
+            val path = Files.createDirectories(work.resolve("Parent/My project/sub"))
+            Capture(this, io).use { output ->
+                io.input("cd 'Parent/My project/sub' && pwd\n".encodeToByteArray())
+                waitFor(output::text, path.toString())
+                val parent = projects.page(ProjectRequest(ProjectOp.IMPORT, argument = path.parent.parent.toString()), false).rows.single().id
+                val child = projects.page(ProjectRequest(ProjectOp.IMPORT, argument = path.parent.toString()), false).rows.single().id
+                val batch = projects.results.create(child, java.util.UUID.randomUUID().toString())
+                val png = batch.resolve("external.png")
+                javax.imageio.ImageIO.write(java.awt.image.BufferedImage(16, 16, 1), "png", png.toFile())
+                fun names(list: String) = list.lines().map { it.substringAfterLast('\t') }.toSet()
+                val group = assertNotNull(shell.sessionProjects.first()[id])
+                assertEquals(child, group.id)
+                assertEquals("My project", group.name)
+                val local = shell.localTerminalResults(id, "list")
+                assertEquals(setOf("external.png", "local.txt"), names(local))
+                assertEquals(local, shell.terminalResults(id, "list") { it == child })
+                assertEquals(setOf("local.txt"), names(shell.terminalResults(id, "list") { it == parent }))
+                val external = local.lines().single { it.endsWith("external.png") }.substringBefore('\t')
+                val direct = local.lines().single { it.endsWith("local.txt") }.substringBefore('\t')
+                assertEquals("YQ==", shell.localTerminalResults(id, "read $direct 0"))
+                assertTrue(shell.localTerminalResults(id, "thumb $external 0").isNotEmpty())
+                assertEquals(java.util.Base64.getEncoder().encodeToString(Files.readAllBytes(png)),
+                    shell.localTerminalResults(id, "read $external 0"))
+                assertFailsWith<IllegalArgumentException> { shell.localTerminalResults(id, "read $otherToken 0") }
+                assertFailsWith<IllegalArgumentException> { shell.terminalResults(id, "read $external 0") { false } }
+                io.input("cd ../../.. && echo OUTSIDE-\$PWD\n".encodeToByteArray())
+                waitFor(output::text, "OUTSIDE-$work")
+                assertNull(shell.sessionProjects.first()[id])
+                assertEquals(setOf("local.txt"), names(shell.localTerminalResults(id, "list")))
+                assertFailsWith<IllegalArgumentException> { shell.localTerminalResults(id, "read $external 0") }
+            }
             Unit
         } finally {
             shell.closeAll()
@@ -263,8 +314,8 @@ class PtyTerminalHostTest {
             assertEquals(java.util.Base64.getEncoder().encodeToString(Files.readAllBytes(image)),
                 shell.localTerminalResults(resumed.id, "read $token 0"))
             assertFailsWith<IllegalArgumentException> { shell.results(false, resumed.id, "read $token 0") }
-            assertNull(shell.galleryProject(resumed.id, "preview-read $token 0"))
-            assertNull(shell.galleryProject(resumed.id, "publish-helper"))
+            assertFalse(isGalleryQuery("preview-read $token 0"))
+            assertFalse(isGalleryQuery("publish-helper"))
             assertEquals(0L to 0L, shell.activity(resumed.id))
             val fresh = shell.startProject(ProjectRequest(ProjectOp.NEW, project.id))
             Capture(this, assertNotNull(shell.io(fresh.id))).use { output ->

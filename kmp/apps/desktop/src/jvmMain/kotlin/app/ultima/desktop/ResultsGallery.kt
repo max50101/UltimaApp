@@ -34,7 +34,7 @@ import java.util.Date
 import kotlinx.coroutines.*
 
 internal enum class ResultFilter(val title: String) {
-    ALL("All"), IMAGES("Images"), TEXT("Text"), MARKDOWN("Markdown"), OTHERS("Others");
+    ALL("All"), IMAGES("Images"), TEXT("Text"), MARKDOWN("Markdown"), PDF("PDF"), OTHERS("Others");
 
     fun matches(file: PublishedFile) = this == ALL || this == file.category
 }
@@ -48,6 +48,7 @@ internal data class PublishedFile(val id: String, val size: Int, val time: Long,
         "png", "jpg", "jpeg", "gif", "webp", "heic", "heif", "avif", "bmp", "tif", "tiff", "svg" -> ResultFilter.IMAGES
         "txt", "text", "log", "csv", "tsv", "json", "jsonl", "xml", "yaml", "yml", "ini", "conf", "properties" -> ResultFilter.TEXT
         "md", "markdown", "mdx", "mdown", "mkd" -> ResultFilter.MARKDOWN
+        "pdf" -> ResultFilter.PDF
         else -> ResultFilter.OTHERS
     }
 
@@ -106,10 +107,66 @@ private suspend fun downloadsFolder() = withContext(Dispatchers.IO) {
     Files.createDirectories(Path.of(System.getProperty("user.home"), "Downloads"))
 }
 
+private fun openInPdfViewer(path: Path) {
+    // Desktop.OPEN can be unavailable on Linux even when a PDF handler is registered.
+    if (System.getProperty("os.name").startsWith("Linux") && Files.isExecutable(Path.of("/usr/bin/gio"))) {
+        val launcher = ProcessBuilder("/usr/bin/gio", "open", path.toString())
+            .redirectOutput(ProcessBuilder.Redirect.DISCARD).redirectError(ProcessBuilder.Redirect.DISCARD).start()
+        check(launcher.waitFor(10, java.util.concurrent.TimeUnit.SECONDS) && launcher.exitValue() == 0)
+    } else {
+        java.awt.Desktop.getDesktop().open(path.toFile())
+    }
+}
+
+internal suspend fun previewPdf(
+    file: PublishedFile, fetch: suspend (String) -> String, status: (String) -> Unit, progress: (Float) -> Unit,
+    open: (Path) -> Unit = ::openInPdfViewer,
+) {
+    status("Opening ${file.name}…")
+    var ready = false
+    try {
+        withContext(Dispatchers.IO) {
+            require(!file.folder && file.category == ResultFilter.PDF && Path.of(file.name).fileName.toString() == file.name)
+            val directory = Files.createTempDirectory("ultima-preview-")
+            val path = directory.resolve(file.name)
+            var opened = false
+            try {
+                var bytes = 0
+                file.save(directory, fetch) {
+                    bytes += it
+                    progress(bytes.toFloat() / file.size)
+                }
+                val header = Files.newInputStream(path).use { it.readNBytes(5) }
+                require(header.contentEquals("%PDF-".encodeToByteArray()))
+                currentCoroutineContext().ensureActive()
+                ready = true
+                // The viewer may read lazily, after the Results window has closed.
+                directory.toFile().deleteOnExit()
+                path.toFile().deleteOnExit()
+                open(path)
+                opened = true
+            } finally {
+                if (!opened) {
+                    Files.deleteIfExists(path)
+                    Files.deleteIfExists(directory)
+                }
+            }
+        }
+        status("Opened a temporary copy. Use Save to keep the PDF in Downloads.")
+    } catch (e: CancellationException) {
+        status("Cancelled")
+        throw e
+    } catch (_: Exception) {
+        status(if (ready) "Couldn’t open the default PDF viewer. Choose a PDF app or save the file instead."
+            else "Couldn’t load the PDF. Check the file and connection, or save it instead.")
+    }
+}
+
 internal suspend fun downloadBatch(
     files: List<PublishedFile>, fetch: suspend (String) -> String,
-    status: (String) -> Unit, progress: (Float) -> Unit,
+    status: (String) -> Unit, progress: (Float) -> Unit, preview: Boolean = false,
 ) {
+    if (preview) return previewPdf(files.single(), fetch, status, progress)
     var completed = 0
     var bytes = 0L
     val total = files.sumOf { it.size.toLong() }
@@ -186,7 +243,10 @@ internal fun publishInstructions(helper: String, sessionId: String): String {
 }
 
 @Composable
-internal fun ResultsButton(close: (() -> Unit)?, watch: String?, toggleWatch: (() -> Unit)?, sessionId: String? = null, fetch: suspend (String) -> String) {
+internal fun ResultsButton(
+    close: (() -> Unit)?, watch: String?, toggleWatch: (() -> Unit)?, sessionId: String? = null,
+    remote: Boolean = false, fetch: suspend (String) -> String,
+) {
     var open by remember { mutableStateOf(close != null) }
     var files by remember { mutableStateOf<List<PublishedFile>?>(null) }
     var failure by remember { mutableStateOf<String?>(null) }
@@ -228,12 +288,12 @@ internal fun ResultsButton(close: (() -> Unit)?, watch: String?, toggleWatch: ((
                     var job by remember { mutableStateOf<Job?>(null) }
                     var message by remember { mutableStateOf("") }
                     var progress by remember { mutableFloatStateOf(0f) }
-                    fun save(batch: List<PublishedFile>) {
+                    fun download(batch: List<PublishedFile>, preview: Boolean = false) {
                         if (saving || batch.isEmpty()) return
                         saving = true
                         progress = 0f
                         job = scope.launch {
-                            try { downloadBatch(batch, fetch, { message = it }, { progress = it }) }
+                            try { downloadBatch(batch, fetch, { message = it }, { progress = it }, preview) }
                             finally { saving = false }
                         }
                     }
@@ -252,7 +312,7 @@ internal fun ResultsButton(close: (() -> Unit)?, watch: String?, toggleWatch: ((
                             }) { Text(if (step < 0) "Previous" else "Next") }
                         }
                         val batch = showing.ifEmpty { chosen.ifEmpty { items } }
-                        Button({ save(batch) }, enabled = batch.isNotEmpty() && !saving) {
+                        Button({ download(batch) }, enabled = batch.isNotEmpty() && !saving) {
                             Text(when {
                                 showing.isNotEmpty() -> "Save"
                                 chosen.isNotEmpty() -> "Save (${chosen.size})"
@@ -316,8 +376,11 @@ internal fun ResultsButton(close: (() -> Unit)?, watch: String?, toggleWatch: ((
                         all.isEmpty() -> Column(Modifier.fillMaxSize(), verticalArrangement = Arrangement.Center,
                             horizontalAlignment = Alignment.CenterHorizontally) {
                             Text("No results yet", style = MaterialTheme.typography.titleLarge)
-                            Text(if (sessionId != null) "Use Copy for Codex if this chat can’t find ultima publish."
-                                else "Ask Codex to run ultima publish screenshot.png in your Ultima terminal.")
+                            if (sessionId != null) {
+                                if (remote) Text("For project files, open Projects → Results on this device, then return here.")
+                                else Text("In a regular terminal, enter a registered project folder to see its files.")
+                                Text("Use Copy for Codex if this chat can’t find ultima publish.")
+                            } else Text("Ask Codex to run ultima publish screenshot.png in your Ultima terminal.")
                         }
                         items.isEmpty() -> Column(Modifier.fillMaxSize(), verticalArrangement = Arrangement.Center,
                             horizontalAlignment = Alignment.CenterHorizontally) {
@@ -329,12 +392,24 @@ internal fun ResultsButton(close: (() -> Unit)?, watch: String?, toggleWatch: ((
                             items(items, key = { it.id }) { file ->
                                 val checked = file.id in selected
                                 fun toggle() { selected = if (checked) selected - file.id else selected + file.id }
-                                Card(onClick = { if (file.image) showing = listOf(file) else toggle() },
+                                Card(onClick = {
+                                    when {
+                                        file.image -> showing = listOf(file)
+                                        file.category == ResultFilter.PDF -> download(listOf(file), preview = true)
+                                        else -> toggle()
+                                    }
+                                },
                                     colors = CardDefaults.cardColors(containerColor = if (checked)
                                         MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surfaceVariant)) {
                                     if (file.image) ResultPicture(file, true, fetch, Modifier.fillMaxWidth().height(192.dp).padding(8.dp))
                                     else Box(Modifier.fillMaxWidth().height(192.dp), contentAlignment = Alignment.Center) {
-                                        Text(file.name.substringAfterLast('.', "File").uppercase().take(10))
+                                        if (file.category == ResultFilter.PDF) {
+                                            Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                                                Text("PDF", style = MaterialTheme.typography.titleLarge)
+                                                Text("Open in viewer ↗", color = MaterialTheme.colorScheme.primary,
+                                                    style = MaterialTheme.typography.labelMedium)
+                                            }
+                                        } else Text(file.name.substringAfterLast('.', "File").uppercase().take(10))
                                     }
                                     Row(verticalAlignment = Alignment.CenterVertically) {
                                         Checkbox(checked, { toggle() })

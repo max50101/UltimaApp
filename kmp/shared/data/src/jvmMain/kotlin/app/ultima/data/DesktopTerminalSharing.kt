@@ -194,7 +194,7 @@ class DesktopTerminalSharing(
     private fun HistoryGrant.active() = policy === startPolicy && startAccess?.enabled == true &&
         System.nanoTime() - created in 0L..900_000_000_000L
 
-    private data class ResultTarget(val project: Boolean, val id: String)
+    private data class ResultTarget(val project: Boolean, val id: String, val history: Set<String> = emptySet())
     private val historyGrants = mutableMapOf<String, HistoryGrant>()
 
     override suspend fun results(source: String, scope: String, query: String): String = resultGate.withLock {
@@ -221,14 +221,13 @@ class DesktopTerminalSharing(
                     host.sessions.value.none { it.id == id && it.running }) return@withLock null
                 if (viewer in share.viewers) {
                     if (activity) share.activityWatches[viewer] = System.nanoTime()
-                    val owner = host.galleryProject(id, query)
-                    val launch = share.launchHistory
-                    val history = historyGrants[viewer]
-                    // A shared terminal alone never grants access to other sessions.
-                    if (owner != null && share.creator == viewer &&
-                        ((launch?.project == owner && launch.active()) ||
-                            (history?.project == owner && history.active()))) ResultTarget(true, owner)
-                    else ResultTarget(false, id)
+                    // A shared terminal alone never grants project history. A viewer who has
+                    // already opened Projects → Results can use that grant in this terminal.
+                    val history = if (!isGalleryQuery(query)) emptySet() else buildSet {
+                        if (share.creator == viewer) share.launchHistory?.takeIf { it.active() }?.let { add(it.project) }
+                        historyGrants[viewer]?.takeIf { it.active() }?.let { add(it.project) }
+                    }
+                    ResultTarget(false, id, history)
                 } else if (activity && share.activityWatches[viewer]?.let {
                     System.nanoTime() - it in 0L..86_400_000_000_000L
                 } == true) ResultTarget(false, id) else null
@@ -241,6 +240,8 @@ class DesktopTerminalSharing(
             } else if (activity) {
                 val (turns, screenshots) = host.activity(target.id)
                 "$turns $screenshots"
+            } else if (target.history.isNotEmpty()) {
+                host.terminalResults(id, query, target.history::contains)
             } else host.results(target.project, target.id, query)
             if (authorized() == target) "ok/$value" else "denied"
         } catch (e: CancellationException) { throw e } catch (_: Exception) { "unavailable" }

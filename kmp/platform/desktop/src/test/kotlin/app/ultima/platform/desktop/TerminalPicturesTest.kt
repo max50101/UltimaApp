@@ -13,9 +13,11 @@ import javax.imageio.ImageIO
 import javax.swing.JScrollPane
 import javax.swing.SwingUtilities
 import kotlin.test.*
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.emptyFlow
-import kotlinx.coroutines.flow.flowOf
+import kotlinx.coroutines.flow.receiveAsFlow
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
 import org.junit.Assume
@@ -66,6 +68,36 @@ class TerminalPicturesTest {
     }
 
     @Test
+    fun codexScrollRepositionsTheStoredPngWithoutRetransmittingIt() {
+        val host = TerminalPictures()
+        val mirror = ScreenMirror(80, 24)
+        fun feed(text: String) {
+            text.toByteArray().forEach { byte -> mirror.feed(host.filter(byteArrayOf(byte))) }
+        }
+        fun snapshot() = mirror.render(100_000).decodeToString()
+        val hide = remove.replace("d=I", "d=i")
+        val place = esc + "_Ga=p,i=49408,c=12,r=6,C=1,q=2;" + esc + "\\"
+        feed("$esc[?1049h$esc[3;9H$transfer")
+        val token = snapshot().substringAfter("ultima-preview;").substringBefore(';')
+        fun read() = host.request("preview-read $token 0") { _, _ -> error("no save") }
+        for (row in listOf(4, 5, 6, 5, 4, 3)) {
+            feed("$esc[?2026h$esc[$row;9H$hide")
+            assertFalse(token in snapshot())
+            assertFails { read() }
+            feed("$place$esc[?2026l")
+            val screen = snapshot()
+            assertContains(screen, "$esc[$row;9H$esc]1341;ultima-preview;$token;")
+            assertEquals(1, screen.split(token).size - 1)
+            assertEquals(encoded, read())
+        }
+        feed(hide + place.replace("r=6", "r=9999"))
+        assertFalse(token in snapshot())
+        feed(remove + place)
+        assertFalse(token in snapshot())
+        assertFails { read() }
+    }
+
+    @Test
     fun replacingAndEvictingAnImageRevokesOnlyItsOwnToken() {
         val host = TerminalPictures()
         val mirror = ScreenMirror(80, 24)
@@ -112,8 +144,11 @@ class TerminalPicturesTest {
         assertContains(screen.decodeToString(), "$esc[12;9H$esc]1341;")
         val ids = screen.decodeToString().split("ultima-preview;").drop(1).map { it.substringBefore(';') }
         assertEquals(2, ids.distinct().size)
+        val frames = Channel<ByteArray>(Channel.UNLIMITED)
+        frames.send(screen)
+        val delayed = CompletableDeferred<Unit>()
         val io = object : TerminalIo {
-            override val output = flowOf(screen)
+            override val output = frames.receiveAsFlow()
             override fun screenThenOutput(maxBytes: Int) = output
             override fun input(bytes: ByteArray) = Unit
             override fun resize(cols: Int, rows: Int) = Unit
@@ -122,6 +157,7 @@ class TerminalPicturesTest {
         lateinit var window: javax.swing.JFrame
         SwingUtilities.invokeAndWait {
             terminal = TerminalComponent(io, emptyFlow(), pictureRequest = { query ->
+                if (ids.last() in query) delayed.await()
                 host.request(query) { _, _ -> error("Viewing must never publish") }
             })
             window = javax.swing.JFrame().apply {
@@ -135,17 +171,19 @@ class TerminalPicturesTest {
         try {
             val panel = ((terminal.component as JScrollPane).viewport.view as JediTermWidget).terminalPanel
             val frame = BufferedImage(880, 550, BufferedImage.TYPE_INT_RGB)
-            for ((index, y) in listOf(90, 245).withIndex()) withTimeout(5000) {
+            suspend fun click(index: Int, rows: IntRange) = withTimeout(5000) {
                 while (terminal.preview.value == null) {
                     delay(40)
                     SwingUtilities.invokeAndWait {
                         val g = frame.createGraphics()
                         try { panel.paint(g) } finally { g.dispose() }
-                        val green = (40..270 step 3).firstOrNull { (frame.getRGB(it, y) and 0xffffff) == 0x00ff00 }
-                        if (green != null) {
+                        for (y in rows step 4) {
+                            val green = (40..270 step 3).firstOrNull { (frame.getRGB(it, y) and 0xffffff) == 0x00ff00 }
+                                ?: continue
                             assertTrue(green > 60)
                             for (type in listOf(MouseEvent.MOUSE_PRESSED, MouseEvent.MOUSE_RELEASED))
                                 panel.dispatchEvent(MouseEvent(panel, type, 0, 0, green + 2, y, 1, false, MouseEvent.BUTTON1))
+                            break
                         }
                     }
                 }
@@ -153,6 +191,17 @@ class TerminalPicturesTest {
                 assertContentEquals(png, terminal.preview.value?.bytes)
                 terminal.dismissPreview()
             }
+            click(0, 60..120)
+            val hide = remove.replace("d=I", "d=i")
+            fun move(row: Int, number: String) = "$esc[$row;9H" + hide.replace("49408", number) +
+                esc + "_Ga=p,i=$number,c=12,r=6,C=1,q=2;" + esc + "\\"
+            val update = host.filter((move(9, "49408") + move(18, "49409")).toByteArray())
+            mirror.feed(update)
+            frames.send(update)
+            // Confirm the live display moved before allowing the second PNG read to finish.
+            click(0, 190..240)
+            delayed.complete(Unit)
+            click(1, 350..490)
             mirror.feed(host.filter(remove.toByteArray()))
             val remaining = mirror.render(100_000).decodeToString()
             assertFalse(ids.first() in remaining)

@@ -65,7 +65,9 @@ internal class PictureLayout {
 /** Kitty direct PNG transfers, bounded per PTY. Never follow a file name
  * or shared-memory reference supplied by a terminal program. Only the reader calls filter. */
 internal class TerminalPictures {
-    private class Picture(val ref: PictureRef, val png: ByteArray, val number: String?, val pixels: Long)
+    private data class Picture(
+        val ref: PictureRef, val png: ByteArray, val number: String?, val pixels: Long, val placed: Boolean = true,
+    )
     private class Transfer(val cols: Int, val rows: Int, val number: String?) {
         val bytes = ByteArrayOutputStream()
     }
@@ -114,11 +116,26 @@ internal class TerminalPictures {
                 val number = fields["i"]
                 if (number != null) {
                     val removed = pictures.find { it.number == number } ?: return null
-                    pictures = pictures - removed
-                    return if (pictures.isEmpty()) PictureRef.CLEAR else removed.ref.remove()
+                    // Kitty d=i hides a placement. Codex reuses the stored PNG on scroll.
+                    // Uppercase d=I also discards its bytes and permanently revokes the token.
+                    pictures = if (fields["d"] == "i") {
+                        pictures.map { if (it === removed) it.copy(placed = false) else it }
+                    } else pictures - removed
+                    return if (pictures.none { it.placed }) PictureRef.CLEAR else removed.ref.remove()
                 }
+                if (fields["d"] == "i" || fields["d"] == "I") return null
                 pictures = emptyList()
                 return PictureRef.CLEAR
+            }
+            if (fields["a"] == "p") {
+                val number = fields["i"] ?: return null
+                val stored = pictures.find { it.number == number } ?: return null
+                val cols = fields.getOrDefault("c", stored.ref.cols.toString()).toIntOrNull() ?: return null
+                val rows = fields.getOrDefault("r", stored.ref.rows.toString()).toIntOrNull() ?: return null
+                if (cols !in 1..1000 || rows !in 1..500) return null
+                val ref = stored.ref.copy(cols = cols, rows = rows)
+                pictures = (pictures - stored) + stored.copy(ref = ref, placed = true)
+                return ref.marker()
             }
             if (fields["a"] != "T" || fields["f"] != "100" || (fields["t"] ?: "d") != "d") return null
             val cols = fields["c"]?.toIntOrNull()?.takeIf { it in 1..1000 } ?: return null
@@ -144,7 +161,9 @@ internal class TerminalPictures {
         kept.add(Picture(ref, png, pending.number, pixels))
         // Bound both transferred bytes and the decoded footprint of simultaneous previews.
         while (kept.size > PictureRef.MAX_VISIBLE || kept.sumOf { it.png.size } > 2 * PictureRef.LIMIT ||
-            kept.sumOf { it.pixels } > 16_777_216L) kept.removeAt(0)
+            kept.sumOf { it.pixels } > 16_777_216L) {
+            kept.removeAt(kept.indexOfFirst { !it.placed }.coerceAtLeast(0))
+        }
         pictures = kept
         return buildString {
             for (old in before) if (old !in kept) append(old.ref.remove())
@@ -154,7 +173,7 @@ internal class TerminalPictures {
 
     fun request(query: String, save: (String, ByteArray) -> String): String {
         val parts = query.split(' ')
-        val picture = requireNotNull(pictures.find { it.ref.id == parts.getOrNull(1) })
+        val picture = requireNotNull(pictures.find { it.placed && it.ref.id == parts.getOrNull(1) })
         if (parts[0] == "preview-save" && parts.size == 2) return save(picture.ref.id, picture.png)
         require(parts[0] == "preview-read" && parts.size == 3)
         val offset = parts[2].toInt()

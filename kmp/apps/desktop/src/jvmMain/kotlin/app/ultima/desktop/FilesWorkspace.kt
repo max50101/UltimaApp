@@ -384,19 +384,23 @@ private fun ColumnScope.FolderContents(
         } finally { busy = false }
     }
     var progress by remember { mutableFloatStateOf(0f) }
-    fun save(items: List<PublishedFile>) {
+    fun download(items: List<PublishedFile>, preview: Boolean = false) {
         if (saving != null) return
         progress = 0f
         saving = scope.launch {
-            try { downloadBatch(items, fetch, { status = it }, { progress = it }) }
+            try { downloadBatch(items, fetch, { status = it }, { progress = it }, preview) }
             finally { saving = null }
         }
+    }
+    fun preview(file: PublishedFile) {
+        if (file.category == ResultFilter.PDF) download(listOf(file), preview = true)
+        else viewing = file
     }
     val drop = drops.pending
     LaunchedEffect(drop) {
         if (drop != null && drop.recipient == null) {
             drops.pending = null
-            if (drop.drag.from == place && drop.drag.file in visible && saving == null) save(listOf(drop.drag.file))
+            if (drop.drag.from == place && drop.drag.file in visible && saving == null) download(listOf(drop.drag.file))
         }
     }
     Row(verticalAlignment = Alignment.CenterVertically) {
@@ -432,7 +436,7 @@ private fun ColumnScope.FolderContents(
                 }
             }
         }
-        if (saving == null && visible.any { !it.folder }) Button({ save(chosen.ifEmpty { visible.filterNot { it.folder } }) }) {
+        if (saving == null && visible.any { !it.folder }) Button({ download(chosen.ifEmpty { visible.filterNot { it.folder } }) }) {
             Text(if (chosen.isEmpty()) "Save all visible" else "Save (${chosen.size})")
         }
     }
@@ -460,12 +464,12 @@ private fun ColumnScope.FolderContents(
                 fun mark() { selection = if (marked) selection - file.id else selection + file.id }
                 Card(modifier = Modifier.dragFile(drops, place, file).onPreviewKeyEvent {
                     if (!file.folder && it.key == Key.Spacebar) {
-                        if (it.type == KeyEventType.KeyUp) viewing = file
+                        if (it.type == KeyEventType.KeyUp) preview(file)
                         true
                     } else false
                 }, onClick = {
                     if (file.folder) visit(place.copy(trail = place.trail + file))
-                    else viewing = file
+                    else preview(file)
                 }, colors = CardDefaults.cardColors(containerColor = if (marked)
                     MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surfaceVariant)) {
                     val picture: @Composable (Modifier) -> Unit = { modifier ->
@@ -510,7 +514,7 @@ private fun ColumnScope.FolderContents(
                         if (file.image && images.size > 1) for (step in listOf(-1, 1)) TextButton({
                             viewing = images[(images.indexOf(file) + images.size + step) % images.size]
                         }) { Text(if (step < 0) "Previous" else "Next") }
-                        Button({ save(listOf(file)) }, enabled = saving == null) { Text("Save") }
+                        Button({ download(listOf(file)) }, enabled = saving == null) { Text("Save") }
                     }
                     if (saving != null) DownloadProgress(progress) { saving?.cancel() }
                     if (status.isNotBlank()) Text(status)

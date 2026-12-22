@@ -38,6 +38,46 @@ class TerminalsScreenTest {
     }
 
     @org.junit.Test(timeout = 30000)
+    fun sidebarGroupsSessionsWithoutRenumberingAndRevealsSelectedTabs() =
+        runDesktopComposeUiTest(width = 242, height = 670) {
+            val events = mutableListOf<TerminalsIntent>()
+            val titles = listOf("Publish requested results", "Player controls", "Список устройств", "Shell")
+            val local = sessions(4).mapIndexed { index, tab -> tab.copy(title = titles[index]) }
+            var state by mutableStateOf(TerminalsState(local, "t3",
+                localSessionProjects = mapOf("t1" to app, "t2" to music, "t3" to app)))
+            setContent { TerminalTheme { TerminalSidebar(state, events::add, {}, {}, {}) } }
+            onNodeWithText("UltimaApp").assertIsDisplayed()
+            onNodeWithText("No project").assertIsDisplayed()
+            onNodeWithText("3   Список устройств").assertIsSelected()
+            saveProjects("terminal-groups")
+            onNodeWithTag("terminal-group-${app.id}").performClick()
+            onNodeWithText("1   Publish requested results").assertDoesNotExist()
+            onNodeWithText("2   Player controls").performClick()
+            assertEquals("t2", assertIs<TerminalsIntent.Select>(events.last()).id)
+            state = state.copy(selected = "t1")
+            onNodeWithText("1   Publish requested results").assertIsSelected()
+            state = state.copy(localSessionProjects = emptyMap())
+            onNodeWithText("No project").assertDoesNotExist()
+            onNodeWithText("4   Shell").assertIsDisplayed()
+        }
+
+    @org.junit.Test(timeout = 30000)
+    fun remoteProjectGroupsStayWithinTheirDevice() = runDesktopComposeUiTest(width = 242, height = 750) {
+        val events = mutableListOf<TerminalsIntent>()
+        val remote = listOf(RemoteTerminal("mac", "MacBook", "one", "Build", 80, 24),
+            RemoteTerminal("mac", "MacBook", "two", "Shell", 80, 24),
+            RemoteTerminal("pc", "PC", "one", "Logs", 80, 24))
+        val state = TerminalsState(sharing = TerminalSharingStatus(remote = remote),
+            remoteSessionProjects = mapOf(("mac" to "one") to app))
+        setContent { TerminalTheme { TerminalSidebar(state, events::add, {}, {}, {}) } }
+        onNodeWithText("UltimaApp").performClick()
+        onNodeWithText("Build").assertDoesNotExist()
+        onNodeWithText("Other terminals").assertIsDisplayed()
+        onNodeWithText("Logs").performClick()
+        assertEquals(TerminalsIntent.View("pc", "one"), events.last())
+    }
+
+    @org.junit.Test(timeout = 30000)
     fun projectLibrarySearchesAndOpensTheSelectedFolder() =
         runDesktopComposeUiTest(width = 1360, height = 900) {
             val events = mutableListOf<TerminalsIntent>()

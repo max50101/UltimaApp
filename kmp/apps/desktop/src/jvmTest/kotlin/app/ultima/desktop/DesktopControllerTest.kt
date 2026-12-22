@@ -112,7 +112,7 @@ class DesktopControllerTest {
     @Test
     fun resultFiltersSeparateMarkdownFromTextAndKeepUnpreviewableImages() {
         val files = listOf("capture.PNG", "figure.webp", "log.txt", "trace.LOG", "report.Md", "notes.markdown",
-            "image.png.zip", "README").map { PublishedFile(it, 1, 0, "", it) }
+            "report.PdF", "image.png.zip", "README").map { PublishedFile(it, 1, 0, "", it) }
         fun names(filter: ResultFilter) = files.filter(filter::matches).map { it.name }
         assertEquals(files.map { it.name }, names(ResultFilter.ALL))
         assertEquals(listOf("capture.PNG", "figure.webp"), names(ResultFilter.IMAGES))
@@ -120,7 +120,55 @@ class DesktopControllerTest {
         assertFalse(files[1].image)
         assertEquals(listOf("log.txt", "trace.LOG"), names(ResultFilter.TEXT))
         assertEquals(listOf("report.Md", "notes.markdown"), names(ResultFilter.MARKDOWN))
+        assertEquals(listOf("report.PdF"), names(ResultFilter.PDF))
         assertEquals(listOf("image.png.zip", "README"), names(ResultFilter.OTHERS))
+    }
+
+    @Test
+    fun pdfPreviewHandsTheViewerOnlyACompletedPrivateCopy() = runBlocking {
+        val content = "%PDF-1.7\n".encodeToByteArray() + ByteArray(196608)
+        val file = PublishedFile("test", content.size, 0, "", "Мой отчёт.PDF")
+        val fetch: suspend (String) -> String = { query ->
+            val start = query.substringAfterLast(' ').toInt()
+            java.util.Base64.getEncoder().encodeToString(content.copyOfRange(start, minOf(start + 196608, content.size)))
+        }
+        var opened: Path? = null
+        var message = ""
+        val progress = mutableListOf<Float>()
+        previewPdf(file, fetch, { message = it }, progress::add) { opened = it }
+        val copy = assertNotNull(opened)
+        try {
+            assertEquals(file.name, copy.fileName.toString())
+            assertTrue(copy.parent.fileName.toString().startsWith("ultima-preview-"))
+            assertContentEquals(content, Files.readAllBytes(copy))
+            assertEquals(2, progress.size)
+            assertEquals(1f, progress.last())
+            assertContains(message, "temporary copy")
+        } finally {
+            Files.deleteIfExists(copy)
+            Files.deleteIfExists(copy.parent)
+        }
+        previewPdf(file, fetch, { message = it }, {}) { opened = it; error("No handler") }
+        assertContains(message, "default PDF viewer")
+        assertFalse(Files.exists(assertNotNull(opened).parent))
+    }
+
+    @Test
+    fun pdfPreviewRejectsDisguisedFilesAndHonorsCancellation() = runBlocking {
+        val file = PublishedFile("test", 5, 0, "", "notes.pdf")
+        val valid = java.util.Base64.getEncoder().encodeToString("%PDF-".encodeToByteArray())
+        var opened = false
+        for (invalid in listOf(file.copy(name = "notes.pdf.sh"), file.copy(name = "../notes.pdf"), file.copy(size = -1))) {
+            previewPdf(invalid, { valid }, {}, {}) { opened = true }
+        }
+        previewPdf(file, { "SGVsbG8=" }, {}, {}) { opened = true }
+        previewPdf(file.copy(size = 6), { valid }, {}, {}) { opened = true }
+        val cancelled = launch {
+            previewPdf(file, { valid }, {}, { cancel() }) { opened = true }
+        }
+        cancelled.join()
+        assertTrue(cancelled.isCancelled)
+        assertFalse(opened)
     }
 
     @Test
