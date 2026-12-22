@@ -215,6 +215,13 @@ actor TerminalStream {
         try await submit(bytes, epoch: epoch)
     }
 
+    // Drop stale or excess motion. A drag must never turn into shell input after Codex exits.
+    func wheel(steps: Int, column: Int, row: Int, epoch: UUID) async {
+        guard !sending, channel?.inputEpoch == epoch, channel?.awaitingSnapshot == false,
+              let bytes = channel?.screen?.wheelInput(steps: steps, column: column, row: row) else { return }
+        try? await submit(bytes, epoch: epoch)
+    }
+
     func submit(_ bytes: Data, epoch: UUID) async throws {
         try Task.checkCancellation()
         guard !sending, socket?.state == .running,
@@ -249,10 +256,18 @@ actor TerminalStream {
         if pending?.emulator == true { pending?.replies.finish(throwing: StartError.unavailable) }
     }
 
-    private func check(_ action: StartAction, grant: UUID) throws {
+    private func check(_ action: StartAction, grant: UUID, historyEpoch: UUID?) throws {
         try Task.checkCancellation()
         let currentID = action.emulator ? emulatorHost?.id : starter?.grant.id
         guard currentID == grant, socket?.state == .running else { throw StartError.unavailable }
+        if let historyEpoch {
+            // The one project request permitted while a terminal is attached. Recheck
+            // this grant at each step of the same authenticated start exchange.
+            guard case .project(let query) = action, query.op == .results,
+                  let channel, !channel.source.isVideo, channel.inputEpoch == historyEpoch,
+                  channel.source.sourceDeviceId == starter?.peer.deviceId.wireID else { throw StartError.denied }
+            return
+        }
         switch action {
         case .terminal, .list, .project: guard channel == nil else { throw StartError.denied }
         case .manage(let terminal, _, let epoch):
@@ -265,8 +280,9 @@ actor TerminalStream {
         }
     }
 
-    func perform(_ action: StartAction, grant: UUID, password: String = "") async throws -> [String] {
-        try check(action, grant: grant)
+    func perform(_ action: StartAction, grant: UUID, password: String = "",
+                 historyEpoch: UUID? = nil) async throws -> [String] {
+        try check(action, grant: grant, historyEpoch: historyEpoch)
         guard pending == nil else { throw StartError.busy }
         let host: (account: Enrollment, peer: PeerKeys)
         if action.emulator, let emulatorHost {
@@ -296,7 +312,7 @@ actor TerminalStream {
         try await send(operation.offer)
         guard let answer = try await iterator.next() else { throw StartError.unavailable }
         timeout.cancel()
-        try check(action, grant: grant)
+        try check(action, grant: grant, historyEpoch: historyEpoch)
         let request = try operation.request(after: answer, password: password)
         timeout = Task {
             if !action.emulator {
@@ -306,7 +322,7 @@ actor TerminalStream {
             }
             replies.finish(throwing: StartError.timeout)
         }
-        try check(action, grant: grant)
+        try check(action, grant: grant, historyEpoch: historyEpoch)
         if case .manage(let item, nil, _) = action { ending = item.sessionId }
         try await send(request)
         guard let result = try await iterator.next() else { throw StartError.unavailable }

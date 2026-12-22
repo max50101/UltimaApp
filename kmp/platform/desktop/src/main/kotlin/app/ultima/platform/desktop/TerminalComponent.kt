@@ -97,7 +97,7 @@ class TerminalComponent(
     /**
      * For a terminal watched from another device: the columns and rows of its source. The widget
      * then shows exactly that grid, so lines wrap and full-screen programs look as they do there.
-     * At normal zoom the font shrinks to [MIN_FIT_FONT] before scrolling. Larger text takes priority over fitting.
+     * At normal zoom the font shrinks to [TERMINAL_FONT_MIN] before scrolling. Larger text takes priority over fitting.
      */
     grid: Flow<Pair<Int, Int>>? = null,
     /** Font size in points chosen on this device; shared by local and watched terminals. */
@@ -301,7 +301,7 @@ class TerminalComponent(
         }
 
         // Passive mirrors fit the existing source grid without changing line wrapping.
-        var low = MIN_FIT_FONT
+        var low = TERMINAL_FONT_MIN
         var high = MAX_FIT_FONT
         while (low < high) {
             val mid = (low + high + 1) / 2
@@ -400,7 +400,8 @@ class TerminalComponent(
                 grid.collect { (cols, rows) ->
                     SwingUtilities.invokeLater {
                         fixed = TermSize(cols, rows)
-                        fit()
+                        // A reconnect may replace the source grid without a Swing resize event.
+                        fit(requestSize = true)
                     }
                 }
             }
@@ -553,7 +554,6 @@ class TerminalComponent(
     private companion object {
         val END = ByteArray(0)
         const val BASE_FONT = TERMINAL_FONT_DEFAULT * 1f
-        const val MIN_FIT_FONT = 11
         const val MAX_FIT_FONT = 22
         const val EDGE = 6
     }

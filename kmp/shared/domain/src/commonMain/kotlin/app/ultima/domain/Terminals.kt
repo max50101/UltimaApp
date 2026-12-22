@@ -193,6 +193,8 @@ data class TerminalShare(
     val viewers: Int,
     val typing: Boolean = false,
     val typingNow: Set<String> = emptySet(),
+    /** The sole writable creator is attached and controls this PTY's grid. */
+    val viewerControlsSize: Boolean = false,
 )
 
 /** A confirmed computer that offers remote starts on the current encrypted connection. */

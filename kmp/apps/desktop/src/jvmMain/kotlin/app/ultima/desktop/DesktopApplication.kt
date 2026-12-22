@@ -240,6 +240,17 @@ internal fun DesktopApplication(controller: DesktopController, exit: () -> Unit)
                         val owner = serverState.status.account?.deviceId
                         val locations = remember(session, owner) { FileLocations(FileFavorites(session.directory, owner)) }
                         LaunchedEffect(locations) { locations.restore() }
+                        // Retain only the last badge, never a gallery or file names, across tab switches.
+                        val resultCounts = remember(session, owner) { mutableStateMapOf<Pair<String?, String>, Int>() }
+                        LaunchedEffect(terminalState.sessions, terminalState.sharing.remote, terminalState.sharing.relay) {
+                            val live = buildSet<Pair<String?, String>> {
+                                terminalState.sessions.forEach { add(null to "S:${it.id}") }
+                                if (terminalState.sharing.relay == app.ultima.domain.RelayState.ONLINE) {
+                                    terminalState.sharing.remote.filter { it.input }.forEach { add(it.sourceDeviceId to "S:${it.id}") }
+                                }
+                            }
+                            resultCounts.keys.toList().filterNot(live::contains).forEach { resultCounts.remove(it) }
+                        }
                         val watches = remember(session, owner) { mutableStateMapOf<Pair<String?, String>, String>() }
                         val notifier = remember { app.ultima.platform.desktop.desktopNotifications() }
                         for (target in watches.keys.toList()) key(target) {
@@ -259,7 +270,15 @@ internal fun DesktopApplication(controller: DesktopController, exit: () -> Unit)
                                 val target = device to scope
                                 ResultsButton(close, watches[target], if (scope.startsWith("S:")) ({
                                     if (target in watches) watches.remove(target) else watches[target] = "Connecting…"
-                                }) else null, sessionId = scope.takeIf { it.startsWith("S:") }?.drop(2), remote = device != null) { query ->
+                                }) else null, sessionId = scope.takeIf { it.startsWith("S:") }?.drop(2),
+                                    remote = device != null, lastCount = resultCounts[target],
+                                    onCount = { count ->
+                                        if (scope.startsWith("S:")) {
+                                            if (count == null) resultCounts.remove(target) else resultCounts[target] = count
+                                        }
+                                    }, prepareHistory = { id ->
+                                        if (device == null) "" else session.prepareResults(device, id)
+                                    }) { query ->
                                     session.results(device, scope, query)
                                 }
                             }
@@ -303,10 +322,15 @@ internal fun DesktopApplication(controller: DesktopController, exit: () -> Unit)
                                 },
                                 onTerminals = controller::sendTerminals,
                                 terminalSurface = { terminal, modifier ->
+                                    val size = terminal.cols to terminal.rows
+                                    val controlled = terminalState.sharing.shares[terminal.id]?.viewerControlsSize == true
+                                    val fromRemote = terminal.id in terminalState.sharing.startedFrom
                                     TerminalSurface(
-                                        widgets.get(terminal.id) {
-                                            session.terminalIo(terminal.id)?.let {
-                                                TerminalComponent(it, font = terminalFont, initialGrid = terminal.cols to terminal.rows,
+                                        widgets.get(terminal.id, size.takeIf { controlled }) {
+                                            session.terminalIo(terminal.id)?.let { io ->
+                                                val local = if (fromRemote || controlled) LocalTerminalView(io, controlled) else io
+                                                TerminalComponent(local, grid = if (controlled) kotlinx.coroutines.flow.emptyFlow() else null,
+                                                    font = terminalFont, initialGrid = size,
                                                     pictureRequest = { query -> session.results(null, "S:${terminal.id}", query) })
                                             }
                                         },

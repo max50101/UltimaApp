@@ -102,6 +102,11 @@ class TerminalRelayTest {
         assertEquals(offer, host.frames().single())
         relay.handle(host, offer.copy(kind = "answer"))
         assertEquals(Failure("start_unavailable"), host.frames().single())
+        // A terminal start policy update is independent of an ongoing file request.
+        relay.handle(host, StartOffer(true))
+        relay.handle(host, StartOffer(false))
+        assertTrue(host.frames().all { it is Directory })
+        assertTrue(viewer.frames().all { it is Directory })
         relay.handle(host, offer.copy(kind = "files_answer"))
         assertEquals("files_answer", (viewer.frames().single() as StartExchange).kind)
         relay.handle(viewer, offer.copy(kind = "files_request"))

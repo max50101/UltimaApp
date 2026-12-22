@@ -245,7 +245,9 @@ internal fun publishInstructions(helper: String, sessionId: String): String {
 @Composable
 internal fun ResultsButton(
     close: (() -> Unit)?, watch: String?, toggleWatch: (() -> Unit)?, sessionId: String? = null,
-    remote: Boolean = false, fetch: suspend (String) -> String,
+    remote: Boolean = false, lastCount: Int? = null, onCount: (Int?) -> Unit = {},
+    prepareHistory: suspend (String) -> String = { "" },
+    fetch: suspend (String) -> String,
 ) {
     var open by remember { mutableStateOf(close != null) }
     var files by remember { mutableStateOf<List<PublishedFile>?>(null) }
@@ -253,21 +255,33 @@ internal fun ResultsButton(
     var refresh by remember { mutableStateOf(0) }
     var showing by remember { mutableStateOf<List<PublishedFile>>(emptyList()) }
     var saving by remember { mutableStateOf(false) }
+    var historyNotice by remember { mutableStateOf("") }
+    var prepared by remember(open, refresh) { mutableStateOf(false) }
     LaunchedEffect(open, refresh, showing, saving) {
+        if (open && !prepared && remote && sessionId != null) {
+            historyNotice = prepareHistory(sessionId)
+            prepared = true
+        }
         if (showing.isNotEmpty() || saving) return@LaunchedEffect
         while (isActive) {
             try {
-                files = PublishedFile.parse(fetch("list"))
+                val listed = PublishedFile.parse(fetch("list"))
+                ensureActive()
+                files = listed
+                onCount(listed.size)
                 failure = null
             } catch (e: CancellationException) { throw e } catch (e: Exception) {
+                ensureActive()
                 files = null
+                onCount(null)
                 failure = (e as? SyncFailure)?.message ?: "Reconnect to the computer and reopen Results."
             }
             delay(if (failure == null) 4500L else 20000L)
         }
     }
     if (close == null) TextButton({ open = true }) {
-        Text(if (files.isNullOrEmpty()) "Results" else "Results · ${files?.size}")
+        val count = files?.size ?: lastCount ?: 0
+        Text(if (count == 0) "Results" else "Results · $count")
     }
     if (!open) return
     fun dismiss() {
@@ -357,6 +371,7 @@ internal fun ResultsButton(
                             }
                         }
                     }
+                    if (historyNotice.isNotBlank()) Text(historyNotice, style = MaterialTheme.typography.bodySmall)
                     if (message.isNotBlank()) Text(message, style = MaterialTheme.typography.bodySmall)
                     if (saving) DownloadProgress(progress) { job?.cancel() }
                     when {

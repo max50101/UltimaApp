@@ -79,10 +79,13 @@ class TerminalSharingTest {
         private val listed = MutableStateFlow(listOf(TerminalSession("t1", "Terminal 1", 80, 24, true)))
         override val sessions = listed.asStateFlow()
         var session: TerminalSession
-            get() = listed.value.single()
+            get() = listed.value.first()
             set(value) {
                 listed.value = listOf(value)
             }
+        fun listShells(ids: Set<String>) {
+            listed.value = ids.map { session.copy(id = it, running = true) }
+        }
         val collectors = AtomicInteger()
         val typed = AtomicInteger()
         /** While set, writing typed keys blocks, like a program that does not read its input. */
@@ -140,7 +143,7 @@ class TerminalSharingTest {
 
         override suspend fun rename(id: String, title: String?) = Unit
 
-        override fun io(id: String): TerminalIo? = io.takeIf { id == session.id }
+        override fun io(id: String): TerminalIo? = io.takeIf { listed.value.any { it.id == id } }
 
         override suspend fun closeAll() = Unit
     }
@@ -537,7 +540,7 @@ class TerminalSharingTest {
 
     private suspend fun checkProjectGallery(
         sender: DesktopTerminalSharing, viewer: DesktopTerminalSharing, base: Host,
-        device: String, opened: RemoteTerminal, hiddenId: String, chunk: String,
+        device: String, opened: RemoteTerminal, hiddenId: String, chunk: String, projectId: String,
     ) = coroutineScope {
         val sessionId = opened.id
         val projectIo = viewer.view(opened)
@@ -549,6 +552,9 @@ class TerminalSharingTest {
                 viewer.status.value.remote.any { it.id == sessionId && it.cols == 142 && it.rows == 41 }
             }
             assertEquals(0, base.typed.get())
+            assertTrue(sender.status.value.shares.getValue(sessionId).viewerControlsSize)
+            assertEquals("active", viewer.results(device, "S:$sessionId", "history $projectId"))
+            assertEquals("renew", viewer.results(device, "S:$sessionId", "history $hiddenId"))
             assertEquals("private.png", viewer.results(device, "S:$sessionId", "list"))
             assertEquals(chunk, viewer.results(device, "S:$sessionId", "read test 0"))
             assertEquals(chunk, viewer.results(device, "S:$sessionId", "thumb test 0"))
@@ -557,6 +563,7 @@ class TerminalSharingTest {
             assertEquals("3 7", viewer.results(device, "S:$sessionId", "activity"))
             watch.cancelAndJoin()
             until("detached") { sender.status.value.shares[sessionId]?.viewers == 0 }
+            assertFalse(sender.status.value.shares.getValue(sessionId).viewerControlsSize)
             assertEquals("3 7", viewer.results(device, "S:$sessionId", "activity"))
             assertFailsWith<SyncFailure> { viewer.results(device, "S:$sessionId", "list") }
             sender.allowTyping(sessionId, false)
@@ -567,6 +574,7 @@ class TerminalSharingTest {
             val restored = launch { viewer.view(opened).output.collect {} }
             try {
                 until("attached after revocation") { sender.status.value.shares[sessionId]?.viewers == 1 }
+                assertEquals("renew", viewer.results(device, "S:$sessionId", "history $projectId"))
                 assertEquals("", viewer.results(device, "S:$sessionId", "list"))
                 assertFailsWith<SyncFailure> { viewer.results(device, "S:$sessionId", "read test 0") }
             } finally { restored.cancelAndJoin() }
@@ -575,21 +583,40 @@ class TerminalSharingTest {
 
     private suspend fun checkSharedShellHistory(
         sender: DesktopTerminalSharing, viewer: DesktopTerminalSharing, base: Host,
-        device: String, peer: String, session: String, policy: TerminalPreferences,
+        device: String, peer: String, tabs: Map<String, String>, policy: TerminalPreferences,
     ) = coroutineScope {
-        // A new local shell shared with this viewer has no launch or close privileges.
-        base.session = base.session.copy(id = session, running = true)
-        sender.share(session, listOf(peer))
-        sender.allowTyping(session, true)
-        until("shared shell") { viewer.status.value.remote.any { it.id == session && it.input } }
-        val shell = viewer.status.value.remote.single { it.id == session }
-        val watch = launch { viewer.view(shell).output.collect {} }
+        // Four shared shells with independent projects. None has a creator launch grant.
+        base.listShells(tabs.keys)
+        for (session in tabs.keys) {
+            sender.share(session, listOf(peer))
+            sender.allowTyping(session, true)
+        }
+        until("four writable terminals") {
+            viewer.status.value.remote.count { it.id in tabs && it.input } == tabs.size
+        }
+        val watches = viewer.status.value.remote.filter { it.id in tabs }.map { shell ->
+            launch { viewer.view(shell).output.collect {} }
+        }
         try {
-            until("watching shell") { sender.status.value.shares[session]?.viewers == 1 }
-            assertEquals("private.png", viewer.results(device, "S:$session", "list"))
+            until("watching four shells") { tabs.keys.all { sender.status.value.shares[it]?.viewers == 1 } }
+            val first = tabs.keys.first()
+            assertEquals("private.png", viewer.results(device, "S:$first", "list"))
+            val tokens = mutableMapOf<String, String>()
+            for ((session, project) in tabs.entries.drop(1)) {
+                assertEquals("", viewer.results(device, "S:$session", "list"))
+                delay(5_200) // The host rate limits authenticated project requests.
+                val grant = viewer.projects(device, "", ProjectRequest(ProjectOp.RESULTS, project)).rows.single()
+                tokens[project] = grant.id
+                assertEquals("$project.png", viewer.results(device, "S:$session", "list"))
+            }
+            for ((session, project) in tabs.entries.reversed()) {
+                val expected = if (session == first) "private.png" else "$project.png"
+                assertEquals(expected, viewer.results(device, "S:$session", "list"))
+                tokens[project]?.let { assertEquals(expected, viewer.results(device, "P:$it", "list")) }
+            }
             sender.configureStarts(policy.copy(startNew = false))
-            assertEquals("", viewer.results(device, "S:$session", "list"))
-        } finally { watch.cancelAndJoin() }
+            for (session in tabs.keys) assertEquals("", viewer.results(device, "S:$session", "list"))
+        } finally { watches.forEach { it.cancelAndJoin() } }
     }
 
     @Test
@@ -624,6 +651,9 @@ class TerminalSharingTest {
                         val sessionId = UUID.randomUUID().toString()
                         val hiddenId = UUID.randomUUID().toString()
                         val projectId = project.id
+                        val tabs = linkedMapOf(hiddenId to projectId).apply {
+                            repeat(3) { put(UUID.randomUUID().toString(), UUID.randomUUID().toString()) }
+                        }
                         val chunk = "A".repeat(262144)
                         val host = object : TerminalHost by base {
                             override suspend fun close(id: String) {
@@ -641,12 +671,14 @@ class TerminalSharingTest {
                             override suspend fun terminalResults(
                                 session: String, query: String, canReadHistory: (String) -> Boolean,
                             ): String {
-                                check(session in setOf(sessionId, hiddenId) && isGalleryQuery(query))
-                                return if (canReadHistory(projectId)) results(true, projectId, query)
+                                check(isGalleryQuery(query))
+                                val owner = if (session == sessionId) projectId else tabs.getValue(session)
+                                return if (canReadHistory(owner)) results(true, owner, query)
                                 else results(false, session, query)
                             }
                             override suspend fun results(project: Boolean, id: String, query: String): String {
-                                check(if (project) id == projectId else id in setOf(sessionId, hiddenId))
+                                check(if (project) id in tabs.values else id == sessionId || id in tabs)
+                                if (project && id != projectId) return "$id.png"
                                 if (query == "publish-helper") {
                                     check(!project)
                                     return "session helper"
@@ -735,7 +767,7 @@ class TerminalSharingTest {
                             assertTrue(opened.input)
                             assertFailsWith<SyncFailure> { viewer.results(source.deviceId, "S:$sessionId", "list") }
                             assertFailsWith<SyncFailure> { viewer.results(source.deviceId, "S:$sessionId", "activity") }
-                            checkProjectGallery(sender, viewer, base, source.deviceId, opened, hiddenId, chunk)
+                            checkProjectGallery(sender, viewer, base, source.deviceId, opened, hiddenId, chunk, projectId)
                             delay(5_200)
                             val sessions = viewer.projects(source.deviceId, "", ProjectRequest(ProjectOp.SESSIONS, project.id))
                             assertEquals(listOf(sessionId), sessions.rows.map { it.id })
@@ -772,7 +804,7 @@ class TerminalSharingTest {
                                 viewer.closeRemote(source.deviceId, sessionId, "")
                                 until("remote closed") { !base.session.running && viewer.status.value.remote.none { it.id == sessionId } }
                             } finally { reattached.cancelAndJoin() }
-                            checkSharedShellHistory(sender, viewer, base, source.deviceId, laptop.deviceId, hiddenId, policy)
+                            checkSharedShellHistory(sender, viewer, base, source.deviceId, laptop.deviceId, tabs, policy)
                             until("password offer withdrawn") { viewer.status.value.starters.isEmpty() }
                             sender.configureStarts(policy, reenable = true)
                             until("password requested again") { viewer.status.value.starters.singleOrNull()?.needsPassword == true }

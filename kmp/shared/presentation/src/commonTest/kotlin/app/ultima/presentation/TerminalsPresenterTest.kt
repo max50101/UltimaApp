@@ -380,6 +380,54 @@ class TerminalsPresenterTest {
     }
 
     @Test
+    fun openingRemoteResultsRenewsOnlyKnownProjectsWithCurrentAccess() = runBlocking {
+        val project = ProjectRow("10000000-0000-0000-0000-000000000001", "App", "main")
+        val item = RemoteTerminal("mac", "Mac", "one", "Codex", 80, 24, input = true)
+        val base = Sharing(emptyList()).apply {
+            remote = listOf(item)
+            starters = listOf(RemoteStarter("mac", "Mac", password = false))
+        }
+        var active = true
+        var renewals = 0
+        val relay = object : TerminalSharing by base {
+            override suspend fun results(source: String, scope: String, query: String): String {
+                assertEquals("mac", source)
+                assertEquals("S:one", scope)
+                assertEquals("history ${project.id}", query)
+                return if (active) "active" else "renew"
+            }
+            override suspend fun projects(deviceId: String, password: String, request: ProjectRequest): ProjectPage {
+                assertEquals("mac", deviceId)
+                assertEquals("", password)
+                return when (request.op) {
+                    ProjectOp.LIST -> ProjectPage(listOf(project))
+                    ProjectOp.SESSIONS -> ProjectPage(listOf(ProjectRow(item.id, "Codex", "new")))
+                    ProjectOp.RESULTS -> {
+                        assertEquals(project.id, request.id)
+                        renewals++
+                        ProjectPage(listOf(ProjectRow("token", "Results", "")))
+                    }
+                    else -> error("Unexpected request")
+                }
+            }
+        }
+        val presenter = TerminalsPresenter(Host(), relay)
+        presenter.handle(TerminalsIntent.Project("mac", ProjectRequest(ProjectOp.LIST)))
+        presenter.handle(TerminalsIntent.Project("mac", ProjectRequest(ProjectOp.SESSIONS, project.id)))
+        presenter.handle(TerminalsIntent.CloseProjects)
+        assertEquals("", presenter.prepareResults("mac", item.id))
+        assertEquals(0, renewals)
+        active = false
+        assertEquals("", presenter.prepareResults("other", item.id))
+        base.starters = listOf(RemoteStarter("mac", "Mac", password = true))
+        assertContains(presenter.prepareResults("mac", item.id), "Projects")
+        assertEquals(0, renewals)
+        base.starters = listOf(RemoteStarter("mac", "Mac", password = true, remembered = true))
+        assertEquals("", presenter.prepareResults("mac", item.id))
+        assertEquals(1, renewals)
+    }
+
+    @Test
     fun startingElsewhereSelectsTheReturnedSessionAndNeverOpensALocalOne() = runBlocking {
         val host = Host()
         val sharing = Sharing(emptyList())

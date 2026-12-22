@@ -18,9 +18,17 @@ struct TerminalDisplay: View {
     let fullScreen: Bool
     let original: SharedTerminal?
     let resize: (Int, Int) async throws -> Void
+    let epoch: UUID?
+    let wheel: (Int, Int, Int) -> Void
     enum Mode { case mobile, original, fit }
     @Binding var mode: Mode
     let position: TerminalPosition
+    private struct ResizeKey: Equatable {
+        let target: CGSize?
+        let epoch: UUID?
+        let cols: Int
+        let rows: Int
+    }
     @State private var resizeFailed = false
     @State private var viewport = CGSize.zero
     private var fit: Bool { mode == .fit }
@@ -75,7 +83,8 @@ struct TerminalDisplay: View {
             if let frozen {
                 SelectableOutput(text: frozen.transcript, points: max(12, points))
             } else {
-                TerminalGrid(screen: screen, points: points, following: $following, position: position) {
+                TerminalGrid(screen: screen, points: points, following: $following, position: position,
+                             epoch: writable ? epoch : nil, wheel: wheel) {
                     guard writable else { return }
                     following = true
                     keyboardOpen = true
@@ -83,7 +92,7 @@ struct TerminalDisplay: View {
                     frozen = screen
                 }
                 .onGeometryChange(for: CGSize.self) { $0.size } action: { viewport = $0 }
-                .task(id: target) { [target] in
+                .task(id: ResizeKey(target: target, epoch: epoch, cols: screen.width, rows: screen.lines.count)) { [target] in
                     guard let target else { return }
                     resizeFailed = false
                     do {
@@ -129,6 +138,8 @@ private struct TerminalGrid: UIViewRepresentable {
     @Binding var following: Bool
 
     let position: TerminalPosition
+    let epoch: UUID?
+    let wheel: (Int, Int, Int) -> Void
     let tap: () -> Void
     let select: () -> Void
 
@@ -140,6 +151,9 @@ private struct TerminalGrid: UIViewRepresentable {
         tap.require(toFail: hold)
         grid.addGestureRecognizer(tap)
         grid.addGestureRecognizer(hold)
+        grid.wheelPan.maximumNumberOfTouches = 1
+        grid.addGestureRecognizer(grid.wheelPan)
+        grid.panGestureRecognizer.require(toFail: grid.wheelPan)
         grid.panGestureRecognizer.addTarget(grid, action: #selector(Grid.dragged))
         grid.isDirectionalLockEnabled = true
         grid.indicatorStyle = .white
@@ -149,6 +163,8 @@ private struct TerminalGrid: UIViewRepresentable {
     }
 
     func updateUIView(_ grid: Grid, context: Context) {
+        grid.wheel = wheel
+        grid.epoch = epoch
         grid.tap = tap
         grid.selectText = select
         grid.pause = { following = false }
@@ -156,6 +172,34 @@ private struct TerminalGrid: UIViewRepresentable {
     }
 
     final class Grid: UIScrollView {
+        var wheel: ((Int, Int, Int) -> Void)?
+        var epoch: UUID?
+        private var dragEpoch: UUID?
+        lazy var wheelPan = UIPanGestureRecognizer(target: self, action: #selector(scrolled(_:)))
+
+        override func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
+            if gestureRecognizer === wheelPan {
+                let v = wheelPan.velocity(in: self)
+                return epoch != nil && screen?.acceptsWheel == true && abs(v.y) > abs(v.x)
+            }
+            return super.gestureRecognizerShouldBegin(gestureRecognizer)
+        }
+
+        @objc private func scrolled(_ pan: UIPanGestureRecognizer) {
+            if pan.state == .began { dragEpoch = epoch }
+            guard pan.state == .began || pan.state == .changed, dragEpoch != nil, dragEpoch == epoch,
+                  let screen, screen.acceptsWheel, cellWidth > 0 else { return }
+            let delta = pan.translation(in: self).y
+            let distance = max(14, rowHeight)
+            let steps = Int(delta / distance)
+            guard steps != 0 else { return }
+            pan.setTranslation(CGPoint(x: 0, y: delta.truncatingRemainder(dividingBy: distance)), in: self)
+            let point = pan.location(in: self)
+            let column = 1 + Int((point.x - 10) / cellWidth)
+            let row = 1 + Int((point.y - 10) / rowHeight) - screen.history.count
+            wheel?(steps, min(screen.width, max(1, column)), min(screen.lines.count, max(1, row)))
+        }
+
         var tap: (() -> Void)?
         var selectText: (() -> Void)?
         var pause: (() -> Void)?

@@ -769,6 +769,31 @@ class TerminalsPresenter(
         }
     }
 
+    // Only an explicit open or refresh may renew history. Polling remains session-scoped.
+    suspend fun prepareResults(device: String, session: String): String {
+        val relay = sharing ?: return ""
+        val project = mutable.value.remoteSessionProjects[device to session]?.id ?: return ""
+        val fallback = "Showing session files only. Open Projects → Results to authorize project history."
+        fun available() = relay.status.value.let { status ->
+            status.starters.any { it.deviceId == device && !it.needsPassword } &&
+                status.remote.any { it.sourceDeviceId == device && it.id == session && it.input }
+        }
+        try {
+            if (relay.results(device, "S:$session", "history $project") != "renew") return ""
+            if (!available()) return fallback
+            awaitRemoteRequest()
+            if (!available() || mutable.value.remoteSessionProjects[device to session]?.id != project) return fallback
+            try {
+                relay.projects(device, "", ProjectRequest(ProjectOp.RESULTS, project))
+            } finally { lastRemoteRequest = kotlin.time.TimeSource.Monotonic.markNow() }
+            return ""
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            return fallback
+        }
+    }
+
     private suspend fun localOverview(id: String): ProjectOverview {
         val status = ProjectRequest(ProjectOp.GIT_STATUS, id)
         val git = ProjectGitReport.read(host.projects(status, false), status)

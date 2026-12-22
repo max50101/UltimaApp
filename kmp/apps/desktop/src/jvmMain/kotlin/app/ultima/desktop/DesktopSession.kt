@@ -163,6 +163,7 @@ internal class DesktopSession(
     }
     override suspend fun stopFolder(id: String) = terminalSharing.stopFolder(id)
     override suspend fun localFiles(folder: SharedFolder, query: String) = terminalHost.folderFiles(folder, query)
+    override suspend fun prepareResults(device: String, session: String) = terminals.prepareResults(device, session)
     override suspend fun results(device: String?, scope: String, query: String): String =
         when {
             device != null -> terminalSharing.results(device, scope, query)

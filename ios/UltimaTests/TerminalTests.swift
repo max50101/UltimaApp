@@ -887,6 +887,26 @@ final class TerminalTests: XCTestCase {
         XCTAssertEqual(DesktopFilePage.parse(["Files > 1", "hello", "Enter to return > "]), .preview("hello"))
     }
 
+    func testCodexWheelRequiresAlternateScreenAndSGRTracking() throws {
+        var grid = try TerminalScreen(cols: 80, rows: 24)
+        var seq: Int64 = 0
+        func apply(_ value: String) throws {
+            let bytes = Data(value.utf8)
+            try grid.apply(bytes, seq: seq, snapshot: seq == 0)
+            seq += Int64(bytes.count)
+        }
+        try apply("\u{1B}[?1049h\u{1B}[?1002h")
+        XCTAssertFalse(grid.acceptsWheel)
+        try apply("\u{1B}[?1006h")
+        XCTAssertEqual(grid.wheelInput(steps: 2, column: 3, row: 4), Data("\u{1B}[<64;3;4M\u{1B}[<64;3;4M".utf8))
+        XCTAssertEqual(grid.wheelInput(steps: -1, column: 3, row: 4), Data("\u{1B}[<65;3;4M".utf8))
+        XCTAssertNil(grid.wheelInput(steps: 1, column: 81, row: 4))
+        try apply("\u{1B}[?1002l")
+        XCTAssertFalse(grid.acceptsWheel)
+        try apply("\u{1B}[?1000;1006h\u{1B}[?1049l")
+        XCTAssertNil(grid.wheelInput(steps: 1, column: 1, row: 1))
+    }
+
     func testScrollback() throws {
         var grid = try TerminalScreen(cols: 20, rows: 2)
         var seq: Int64 = 0

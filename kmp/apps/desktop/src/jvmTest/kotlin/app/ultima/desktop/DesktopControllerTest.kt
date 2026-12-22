@@ -32,6 +32,40 @@ class DesktopControllerTest {
 
     @OptIn(ExperimentalTestApi::class)
     @Test
+    fun switchingFourTabsKeepsEachResultsCountUntilItsOwnRefreshCompletes() =
+        runDesktopComposeUiTest(width = 360, height = 100) {
+            val tab = mutableStateOf(1)
+            val counts = androidx.compose.runtime.mutableStateMapOf<Int, Int>()
+            val refresh = CompletableDeferred<String>()
+            setContent {
+                val id = tab.value
+                WorkspaceTheme {
+                    androidx.compose.runtime.key(id) {
+                        ResultsButton(null, null, null, sessionId = "tab-$id", lastCount = counts[id],
+                            onCount = { count -> if (count != null) counts[id] = count }) {
+                            if (id == 1 && counts.containsKey(id)) refresh.await()
+                            else (1..id).joinToString("\n") { index ->
+                                val token = "00000000-0000-0000-0000-" + index.toString().padStart(12, '0')
+                                "$token\t1\t1\t$token\tfile-$index.pdf"
+                            }
+                        }
+                    }
+                }
+            }
+            for (id in 1..4) {
+                tab.value = id
+                onNodeWithText("Results · $id").assertIsDisplayed()
+            }
+            tab.value = 1
+            onNodeWithText("Results · 1").assertIsDisplayed()
+            refresh.complete("")
+            waitUntil(timeoutMillis = 3000) { counts[1] == 0 }
+            onNodeWithText("Results").assertIsDisplayed()
+            assertEquals(4, counts[4])
+        }
+
+    @OptIn(ExperimentalTestApi::class)
+    @Test
     fun filesPasteConfirmsTheSnapshotAndRechecksTheRecipient() = runDesktopComposeUiTest(width = 1120, height = 800) {
         val clipboard = Clipboard("test")
         val image = BufferedImage(32, 12, BufferedImage.TYPE_INT_ARGB)
@@ -122,6 +156,26 @@ class DesktopControllerTest {
         assertEquals(listOf("report.Md", "notes.markdown"), names(ResultFilter.MARKDOWN))
         assertEquals(listOf("report.PdF"), names(ResultFilter.PDF))
         assertEquals(listOf("image.png.zip", "README"), names(ResultFilter.OTHERS))
+    }
+
+    @Test
+    fun localMirrorReadsTheCurrentScreenAndDoesNotCompeteWithTheViewer() = runBlocking {
+        var resized = false
+        var typed = ""
+        val io = object : app.ultima.domain.TerminalIo {
+            override val output = kotlinx.coroutines.flow.flowOf("old grid".encodeToByteArray())
+            override fun screenThenOutput(maxBytes: Int) = kotlinx.coroutines.flow.flowOf("163 x 51".encodeToByteArray())
+            override fun input(bytes: ByteArray) { typed = bytes.decodeToString() }
+            override fun resize(cols: Int, rows: Int) { resized = true }
+        }
+        val mirror = LocalTerminalView(io, true)
+        assertEquals("163 x 51", mirror.output.first().decodeToString())
+        mirror.resize(120, 30)
+        assertFalse(resized)
+        mirror.input("echo".encodeToByteArray())
+        assertEquals("echo", typed)
+        LocalTerminalView(io, false).resize(120, 30)
+        assertTrue(resized)
     }
 
     @Test

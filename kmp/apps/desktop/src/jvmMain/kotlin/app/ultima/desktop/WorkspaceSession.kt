@@ -39,6 +39,7 @@ internal interface WorkspaceSession {
     suspend fun shareFolder(folder: SharedFolder) { error("Unavailable") }
     suspend fun stopFolder(id: String) {}
     suspend fun localFiles(folder: SharedFolder, query: String): String = error("Unavailable")
+    suspend fun prepareResults(device: String, session: String): String = ""
     suspend fun results(device: String?, scope: String, query: String): String = error("Results unavailable")
     fun terminalIo(id: String): TerminalIo?
 

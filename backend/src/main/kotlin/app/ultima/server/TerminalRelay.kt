@@ -118,7 +118,8 @@ internal class TerminalRelay(
     }
 
     /** Only routing metadata. A viewer can have at most one start in flight. */
-    private class Start(val source: String, val id: String, val emulator: Boolean, var expected: String = "answer")
+    private class Start(val source: String, val id: String, val emulator: Boolean, val results: Boolean,
+                        var expected: String = "answer")
 
     private val starts = mutableMapOf<String, Start>()
     // Retain a brief cooldown even if a viewer reconnects during the exchange.
@@ -307,7 +308,8 @@ internal class TerminalRelay(
                 if (listing == connection.starter) return@active
                 connection.starter = listing
             }
-            starts.values.removeAll { it.source == connection.deviceId && it.emulator == frame.emulator }
+            // The host checks file access independently, including after a start policy change.
+            starts.values.removeAll { !it.results && it.source == connection.deviceId && it.emulator == frame.emulator }
             pushDirectories(connection.principal.accountId)
         }
     }
@@ -352,7 +354,7 @@ internal class TerminalRelay(
                 return send(connection, Failure(if (frame.emulator) "avd_busy" else "start_busy"))
             if (frame.emulator && previous != null) previousAvdOffers[id] = previous
             startTimes[id] = at
-            starts[id] = Start(source.deviceId, frame.requestId, frame.emulator)
+            starts[id] = Start(source.deviceId, frame.requestId, frame.emulator, results)
         } else {
             val start = starts[id]
             if (start == null || start.source != source.deviceId || start.id != frame.requestId ||

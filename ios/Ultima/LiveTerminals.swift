@@ -33,7 +33,7 @@ struct LiveTerminals: View {
     @State private var disconnected = false
     @State private var browsingFiles = false
     @State private var gallery: ResultScope?
-    @State private var publishedCount = 0
+    @State private var publishedCounts: [String: Int] = [:]
     @State private var editingTitle = false
     @State private var confirmEnd = false
     @State private var management: Task<Void, Never>?
@@ -160,6 +160,7 @@ struct LiveTerminals: View {
                                 gallery = ResultScope(id: "S:" + terminal.sessionId)
                             } label: {
                                 HStack {
+                                    let publishedCount = publishedCounts[terminal.id] ?? 0
                                     Label(publishedCount > 0 ? "Results (\(publishedCount))" : "Results",
                                           systemImage: "photo.stack")
                                     Spacer()
@@ -171,7 +172,10 @@ struct LiveTerminals: View {
                                         frozen: $frozen, keyboardOpen: $keyboardOpen,
                                         following: $following, fullScreen: fullScreen,
                                         original: activeTerminal.flatMap { launched[$0.id] },
-                                        resize: resizeTerminal, mode: $layout.sizing, position: layout.position)
+                                        resize: resizeTerminal, epoch: inputEpoch, wheel: { steps, column, row in
+                                            guard let stream, let inputEpoch, management == nil else { return }
+                                            Task { await stream.wheel(steps: steps, column: column, row: row, epoch: inputEpoch) }
+                                        }, mode: $layout.sizing, position: layout.position)
                             .id(selected?.streamID)
                         if management == nil, let stream, let inputEpoch {
                             TerminalKeyboard(stream: stream, epoch: inputEpoch, expanded: $keyboardOpen,
@@ -230,16 +234,24 @@ struct LiveTerminals: View {
             .onChange(of: inputEpoch) { keyboardOpen = false; browsingFiles = false }
             .sheet(isPresented: $showingAlerts) { NotificationPreferencesView() }
             .sheet(item: $gallery) { target in
-                if let stream { ResultsGallery(stream: stream, scope: target.id) }
+                if let stream {
+                    ResultsGallery(stream: stream, scope: target.id, prepareHistory: {
+                        await prepareHistory(target.id, stream: stream)
+                    })
+                }
             }
-            .task(id: ResultPoll(session: activeTerminal?.sessionId, epoch: inputEpoch, paused: gallery != nil || phase != .active)) {
-                publishedCount = 0
+            .onChange(of: sources) { _, list in
+                guard let list else { return }
+                let allowed = Set(list.filter { $0.input == true }.map(\.id))
+                publishedCounts = publishedCounts.filter { allowed.contains($0.key) }
+            }
+            .task(id: ResultPoll(session: activeTerminal?.id, epoch: inputEpoch, paused: gallery != nil || phase != .active)) {
                 guard let stream, let terminal = activeTerminal, inputEpoch != nil, phase == .active, gallery == nil else { return }
                 while !Task.isCancelled {
                     do {
                         let text = try await stream.results("S:" + terminal.sessionId, "list")
                         try Task.checkCancellation()
-                        publishedCount = try PublishedResult.parse(text).count
+                        publishedCounts[terminal.id] = try PublishedResult.parse(text).count
                         let alerts = UltimaAlerts.shared
                         if alerts.enabled, alerts.codexTurns, isProjectCodex(terminal),
                            let host = UUID(uuidString: terminal.sourceDeviceId),
@@ -251,6 +263,8 @@ struct LiveTerminals: View {
                         }
                         try await Task.sleep(for: .seconds(5))
                     } catch {
+                        guard !Task.isCancelled else { return }
+                        publishedCounts.removeValue(forKey: terminal.id)
                         do { try await Task.sleep(for: .seconds(20)) } catch { return }
                     }
                 }
@@ -358,6 +372,28 @@ struct LiveTerminals: View {
         }
     }
 
+    private func prepareHistory(_ scope: String, stream: TerminalStream) async -> String? {
+        guard let terminal = activeTerminal, scope == "S:" + terminal.sessionId, let epoch = inputEpoch,
+              let host = UUID(uuidString: terminal.sourceDeviceId),
+              let project = workspace.projectVisits[host]?.first(where: { $0.session == terminal.sessionId })?.project
+        else { return nil }
+        let fallback = "Showing session files only. Open Projects → Results to authorize project history."
+        do {
+            guard try await stream.results(scope, "history " + project) == "renew" else { return nil }
+            if let deadline = workspace.nextProjectRequest {
+                try await Task.sleep(until: deadline, clock: .continuous)
+            }
+            guard !Task.isCancelled, let grant = starter, grant.peer.deviceId == host, !needsPassword,
+                  management == nil, startTask == nil, epoch == inputEpoch, activeTerminal?.id == terminal.id
+            else { return fallback }
+            let result = try await performStart(.project(ProjectQuery(.results, project)), stream: stream,
+                                                grant: grant, entered: "", historyEpoch: epoch)
+            workspace.nextProjectRequest = ContinuousClock.now.advanced(by: .milliseconds(5200))
+            guard result.count == 2, result.first == "done" else { return fallback }
+            return nil
+        } catch { return fallback }
+    }
+
     private func isProjectCodex(_ terminal: SharedTerminal) -> Bool {
         guard let host = UUID(uuidString: terminal.sourceDeviceId) else { return false }
         return workspace.projectVisits[host]?.contains {
@@ -429,6 +465,7 @@ struct LiveTerminals: View {
     }
 
     private func closeTab(_ terminal: SharedTerminal) {
+        publishedCounts.removeValue(forKey: terminal.id)
         workspace.history.withdrawn(terminal)
         let previous = workspace.history.tabs.last { $0.sourceDeviceId == terminal.sourceDeviceId }
         selected = previous.map(ViewerTarget.terminal)
@@ -436,10 +473,10 @@ struct LiveTerminals: View {
     }
 
     private func performStart(_ action: StartAction, stream: TerminalStream, grant: TerminalStartGrant,
-                              entered: String) async throws -> [String] {
+                              entered: String, historyEpoch: UUID? = nil) async throws -> [String] {
         let secret = try workspace.startPasswords.password(for: grant, entered: entered)
         do {
-            let result = try await stream.perform(action, grant: grant.id, password: secret)
+            let result = try await stream.perform(action, grant: grant.id, password: secret, historyEpoch: historyEpoch)
             guard !Task.isCancelled, starter == grant else { throw CancellationError() }
             workspace.startPasswords.accepted(grant, entered: entered)
             return result

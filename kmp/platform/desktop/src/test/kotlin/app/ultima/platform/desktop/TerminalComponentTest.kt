@@ -234,6 +234,11 @@ class TerminalComponentTest {
             val before = requests.size
             delay(450)
             assertEquals(before, requests.size)
+            // Reconnection restores an old grid but does not change window bounds.
+            grid.value = 80 to 24
+            withTimeout(5000) { while (requests.size == before) delay(30) }
+            assertEquals(large, requests.last())
+            grid.value = large
             font.value = 20
             withTimeout(5000) { while (requests.last() == large) delay(30) }
             assertTrue(requests.last().first < large.first)

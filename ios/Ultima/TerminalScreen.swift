@@ -11,6 +11,18 @@ struct TerminalScreen {
     private(set) var history: [String] = []
     private(set) var discarded = 0
     private var alternate = false
+    private var mouseModes = Set<Int>()
+    var acceptsWheel: Bool {
+        alternate && mouseModes.contains(1006) && !mouseModes.isDisjoint(with: [1000, 1002, 1003])
+    }
+
+    // Positive steps mean dragging the transcript down to see earlier messages.
+    func wheelInput(steps: Int, column: Int, row: Int) -> Data? {
+        guard acceptsWheel, steps != 0, (1...width).contains(column), (1...lines.count).contains(row) else { return nil }
+        let event = "\u{1B}[<\(steps > 0 ? 64 : 65);\(column);\(row)M"
+        return Data(String(repeating: event, count: abs(max(-6, min(6, steps)))).utf8)
+    }
+
     var transcript: String { (history + [plainText]).joined(separator: "\n") }
 
     var plainText: String {
@@ -167,13 +179,21 @@ struct TerminalScreen {
 
     private mutating func csi(_ op: Unicode.Scalar, _ body: String) {
         if body.hasPrefix("?") {
-            if body == "?25" { cursor = op == "h" }
-            if ["?47", "?1047", "?1049"].contains(body), op == "h" || op == "l" {
-                alternate = op == "h"
-                continuations = continuations.filter { $0 < discarded + history.count }
-                lines = Array(repeating: [], count: lines.count)
-                x = 0
-                y = 0
+            guard op == "h" || op == "l" else { return }
+            for field in body.dropFirst().split(separator: ";") {
+                guard let mode = Int(field) else { continue }
+                switch mode {
+                case 25: cursor = op == "h"
+                case 1000, 1002, 1003, 1006:
+                    if op == "h" { mouseModes.insert(mode) } else { mouseModes.remove(mode) }
+                case 47, 1047, 1049:
+                    alternate = op == "h"
+                    continuations = continuations.filter { $0 < discarded + history.count }
+                    lines = Array(repeating: [], count: lines.count)
+                    x = 0
+                    y = 0
+                default: break
+                }
             }
             return
         }

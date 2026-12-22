@@ -13,31 +13,46 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.awt.SwingPanel
 import androidx.compose.ui.unit.dp
+import app.ultima.domain.TerminalIo
 import app.ultima.platform.desktop.TerminalCommand
 import app.ultima.platform.desktop.TerminalComponent
 
 /**
  * The terminal widgets of one open workspace: one per local session and per watched remote
- * session, made when first shown and kept until that session is gone. Switching tabs or leaving
- * the Terminals screen therefore keeps scrollback and the screen of full-screen programs. Used
+ * session. Switching tabs keeps the widget. If a viewer takes over the local grid or changes
+ * its size, the replacement widget starts from the PTY screen at the new dimensions. Used
  * from the user-interface thread only.
  */
 internal class TerminalWidgets {
-    private val open = HashMap<String, TerminalComponent>()
+    private data class Entry(val widget: TerminalComponent, val sourceGrid: Pair<Int, Int>?)
+    private val open = HashMap<String, Entry>()
 
-    fun get(key: String, make: () -> TerminalComponent?): TerminalComponent? =
-        open[key] ?: make()?.also { open[key] = it }
+    fun get(key: String, sourceGrid: Pair<Int, Int>? = null, make: () -> TerminalComponent?): TerminalComponent? {
+        val existing = open[key]
+        if (existing != null && existing.sourceGrid == sourceGrid) return existing.widget
+        // A cursor-addressed redraw cannot be replayed at a different column count.
+        open.remove(key)?.widget?.dispose()
+        return make()?.also { open[key] = Entry(it, sourceGrid) }
+    }
 
     /** Disposes the widgets of sessions that no longer exist. */
     fun retain(keys: Set<String>) {
-        open.keys.filter { it !in keys }.forEach { open.remove(it)?.dispose() }
+        open.keys.filter { it !in keys }.forEach { open.remove(it)?.widget?.dispose() }
     }
 
     fun clipboard(key: String, paste: Boolean) {
-        open[key]?.clipboard(paste)
+        open[key]?.widget?.clipboard(paste)
     }
 
     fun disposeAll() = retain(emptySet())
+}
+
+/** Replay the PTY screen at its current size, not historical bytes from earlier sizes. */
+internal class LocalTerminalView(private val io: TerminalIo, private val controlled: Boolean) : TerminalIo by io {
+    override val output = io.screenThenOutput(256 * 1024)
+    override fun resize(cols: Int, rows: Int) {
+        if (!controlled) io.resize(cols, rows)
+    }
 }
 
 /**
@@ -68,7 +83,7 @@ internal fun TerminalSurface(
             )
         }
     else {
-        SwingPanel(factory = { terminal.component }, modifier = modifier)
+        androidx.compose.runtime.key(terminal) { SwingPanel(factory = { terminal.component }, modifier = modifier) }
         // After a new terminal, a tab switch, opening the screen or closing a menu: type at once.
         LaunchedEffect(terminal) { terminal.focus() }
     }

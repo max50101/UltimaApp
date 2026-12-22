@@ -118,6 +118,9 @@ private struct CodexPublishButton: View {
 struct ResultsGallery: View {
     let stream: TerminalStream
     let scope: String
+    var prepareHistory: (@MainActor () async -> String?)? = nil
+    @State private var preparedRevision: Int?
+    @State private var historyNotice: String?
     var location: FileLocation? = nil
     var locations: FileLocations? = nil
     var navigate: ((FileLocation) -> Void)? = nil
@@ -229,6 +232,7 @@ struct ResultsGallery: View {
                         }
                     }.id(filter).refreshable { revision += 1 }
                 }
+                if let historyNotice { Text(historyNotice).font(.footnote).padding(.horizontal) }
                 if !status.isEmpty { Text(status).font(.footnote).padding(.horizontal) }
                 if saving != nil {
                     HStack {
@@ -280,6 +284,12 @@ struct ResultsGallery: View {
                 if saving != nil { return }
                 if let preview { await loadPreview(preview) }
                 else {
+                    if preparedRevision != revision, let prepareHistory {
+                        let notice = await prepareHistory()
+                        guard !Task.isCancelled else { return }
+                        historyNotice = notice
+                        preparedRevision = revision
+                    }
                     while !Task.isCancelled {
                         await refresh()
                         do { try await Task.sleep(for: .seconds(6)) } catch { return }

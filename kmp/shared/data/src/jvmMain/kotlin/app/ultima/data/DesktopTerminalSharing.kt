@@ -54,6 +54,8 @@ class DesktopTerminalSharing(
     private class Share(var recipients: List<String>, val all: Boolean, val creator: String? = null) {
         // Only a password-checked project launch can create this grant for its creator.
         var launchHistory: HistoryGrant? = null
+        fun controlsSize(viewer: String) = typing && creator == viewer &&
+            recipients.singleOrNull() == viewer && viewers.singleOrNull() == viewer
         var lastResize: Long? = null
         val viewers = mutableSetOf<String>()
         // A writable viewer can opt into counter-only checks after detaching, for up to one day.
@@ -195,7 +197,8 @@ class DesktopTerminalSharing(
         System.nanoTime() - created in 0L..900_000_000_000L
 
     private data class ResultTarget(val project: Boolean, val id: String, val history: Set<String> = emptySet())
-    private val historyGrants = mutableMapOf<String, HistoryGrant>()
+    // Independent, expiring grants per viewer and project. Access is serialized by gate.
+    private val historyGrants = mutableMapOf<String, MutableMap<String, HistoryGrant>>()
 
     override suspend fun results(source: String, scope: String, query: String): String = resultGate.withLock {
         val channel = gate.withLock { resultChannel } ?: throw SyncFailure("Connect to a server with Results support.")
@@ -210,11 +213,13 @@ class DesktopTerminalSharing(
         if ((!project && !scope.startsWith("S:")) || !ProjectRequest.uuid.matches(id)) return "denied"
         val query = command.substringAfter(' ')
         val activity = !project && query == "activity"
+        val historyCheck = !project && query.startsWith("history ") && ProjectRequest.uuid.matches(query.drop(8))
         suspend fun authorized(): ResultTarget? = gate.withLock {
             if (streamIdentity !== identity || !identity.active() || viewer !in identity.peers ||
                 devices.none { it.id == viewer && !it.revoked }) return@withLock null
+            val grants = historyGrants[viewer]
             if (project) {
-                historyGrants[viewer]?.takeIf { it.token == id && it.active() }?.let { ResultTarget(true, it.project) }
+                grants?.values?.singleOrNull { it.token == id && it.active() }?.let { ResultTarget(true, it.project) }
             } else {
                 val share = shares[id] ?: return@withLock null
                 if (!share.typing || viewer !in share.recipients ||
@@ -223,9 +228,9 @@ class DesktopTerminalSharing(
                     if (activity) share.activityWatches[viewer] = System.nanoTime()
                     // A shared terminal alone never grants project history. A viewer who has
                     // already opened Projects → Results can use that grant in this terminal.
-                    val history = if (!isGalleryQuery(query)) emptySet() else buildSet {
+                    val history = if (!historyCheck && !isGalleryQuery(query)) emptySet() else buildSet {
                         if (share.creator == viewer) share.launchHistory?.takeIf { it.active() }?.let { add(it.project) }
-                        historyGrants[viewer]?.takeIf { it.active() }?.let { add(it.project) }
+                        grants?.values?.forEach { if (it.active()) add(it.project) }
                     }
                     ResultTarget(false, id, history)
                 } else if (activity && share.activityWatches[viewer]?.let {
@@ -234,16 +239,25 @@ class DesktopTerminalSharing(
             }
         }
         val target = authorized() ?: return "denied"
+        var usedHistory: String? = null
         return try {
             val value = if (!project && query == "can-close") {
                 gate.withLock { if (shares[id]?.creator == viewer) "yes" else "no" }
+            } else if (historyCheck) {
+                // Check only this viewer's existing grants. Never disclose a shell's working directory.
+                if (query.drop(8) in target.history) "active" else "renew"
             } else if (activity) {
                 val (turns, screenshots) = host.activity(target.id)
                 "$turns $screenshots"
             } else if (target.history.isNotEmpty()) {
-                host.terminalResults(id, query, target.history::contains)
+                host.terminalResults(id, query) { owner ->
+                    (owner in target.history).also { granted -> if (granted) usedHistory = owner }
+                }
             } else host.results(target.project, target.id, query)
-            if (authorized() == target) "ok/$value" else "denied"
+            // A different tab can gain or lose its own grant during this read.
+            val current = authorized() ?: return "denied"
+            if (usedHistory?.let { it !in current.history } == true) return "denied"
+            "ok/$value"
         } catch (e: CancellationException) { throw e } catch (_: Exception) { "unavailable" }
     }
 
@@ -291,6 +305,7 @@ class DesktopTerminalSharing(
                         share.viewers.size,
                         share.typing,
                         share.typists.filterValues { it.now }.keys.toSet(),
+                        viewerControlsSize = share.creator?.let(share::controlsSize) == true,
                     )
                 },
                 devices,
@@ -329,6 +344,7 @@ class DesktopTerminalSharing(
                 gate.withLock {
                     startUnavailable = preferences.startNew && !access.enabled && !access.locked
                     starts?.reset()
+                    historyGrants.clear()
                     outbound?.control(StartOffer(access.enabled, access.enabled && access.passwordRequired))
                     announce()
                 }
@@ -532,7 +548,9 @@ class DesktopTerminalSharing(
                                 ProjectOp.RESULTS -> {
                                     val token = java.util.UUID.randomUUID().toString()
                                     gate.withLock {
-                                        historyGrants[viewer] = HistoryGrant(project.id, token, policy, System.nanoTime())
+                                        val grants = historyGrants.getOrPut(viewer) { mutableMapOf() }
+                                        grants.values.removeAll { !it.active() }
+                                        grants[project.id] = HistoryGrant(project.id, token, policy, System.nanoTime())
                                     }
                                     ProjectPage(listOf(ProjectRow(token, "Results", "")))
                                 }
@@ -648,6 +666,7 @@ class DesktopTerminalSharing(
                 // names a revoked device and withdraws that share by itself.
                 val active = now.filterNot { it.revoked }.map { it.id }
                 folders.entries.removeAll { it.value.viewer !in active }
+                historyGrants.keys.retainAll(active.toSet())
                 forgetPasswordsIf { id, _ -> id !in active }
                 val running = host.sessions.value.associateBy { it.id }
                 if (active.isNotEmpty()) shares.entries.toList().forEach { (id, share) ->
@@ -1220,8 +1239,7 @@ class DesktopTerminalSharing(
     private suspend fun resize(frame: Input, size: SecureRelay.Size) = gate.withLock {
         val share = shares[frame.sessionId] ?: return@withLock
         val viewer = frame.viewerDeviceId
-        if (!share.typing || share.creator != viewer || share.recipients.singleOrNull() != viewer ||
-            share.viewers.singleOrNull() != viewer || devices.none { it.id == viewer && !it.revoked } ||
+        if (!share.controlsSize(viewer) || devices.none { it.id == viewer && !it.revoked } ||
             host.sessions.value.none { it.id == frame.sessionId && it.running }
         ) return@withLock
         val now = System.nanoTime()
@@ -1316,7 +1334,19 @@ class DesktopTerminalSharing(
     }
 
     private suspend fun watching(source: String, session: String, frame: TerminalFrame) =
-        gate.withLock { watches[RemoteKey(source, session)]?.forEach { it.offer(frame) } }
+        gate.withLock {
+            val active = watches[RemoteKey(source, session)] ?: return@withLock
+            // The reconnect snapshot is authoritative even when no Resized event was received.
+            if (frame is Snapshot && remote.any { it.sourceDeviceId == source && it.id == session &&
+                    (it.cols != frame.cols || it.rows != frame.rows) }) {
+                remote = remote.map {
+                    if (it.sourceDeviceId == source && it.id == session) it.copy(cols = frame.cols, rows = frame.rows)
+                    else it
+                }
+                announce()
+            }
+            active.forEach { it.offer(frame) }
+        }
 
     private suspend fun listed(frame: Directory) =
         gate.withLock {
