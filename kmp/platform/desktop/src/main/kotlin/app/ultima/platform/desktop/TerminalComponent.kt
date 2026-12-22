@@ -46,7 +46,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
-import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.launch
@@ -105,12 +105,13 @@ class TerminalComponent(
     initialGrid: Pair<Int, Int> = 80 to 24,
     private val pictureRequest: (suspend (String) -> String)? = null,
 ) {
-    private val picture = MutableStateFlow<PictureRef?>(null)
+    private val pictures = PictureLayout()
     private val expanded = MutableStateFlow<TerminalPreview?>(null)
     val preview = expanded.asStateFlow()
     fun dismissPreview() { expanded.value = null }
-    private var loaded: TerminalPreview? = null
-    private var failed = false
+    // Owned by Swing. A null result represents a failed load for that marker only.
+    private val loaded = mutableMapOf<String, TerminalPreview?>()
+    private val loading = mutableMapOf<String, Job>()
     private val issued = MutableSharedFlow<TerminalCommand>(extraBufferCapacity = 8)
 
     /**
@@ -158,46 +159,50 @@ class TerminalComponent(
         ): TerminalPanel =
             object : TerminalPanel(settingsProvider, textBuffer, styleState), Refit {
                 private var wheelRemainder = 0.0
-                private var imageBounds: Rectangle? = null
+                private val imageBounds = linkedMapOf<String, Rectangle>()
                 private var pressed: TerminalPreview? = null
 
                 override fun useAlternateScreenBuffer(enabled: Boolean) {
                     super.useAlternateScreenBuffer(enabled)
-                    if (!enabled) picture.value = null
+                    if (!enabled) pictures.clear()
                 }
 
                 override fun paintComponent(g: Graphics) {
                     super.paintComponent(g)
-                    imageBounds = null
-                    val ref = picture.value ?: return
+                    imageBounds.clear()
+                    for (ref in pictures.refs.value) paintPicture(g, ref)
+                }
+
+                private fun paintPicture(g: Graphics, ref: PictureRef) {
                     val area = Rectangle(insetX + (ref.x - 1) * myCharSize.width,
                         (ref.y - 1 - myClientScrollOrigin) * myCharSize.height,
                         ref.cols * myCharSize.width, ref.rows * myCharSize.height)
                     if (!area.intersects(visibleRect)) return
-                    val image = loaded?.takeIf { it.id == ref.id }?.image
+                    val image = loaded[ref.id]?.image
                     if (image != null) {
                         val scale = minOf(area.width.toDouble() / image.width, area.height.toDouble() / image.height)
                         val w = (image.width * scale).toInt().coerceAtLeast(1)
                         val h = (image.height * scale).toInt().coerceAtLeast(1)
                         val bounds = Rectangle(area.x + (area.width - w) / 2, area.y + (area.height - h) / 2, w, h)
-                        imageBounds = bounds
+                        imageBounds[ref.id] = bounds
                         g.drawImage(image, bounds.x, bounds.y, w, h, null)
                     } else if (area.width > 110) {
                         val copy = g.create(area.x, area.y, area.width, area.height)
                         try {
                             copy.color = java.awt.Color.LIGHT_GRAY
-                            copy.drawString(if (failed) "Preview unavailable" else "Loading image…", 3, 18)
+                            copy.drawString(if (ref.id in loaded) "Preview unavailable" else "Loading image…", 3, 18)
                         } finally { copy.dispose() }
                     }
                 }
 
                 override fun processMouseEvent(event: MouseEvent) {
                     if (SwingUtilities.isLeftMouseButton(event) && !event.isShiftDown) {
-                        val inside = imageBounds?.contains(event.point) == true
-                        if (event.id == MouseEvent.MOUSE_PRESSED) pressed = loaded.takeIf { inside }
-                        if (pressed != null || (inside && event.id == MouseEvent.MOUSE_CLICKED)) {
+                        val hit = pictures.refs.value.lastOrNull { imageBounds[it.id]?.contains(event.point) == true }
+                            ?.let { loaded[it.id] }
+                        if (event.id == MouseEvent.MOUSE_PRESSED) pressed = hit
+                        if (pressed != null || (hit != null && event.id == MouseEvent.MOUSE_CLICKED)) {
                             if (event.id == MouseEvent.MOUSE_RELEASED) {
-                                if (inside && pressed === loaded && loaded?.id == picture.value?.id) expanded.value = loaded
+                                if (pressed === hit) expanded.value = hit
                                 pressed = null
                             }
                             event.consume()
@@ -307,36 +312,45 @@ class TerminalComponent(
         pane.viewport.repaint()
     }
 
+    private fun syncPictures(fetch: suspend (String) -> String) {
+        val refs = pictures.refs.value
+        val ids = refs.map { it.id }
+        loaded.keys.retainAll(ids)
+        for (id in loading.keys - ids.toSet()) loading.remove(id)?.cancel()
+        for (ref in refs) {
+            if (ref.id in loaded || ref.id in loading) continue
+            loading[ref.id] = scope.launch {
+                // Debounce each animated Codex preview independently.
+                delay(150)
+                val value = try {
+                    val (bytes, image) = TerminalPictures.load(ref, fetch)
+                    TerminalPreview(ref.id, bytes, image, fetch)
+                } catch (e: CancellationException) { throw e } catch (_: Exception) { null }
+                val job = coroutineContext[Job]
+                SwingUtilities.invokeLater {
+                    if (loading[ref.id] === job) {
+                        loading.remove(ref.id)
+                        if (ref in pictures.refs.value) loaded[ref.id] = value
+                        widget.terminalPanel.repaint()
+                    }
+                }
+            }
+        }
+        widget.terminalPanel.repaint()
+    }
+
     init {
         if (pictureRequest != null) {
             val terminal = widget.terminal
             terminal.addCustomCommandListener { args ->
                 if (args.firstOrNull() == PictureRef.TAG) {
                     val pos = terminal.cursorPosition
-                    picture.value = PictureRef.parse(args, pos.x, pos.y)
+                    pictures.command(args, pos.x, pos.y)
                 }
             }
             scope.launch {
-                picture.collectLatest { ref ->
-                    SwingUtilities.invokeLater {
-                        failed = false
-                        loaded = null
-                        widget.terminalPanel.repaint()
-                    }
-                    if (ref == null) return@collectLatest
-                    // Codex animates its side pane with many progressively larger PNGs.
-                    delay(150)
-                    val value = try {
-                        val (bytes, image) = TerminalPictures.load(ref, pictureRequest)
-                        TerminalPreview(ref.id, bytes, image, pictureRequest)
-                    } catch (e: CancellationException) { throw e } catch (_: Exception) { null }
-                    SwingUtilities.invokeLater {
-                        if (picture.value == ref) {
-                            loaded = value
-                            failed = value == null
-                            widget.terminalPanel.repaint()
-                        }
-                    }
+                pictures.refs.collect {
+                    SwingUtilities.invokeLater { syncPictures(pictureRequest) }
                 }
             }
         }

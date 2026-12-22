@@ -3,6 +3,17 @@ import CryptoKit
 import XCTest
 
 final class TerminalTests: XCTestCase {
+    func testResultFiltersByLastExtension() {
+        let files = ["screen.PNG", "figure.webp", "log.txt", "trace.LOG", "report.Md", "notes.markdown",
+                     "image.png.zip", "README"]
+        func names(_ filter: ResultFilter) -> [String] { files.filter(filter.matches) }
+        XCTAssertEqual(names(.all), files)
+        XCTAssertEqual(names(.images), ["screen.PNG", "figure.webp"])
+        XCTAssertEqual(names(.text), ["log.txt", "trace.LOG"])
+        XCTAssertEqual(names(.markdown), ["report.Md", "notes.markdown"])
+        XCTAssertEqual(names(.others), ["image.png.zip", "README"])
+    }
+
     func testCodexPublishingRequiresTheAttachedSessionAndExactHelperName() throws {
         let id = UUID().wireID
         let scope = "S:" + id

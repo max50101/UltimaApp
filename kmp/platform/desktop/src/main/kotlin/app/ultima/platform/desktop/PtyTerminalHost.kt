@@ -64,6 +64,8 @@ class PtyTerminalHost(
         session.activity(checkNotNull(projects).results)
     }
 
+    override fun projectForSession(id: String): String? = synchronized(lock) { open[id]?.project }
+
     /** Resolved only for the local CLI. The viewer never supplies a filesystem path. */
     fun resultDirectory(id: String): String? = synchronized(lock) {
         open[id]?.takeIf { it.describe().running }?.outputDirectory

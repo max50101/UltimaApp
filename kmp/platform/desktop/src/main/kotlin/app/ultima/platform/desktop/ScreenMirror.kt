@@ -35,14 +35,14 @@ import java.nio.charset.CodingErrorAction
 internal class ScreenMirror(cols: Int, rows: Int) {
     private val styles = StyleState()
     private val buffer = TerminalTextBuffer(cols, rows, styles, HISTORY_LINES)
-    private val display = Display { picture = null }
+    private val pictures = PictureLayout()
+    private val display = Display(pictures::clear)
     private val terminal = JediTerminal(display, buffer, styles)
-    private var picture: PictureRef? = null
     init {
         terminal.addCustomCommandListener { args ->
             if (args.firstOrNull() == PictureRef.TAG) {
                 val pos = terminal.cursorPosition
-                picture = PictureRef.parse(args, pos.x, pos.y)
+                pictures.command(args, pos.x, pos.y)
             }
         }
     }
@@ -100,7 +100,7 @@ internal class ScreenMirror(cols: Int, rows: Int) {
             if (alternate) tail.write("\u001b[?1049h\u001b[H".toByteArray())
             tail.write(display.mouseTracking().toByteArray())
             for (row in 0 until rows) tail.write(line(buffer.getLine(row), row == rows - 1, true))
-            picture?.let {
+            pictures.refs.value.forEach {
                 tail.write(("\u001b[${it.y};${it.x}H" + it.marker()).toByteArray())
             }
             val cursor = terminal.cursorPosition

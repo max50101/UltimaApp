@@ -7,6 +7,8 @@ import app.ultima.domain.ProjectOp
 import app.ultima.domain.ProjectPage
 import app.ultima.domain.ProjectGitReport
 import app.ultima.domain.SyncFailure
+import app.ultima.domain.galleryProject
+import app.ultima.domain.localTerminalResults
 import java.nio.file.Files
 import java.io.ByteArrayOutputStream
 import kotlin.test.*
@@ -237,6 +239,8 @@ class PtyTerminalHostTest {
             assertContains(assertNotNull(report().patch), "Committed  new file")
             assertFailsWith<SyncFailure> { shell.projects(changes, true) { false } }
             assertFailsWith<SyncFailure> { shell.projects(changes.copy(id = foreign), false) }
+            val previous = java.nio.file.Path.of(assertNotNull(shell.resultDirectory(opened.id)))
+            Files.writeString(previous.resolve("earlier.txt"), "old")
             shell.close(opened.id)
             assertTrue(shell.projects(sessions, false).rows.isEmpty())
             assertFailsWith<SyncFailure> { shell.projects(changes, false) }
@@ -247,6 +251,21 @@ class PtyTerminalHostTest {
                 assertTrue(output.text().startsWith("resume $id "))
                 assertFalse("-c " in output.text())
             }
+            val external = projects.results.create(project.id, java.util.UUID.randomUUID().toString())
+            val image = external.resolve("external.png")
+            javax.imageio.ImageIO.write(java.awt.image.BufferedImage(16, 16, 1), "png", image.toFile())
+            assertEquals("", shell.results(false, resumed.id, "list"))
+            val gallery = shell.localTerminalResults(resumed.id, "list")
+            assertEquals(shell.results(true, project.id, "list"), gallery)
+            assertContains(gallery, "earlier.txt")
+            val token = gallery.lines().single { it.endsWith("external.png") }.substringBefore('\t')
+            assertTrue(shell.localTerminalResults(resumed.id, "thumb $token 0").isNotEmpty())
+            assertEquals(java.util.Base64.getEncoder().encodeToString(Files.readAllBytes(image)),
+                shell.localTerminalResults(resumed.id, "read $token 0"))
+            assertFailsWith<IllegalArgumentException> { shell.results(false, resumed.id, "read $token 0") }
+            assertNull(shell.galleryProject(resumed.id, "preview-read $token 0"))
+            assertNull(shell.galleryProject(resumed.id, "publish-helper"))
+            assertEquals(0L to 0L, shell.activity(resumed.id))
             val fresh = shell.startProject(ProjectRequest(ProjectOp.NEW, project.id))
             Capture(this, assertNotNull(shell.io(fresh.id))).use { output ->
                 waitFor(output::text, "--add-dir ")

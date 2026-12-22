@@ -110,6 +110,20 @@ class DesktopControllerTest {
     }
 
     @Test
+    fun resultFiltersSeparateMarkdownFromTextAndKeepUnpreviewableImages() {
+        val files = listOf("capture.PNG", "figure.webp", "log.txt", "trace.LOG", "report.Md", "notes.markdown",
+            "image.png.zip", "README").map { PublishedFile(it, 1, 0, "", it) }
+        fun names(filter: ResultFilter) = files.filter(filter::matches).map { it.name }
+        assertEquals(files.map { it.name }, names(ResultFilter.ALL))
+        assertEquals(listOf("capture.PNG", "figure.webp"), names(ResultFilter.IMAGES))
+        assertTrue(files.first().image)
+        assertFalse(files[1].image)
+        assertEquals(listOf("log.txt", "trace.LOG"), names(ResultFilter.TEXT))
+        assertEquals(listOf("report.Md", "notes.markdown"), names(ResultFilter.MARKDOWN))
+        assertEquals(listOf("image.png.zip", "README"), names(ResultFilter.OTHERS))
+    }
+
+    @Test
     fun resultDownloadsValidateNamesChunksAndKeepBothCopies() = runBlocking {
         val folder = Files.createTempDirectory("results-test")
         try {

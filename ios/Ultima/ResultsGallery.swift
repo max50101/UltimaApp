@@ -22,7 +22,9 @@ struct PublishedResult: Identifiable, Sendable, Codable {
     let session: String
     let name: String
     var folder: Bool { size == -1 }
-    var image: Bool { !folder && ["png", "jpg", "jpeg"].contains((name as NSString).pathExtension.lowercased()) }
+    private var fileExtension: String { (name as NSString).pathExtension.lowercased() }
+    // Only formats supported by the host thumbnail decoder use the inline viewer.
+    var image: Bool { !folder && ["png", "jpg", "jpeg"].contains(fileExtension) }
 
     static func parse(_ text: String, browsing: Bool = false) throws -> [Self] {
         if text.isEmpty { return [] }
@@ -122,7 +124,7 @@ struct ResultsGallery: View {
     @State private var page = 0
     @State private var more = false
     @State private var progress = 0.0
-    @State private var screenshotsOnly = false
+    @State private var filter = ResultFilter.all
     @State private var query = ""
     @State private var newest = false
     @State private var document: URL?
@@ -141,13 +143,44 @@ struct ResultsGallery: View {
     @State private var saving: Task<Void, Never>?
     @State private var folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
     private var visible: [PublishedResult] {
-        let matches = files.filter { (!screenshotsOnly || $0.image) && (query.isEmpty || $0.name.localizedCaseInsensitiveContains(query)) }
+        let matches = files.filter {
+            (location != nil || filter.matches($0.name)) && (query.isEmpty || $0.name.localizedCaseInsensitiveContains(query))
+        }
         return newest ? matches.sorted { $0.date > $1.date } : matches
     }
     private var images: [PublishedResult] { visible.filter(\.image) }
     private var batch: [PublishedResult] {
         if let preview { return files.filter { $0.id == preview } }
         return visible.filter { !$0.folder && (!selecting || selected.contains($0.id)) }
+    }
+
+    private var filters: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 8) {
+                ForEach(ResultFilter.allCases, id: \.self) { type in
+                    let active = type == filter
+                    let count = files.filter { type.matches($0.name) }.count
+                    Button {
+                        if filter != type {
+                            selected.removeAll()
+                            filter = type
+                        }
+                    } label: {
+                        HStack(spacing: 6) {
+                            Text(type.rawValue)
+                            Text(count, format: .number).monospacedDigit()
+                        }
+                        .font(.subheadline.weight(.medium))
+                        .foregroundStyle(active ? Color.white : Color.primary)
+                        .padding(.horizontal, 12).padding(.vertical, 7)
+                        .background(active ? Color.accentColor : Color(uiColor: .secondarySystemBackground), in: Capsule())
+                        .frame(minHeight: 44).contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityAddTraits(active ? .isSelected : [])
+                }
+            }.padding(.horizontal)
+        }.disabled(saving != nil)
     }
 
     var body: some View {
@@ -159,12 +192,7 @@ struct ResultsGallery: View {
                 if preview == nil, let location, let locations {
                     browserControls(location, locations)
                 } else if preview == nil, location == nil, !files.isEmpty {
-                    Picker("Show results", selection: $screenshotsOnly) {
-                        Text("All (\(files.count))").tag(false)
-                        Text("Screenshots (\(files.filter(\.image).count))").tag(true)
-                    }
-                    .pickerStyle(.segmented).padding(.horizontal)
-                    .onChange(of: screenshotsOnly) { selected.removeAll() }
+                    filters
                 }
                 if let preview {
                     viewer(preview)
@@ -182,8 +210,8 @@ struct ResultsGallery: View {
                                 : "Open a project terminal and ask Codex to publish the files to Results.")) }
                     }
                 } else if visible.isEmpty {
-                    if screenshotsOnly && query.isEmpty {
-                        ContentUnavailableView("No screenshots", systemImage: "photo.stack")
+                    if location == nil && query.isEmpty {
+                        ContentUnavailableView("No files in \(filter.rawValue)", systemImage: "line.3.horizontal.decrease.circle")
                     } else { ContentUnavailableView.search(text: query) }
                 } else {
                     ScrollView {
@@ -199,7 +227,7 @@ struct ResultsGallery: View {
                                 ForEach(visible) { file in tile(file) }
                             }.padding()
                         }
-                    }.refreshable { revision += 1 }
+                    }.id(filter).refreshable { revision += 1 }
                 }
                 if !status.isEmpty { Text(status).font(.footnote).padding(.horizontal) }
                 if saving != nil {
@@ -219,7 +247,10 @@ struct ResultsGallery: View {
                             }
                             Button("Save to Files", systemImage: "folder") { save(batch) }
                         } label: {
-                            Text(preview != nil ? "Save" : selecting ? "Save (\(batch.count))" : "Save all")
+                            if preview != nil { Text("Save") }
+                            else if selecting { Text("Save (\(batch.count))") }
+                            else if location == nil && filter != .all { Text("Save all (\(batch.count))") }
+                            else { Text("Save all") }
                         }.buttonStyle(.borderedProminent)
                     }.padding(.horizontal)
                 }

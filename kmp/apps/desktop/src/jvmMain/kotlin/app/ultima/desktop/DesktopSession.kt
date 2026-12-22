@@ -168,6 +168,7 @@ internal class DesktopSession(
             device != null -> terminalSharing.results(device, scope, query)
             scope.startsWith("S:") && query == "activity" ->
                 terminalHost.activity(scope.drop(2)).let { "${it.first} ${it.second}" }
+            scope.startsWith("S:") -> terminalHost.localTerminalResults(scope.drop(2), query)
             else -> terminalHost.results(scope.startsWith("P:"), scope.drop(2), query)
         }
 

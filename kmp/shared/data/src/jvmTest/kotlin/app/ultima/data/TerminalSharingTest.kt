@@ -535,6 +535,44 @@ class TerminalSharingTest {
         override suspend fun recent() = lines.reversed()
     }
 
+    private suspend fun checkProjectGallery(
+        sender: DesktopTerminalSharing, viewer: DesktopTerminalSharing, base: Host,
+        device: String, opened: RemoteTerminal, hiddenId: String, chunk: String,
+    ) = coroutineScope {
+        val sessionId = opened.id
+        val projectIo = viewer.view(opened)
+        projectIo.resize(142, 41) // Layout before the handshake completes.
+        val watch = launch { projectIo.output.collect {} }
+        try {
+            until("attached") { base.collectors.get() > 0 }
+            until("creator viewport acknowledged") {
+                viewer.status.value.remote.any { it.id == sessionId && it.cols == 142 && it.rows == 41 }
+            }
+            assertEquals(0, base.typed.get())
+            assertEquals("private.png", viewer.results(device, "S:$sessionId", "list"))
+            assertEquals(chunk, viewer.results(device, "S:$sessionId", "read test 0"))
+            assertEquals(chunk, viewer.results(device, "S:$sessionId", "thumb test 0"))
+            assertEquals("session helper", viewer.results(device, "S:$sessionId", "publish-helper"))
+            assertFailsWith<SyncFailure> { viewer.results(device, "S:$hiddenId", "list") }
+            assertEquals("3 7", viewer.results(device, "S:$sessionId", "activity"))
+            watch.cancelAndJoin()
+            until("detached") { sender.status.value.shares[sessionId]?.viewers == 0 }
+            assertEquals("3 7", viewer.results(device, "S:$sessionId", "activity"))
+            assertFailsWith<SyncFailure> { viewer.results(device, "S:$sessionId", "list") }
+            sender.allowTyping(sessionId, false)
+            assertFailsWith<SyncFailure> { viewer.results(device, "S:$sessionId", "activity") }
+            assertFailsWith<SyncFailure> { viewer.results(device, "S:$sessionId", "list") }
+            sender.allowTyping(sessionId, true)
+            // Re-enabling typing alone must not restore the launch's project access.
+            val restored = launch { viewer.view(opened).output.collect {} }
+            try {
+                until("attached after revocation") { sender.status.value.shares[sessionId]?.viewers == 1 }
+                assertEquals("", viewer.results(device, "S:$sessionId", "list"))
+                assertFailsWith<SyncFailure> { viewer.results(device, "S:$sessionId", "read test 0") }
+            } finally { restored.cancelAndJoin() }
+        } finally { watch.cancelAndJoin() }
+    }
+
     @Test
     fun aConfirmedComputerCanRequestOneEncryptedAuditedTerminal() = runBlocking<Unit> {
         org.junit.Assume.assumeTrue("Dedicated PostgreSQL required", System.getenv("ULTIMA_TEST_DATABASE_URL") != null)
@@ -581,8 +619,17 @@ class TerminalSharingTest {
                                 check(id == sessionId)
                                 return 3L to 7L
                             }
+                            override fun projectForSession(id: String) = projectId.takeIf { id == sessionId }
                             override suspend fun results(project: Boolean, id: String, query: String): String {
                                 check(id == if (project) projectId else sessionId)
+                                if (query == "publish-helper") {
+                                    check(!project)
+                                    return "session helper"
+                                }
+                                if (!project) {
+                                    check(query == "list")
+                                    return ""
+                                }
                                 return if (query == "list") "private.png" else chunk
                             }
                             override suspend fun projects(request: ProjectRequest, remote: Boolean, allowed: suspend () -> Boolean): ProjectPage {
@@ -663,28 +710,7 @@ class TerminalSharingTest {
                             assertTrue(opened.input)
                             assertFailsWith<SyncFailure> { viewer.results(source.deviceId, "S:$sessionId", "list") }
                             assertFailsWith<SyncFailure> { viewer.results(source.deviceId, "S:$sessionId", "activity") }
-                            val projectIo = viewer.view(opened)
-                            projectIo.resize(142, 41) // Layout before the handshake completes.
-                            val watch = launch { projectIo.output.collect {} }
-                            try {
-                                until("attached") { base.collectors.get() > 0 }
-                                until("creator viewport acknowledged") {
-                                    viewer.status.value.remote.any { it.id == sessionId && it.cols == 142 && it.rows == 41 }
-                                }
-                                assertEquals(0, base.typed.get())
-                                assertEquals("private.png", viewer.results(source.deviceId, "S:$sessionId", "list"))
-                                assertEquals(chunk, viewer.results(source.deviceId, "S:$sessionId", "read test 0"))
-                                assertFailsWith<SyncFailure> { viewer.results(source.deviceId, "S:$hiddenId", "list") }
-                                assertEquals("3 7", viewer.results(source.deviceId, "S:$sessionId", "activity"))
-                                watch.cancelAndJoin()
-                                until("detached") { sender.status.value.shares[sessionId]?.viewers == 0 }
-                                assertEquals("3 7", viewer.results(source.deviceId, "S:$sessionId", "activity"))
-                                assertFailsWith<SyncFailure> { viewer.results(source.deviceId, "S:$sessionId", "list") }
-                                sender.allowTyping(sessionId, false)
-                                assertFailsWith<SyncFailure> { viewer.results(source.deviceId, "S:$sessionId", "activity") }
-                                assertFailsWith<SyncFailure> { viewer.results(source.deviceId, "S:$sessionId", "list") }
-                                sender.allowTyping(sessionId, true)
-                            } finally { watch.cancelAndJoin() }
+                            checkProjectGallery(sender, viewer, base, source.deviceId, opened, hiddenId, chunk)
                             delay(5_200)
                             val sessions = viewer.projects(source.deviceId, "", ProjectRequest(ProjectOp.SESSIONS, project.id))
                             assertEquals(listOf(sessionId), sessions.rows.map { it.id })
@@ -715,6 +741,8 @@ class TerminalSharingTest {
                                 until("creator can close after reattach") {
                                     viewer.status.value.remote.any { it.id == sessionId && it.canClose }
                                 }
+                                // Explicit Projects → Results renews the same project's access.
+                                assertEquals("private.png", viewer.results(source.deviceId, "S:$sessionId", "list"))
                                 delay(5200)
                                 viewer.closeRemote(source.deviceId, sessionId, "")
                                 until("remote closed") { !base.session.running && viewer.status.value.remote.none { it.id == sessionId } }

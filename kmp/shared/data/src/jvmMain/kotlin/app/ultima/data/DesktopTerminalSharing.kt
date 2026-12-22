@@ -52,6 +52,8 @@ class DesktopTerminalSharing(
     },
 ) : TerminalSharing {
     private class Share(var recipients: List<String>, val all: Boolean, val creator: String? = null) {
+        // Only a password-checked project launch can create this grant for its creator.
+        var launchHistory: HistoryGrant? = null
         var lastResize: Long? = null
         val viewers = mutableSetOf<String>()
         // A writable viewer can opt into counter-only checks after detaching, for up to one day.
@@ -188,7 +190,11 @@ class DesktopTerminalSharing(
         } catch (e: CancellationException) { throw e } catch (_: Exception) { "unavailable" }
     }
 
-    private class HistoryGrant(val project: String, val token: String, val policy: Any, val created: Long)
+    private class HistoryGrant(val project: String, val token: String?, val policy: Any, val created: Long)
+    private fun HistoryGrant.active() = policy === startPolicy && startAccess?.enabled == true &&
+        System.nanoTime() - created in 0L..900_000_000_000L
+
+    private data class ResultTarget(val project: Boolean, val id: String)
     private val historyGrants = mutableMapOf<String, HistoryGrant>()
 
     override suspend fun results(source: String, scope: String, query: String): String = resultGate.withLock {
@@ -204,24 +210,28 @@ class DesktopTerminalSharing(
         if ((!project && !scope.startsWith("S:")) || !ProjectRequest.uuid.matches(id)) return "denied"
         val query = command.substringAfter(' ')
         val activity = !project && query == "activity"
-        suspend fun authorized(): String? = gate.withLock {
+        suspend fun authorized(): ResultTarget? = gate.withLock {
             if (streamIdentity !== identity || !identity.active() || viewer !in identity.peers ||
                 devices.none { it.id == viewer && !it.revoked }) return@withLock null
             if (project) {
-                historyGrants[viewer]?.takeIf {
-                    it.token == id && it.policy === startPolicy && startAccess?.enabled == true &&
-                        System.nanoTime() - it.created in 0L..900_000_000_000L
-                }?.project
+                historyGrants[viewer]?.takeIf { it.token == id && it.active() }?.let { ResultTarget(true, it.project) }
             } else {
                 val share = shares[id] ?: return@withLock null
                 if (!share.typing || viewer !in share.recipients ||
                     host.sessions.value.none { it.id == id && it.running }) return@withLock null
                 if (viewer in share.viewers) {
                     if (activity) share.activityWatches[viewer] = System.nanoTime()
-                    id
+                    val owner = host.galleryProject(id, query)
+                    val launch = share.launchHistory
+                    val history = historyGrants[viewer]
+                    // A shared terminal alone never grants access to other sessions.
+                    if (owner != null && share.creator == viewer &&
+                        ((launch?.project == owner && launch.active()) ||
+                            (history?.project == owner && history.active()))) ResultTarget(true, owner)
+                    else ResultTarget(false, id)
                 } else if (activity && share.activityWatches[viewer]?.let {
                     System.nanoTime() - it in 0L..86_400_000_000_000L
-                } == true) id else null
+                } == true) ResultTarget(false, id) else null
             }
         }
         val target = authorized() ?: return "denied"
@@ -229,9 +239,9 @@ class DesktopTerminalSharing(
             val value = if (!project && query == "can-close") {
                 gate.withLock { if (shares[id]?.creator == viewer) "yes" else "no" }
             } else if (activity) {
-                val (turns, screenshots) = host.activity(target)
+                val (turns, screenshots) = host.activity(target.id)
                 "$turns $screenshots"
-            } else host.results(project, target, query)
+            } else host.results(target.project, target.id, query)
             if (authorized() == target) "ok/$value" else "denied"
         } catch (e: CancellationException) { throw e } catch (_: Exception) { "unavailable" }
     }
@@ -578,11 +588,17 @@ class DesktopTerminalSharing(
                 host.startProject(it) { current() && job.isActive && identity.active() }
             }
             val id = launched?.id ?: host.start()
+            val history = project?.let { request ->
+                startPolicy?.let { policy -> HistoryGrant(request.id, null, policy, System.nanoTime()) }
+            }
             if (launched?.reused == true) return@withContext gate.withLock {
                 val share = shares[id]
                 if (current() && identity.active() && job.isActive && streamIdentity === identity &&
                     share != null && share.typing && viewer in share.recipients &&
-                    devices.any { it.id == viewer && !it.revoked }) "ok/$id" else "project_active"
+                    devices.any { it.id == viewer && !it.revoked }) {
+                    if (share.creator == viewer) share.launchHistory = history
+                    "ok/$id"
+                } else "project_active"
             }
             var published = false
             try {
@@ -594,6 +610,7 @@ class DesktopTerminalSharing(
                     audit?.record(TerminalAuditEntry(TerminalAuditKind.STARTED_REMOTELY, at, at, session.label, viewer, name))
                     if (!current() || !job.isActive || !identity.active()) return@withLock "not_allowed"
                     val share = Share(listOf(viewer), false, creator = viewer)
+                    share.launchHistory = history
                     share.typing = true
                     startedFrom[id] = name
                     shares[id] = share
@@ -1291,6 +1308,7 @@ class DesktopTerminalSharing(
         share.keys = null
         share.typists.keys.toList().forEach { endTypist(id, share, it) }
         share.activityWatches.clear()
+        share.launchHistory = null
         share.typing = false
         val at = now()
         log(TerminalAuditEntry(TerminalAuditKind.STOPPED, at, at, title(id, share)))

@@ -8,6 +8,8 @@ import java.util.Base64
 import java.util.UUID
 import javax.imageio.ImageIO
 import javax.imageio.stream.MemoryCacheImageInputStream
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.update
 
 class TerminalPreview internal constructor(
     val id: String,
@@ -20,7 +22,10 @@ class TerminalPreview internal constructor(
 internal data class PictureRef(val id: String, val size: Int, val cols: Int, val rows: Int, val x: Int, val y: Int) {
     fun marker() = "\u001b]1341;$TAG;$id;$size;$cols;$rows\u0007"
 
+    fun remove() = "\u001b]1341;$TAG;remove;$id\u0007"
+
     companion object {
+        const val MAX_VISIBLE = 6
         const val TAG = "ultima-preview"
         const val CLEAR = "\u001b]1341;$TAG\u0007"
         const val LIMIT = 8 * 1024 * 1024
@@ -37,14 +42,35 @@ internal data class PictureRef(val id: String, val size: Int, val cols: Int, val
     }
 }
 
-/** Kitty direct PNG transfers, one visible Codex preview per PTY. Never follow a file name
+/** Keep the same placements for live output and the first frame sent to a new viewer. */
+internal class PictureLayout {
+    val refs = MutableStateFlow<List<PictureRef>>(emptyList())
+
+    fun command(args: List<String>, x: Int, y: Int) {
+        if (args.firstOrNull() != PictureRef.TAG) return
+        if (args.size == 1) return clear()
+        if (args.size == 3 && args[1] == "remove") {
+            refs.update { list -> list.filterNot { it.id == args[2] } }
+            return
+        }
+        val ref = PictureRef.parse(args, x, y) ?: return
+        refs.update { list ->
+            (list.filterNot { it.id == ref.id || (it.x == x && it.y == y) } + ref).takeLast(PictureRef.MAX_VISIBLE)
+        }
+    }
+
+    fun clear() { refs.value = emptyList() }
+}
+
+/** Kitty direct PNG transfers, bounded per PTY. Never follow a file name
  * or shared-memory reference supplied by a terminal program. Only the reader calls filter. */
 internal class TerminalPictures {
-    private class Picture(val ref: PictureRef, val png: ByteArray, val number: String?)
+    private class Picture(val ref: PictureRef, val png: ByteArray, val number: String?, val pixels: Long)
     private class Transfer(val cols: Int, val rows: Int, val number: String?) {
         val bytes = ByteArrayOutputStream()
     }
-    @Volatile private var current: Picture? = null
+    // One writer (PTY reader), immutable snapshots for concurrent encrypted block reads.
+    @Volatile private var pictures = emptyList<Picture>()
     private var transfer: Transfer? = null
     private val packet = ByteArrayOutputStream()
     private var state = 0
@@ -85,8 +111,13 @@ internal class TerminalPictures {
         if ("a" in fields) {
             transfer = null
             if (fields["a"] == "d") {
-                if (fields["i"] != null && fields["i"] != current?.number) return null
-                current = null
+                val number = fields["i"]
+                if (number != null) {
+                    val removed = pictures.find { it.number == number } ?: return null
+                    pictures = pictures - removed
+                    return if (pictures.isEmpty()) PictureRef.CLEAR else removed.ref.remove()
+                }
+                pictures = emptyList()
                 return PictureRef.CLEAR
             }
             if (fields["a"] != "T" || fields["f"] != "100" || (fields["t"] ?: "d") != "d") return null
@@ -106,16 +137,24 @@ internal class TerminalPictures {
             return null
         }
         val png = pending.bytes.toByteArray()
-        if (!validPng(png)) return null
+        val pixels = pngPixels(png) ?: return null
         val ref = PictureRef(UUID.randomUUID().toString(), png.size, pending.cols, pending.rows, 1, 1)
-        current = Picture(ref, png, pending.number)
-        return ref.marker()
+        val before = pictures
+        val kept = before.filterNot { pending.number != null && it.number == pending.number }.toMutableList()
+        kept.add(Picture(ref, png, pending.number, pixels))
+        // Bound both transferred bytes and the decoded footprint of simultaneous previews.
+        while (kept.size > PictureRef.MAX_VISIBLE || kept.sumOf { it.png.size } > 2 * PictureRef.LIMIT ||
+            kept.sumOf { it.pixels } > 16_777_216L) kept.removeAt(0)
+        pictures = kept
+        return buildString {
+            for (old in before) if (old !in kept) append(old.ref.remove())
+            append(ref.marker())
+        }
     }
 
     fun request(query: String, save: (String, ByteArray) -> String): String {
         val parts = query.split(' ')
-        val picture = requireNotNull(current)
-        require(parts.getOrNull(1) == picture.ref.id)
+        val picture = requireNotNull(pictures.find { it.ref.id == parts.getOrNull(1) })
         if (parts[0] == "preview-save" && parts.size == 2) return save(picture.ref.id, picture.png)
         require(parts[0] == "preview-read" && parts.size == 3)
         val offset = parts[2].toInt()
@@ -125,13 +164,14 @@ internal class TerminalPictures {
     }
 
     companion object {
-        private fun validPng(bytes: ByteArray): Boolean {
-            if (bytes.size !in 33..PictureRef.LIMIT) return false
+        private fun pngPixels(bytes: ByteArray): Long? {
+            if (bytes.size !in 33..PictureRef.LIMIT) return null
             val data = ByteBuffer.wrap(bytes)
-            if (data.long != 0x89504E470D0A1A0AuL.toLong() || data.int != 13 || data.int != 0x49484452) return false
+            if (data.long != 0x89504E470D0A1A0AuL.toLong() || data.int != 13 || data.int != 0x49484452) return null
             val width = data.int
             val height = data.int
-            return width in 1..8192 && height in 1..8192 && width.toLong() * height <= 8_388_608
+            if (width !in 1..8192 || height !in 1..8192) return null
+            return (width.toLong() * height).takeIf { it <= 8_388_608 }
         }
 
         suspend fun load(ref: PictureRef, fetch: suspend (String) -> String): Pair<ByteArray, BufferedImage> {
@@ -143,7 +183,7 @@ internal class TerminalPictures {
                 block.copyInto(bytes, offset)
                 offset += block.size
             }
-            require(validPng(bytes))
+            requireNotNull(pngPixels(bytes))
             val image = MemoryCacheImageInputStream(bytes.inputStream()).use { stream ->
                 val reader = ImageIO.getImageReadersByFormatName("png").next()
                 try {

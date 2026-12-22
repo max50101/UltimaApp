@@ -66,6 +66,33 @@ class TerminalPicturesTest {
     }
 
     @Test
+    fun replacingAndEvictingAnImageRevokesOnlyItsOwnToken() {
+        val host = TerminalPictures()
+        val mirror = ScreenMirror(80, 24)
+        fun put(n: Int): String {
+            val text = "$esc[$n;2H" + transfer.replace("49408", n.toString())
+            val output = host.filter(text.toByteArray())
+            mirror.feed(output)
+            return output.decodeToString().substringAfterLast("ultima-preview;").substringBefore(';')
+        }
+        fun read(token: String) = host.request("preview-read $token 0") { _, _ -> error("no save") }
+        val first = put(1)
+        val old = put(2)
+        val current = put(2)
+        assertFails { read(old) }
+        assertEquals(encoded, read(first))
+        for (i in 3..PictureRef.MAX_VISIBLE + 1) put(i)
+        assertFails { read(first) }
+        assertEquals(encoded, read(current))
+        val screen = mirror.render(100_000).decodeToString()
+        assertContains(screen, current)
+        assertFalse(first in screen || old in screen)
+        mirror.feed(host.filter(("${esc}_Ga=d,d=A;$esc\\").toByteArray()))
+        assertFails { read(current) }
+        assertFalse(PictureRef.TAG in mirror.render(100_000).decodeToString())
+    }
+
+    @Test
     fun rejectsIndirectAndOversizedPacketsAndRecoversText() {
         for (bad in listOf(transfer.replace("t=d", "t=f"), transfer.replace("t=d", "t=s"),
             transfer.replace("c=12", "c=20000"), transfer.replace(encoded.take(24), "!".repeat(5000)))) {
@@ -78,9 +105,13 @@ class TerminalPicturesTest {
         Assume.assumeFalse(GraphicsEnvironment.isHeadless())
         val host = TerminalPictures()
         val mirror = ScreenMirror(80, 24)
-        mirror.feed(host.filter(("$esc[?1049h$esc[3;9H" + transfer + "$esc[20;1Hprompt").toByteArray()))
+        val second = transfer.replace("49408", "49409")
+        mirror.feed(host.filter(("$esc[?1049h$esc[3;9H" + transfer + "$esc[12;9H" + second + "$esc[20;1Hprompt").toByteArray()))
         val screen = mirror.render(100_000)
         assertContains(screen.decodeToString(), "$esc[3;9H$esc]1341;")
+        assertContains(screen.decodeToString(), "$esc[12;9H$esc]1341;")
+        val ids = screen.decodeToString().split("ultima-preview;").drop(1).map { it.substringBefore(';') }
+        assertEquals(2, ids.distinct().size)
         val io = object : TerminalIo {
             override val output = flowOf(screen)
             override fun screenThenOutput(maxBytes: Int) = output
@@ -104,23 +135,29 @@ class TerminalPicturesTest {
         try {
             val panel = ((terminal.component as JScrollPane).viewport.view as JediTermWidget).terminalPanel
             val frame = BufferedImage(880, 550, BufferedImage.TYPE_INT_RGB)
-            withTimeout(5000) {
+            for ((index, y) in listOf(90, 245).withIndex()) withTimeout(5000) {
                 while (terminal.preview.value == null) {
                     delay(40)
                     SwingUtilities.invokeAndWait {
                         val g = frame.createGraphics()
                         try { panel.paint(g) } finally { g.dispose() }
-                        val green = (40..270 step 3).firstOrNull { (frame.getRGB(it, 90) and 0xffffff) == 0x00ff00 }
+                        val green = (40..270 step 3).firstOrNull { (frame.getRGB(it, y) and 0xffffff) == 0x00ff00 }
                         if (green != null) {
                             assertTrue(green > 60)
                             for (type in listOf(MouseEvent.MOUSE_PRESSED, MouseEvent.MOUSE_RELEASED))
-                                panel.dispatchEvent(MouseEvent(panel, type, 0, 0, green + 2, 90, 1, false, MouseEvent.BUTTON1))
+                                panel.dispatchEvent(MouseEvent(panel, type, 0, 0, green + 2, y, 1, false, MouseEvent.BUTTON1))
                         }
                     }
                 }
+                assertEquals(ids[index], terminal.preview.value?.id)
+                assertContentEquals(png, terminal.preview.value?.bytes)
+                terminal.dismissPreview()
             }
-            assertContentEquals(png, terminal.preview.value?.bytes)
             mirror.feed(host.filter(remove.toByteArray()))
+            val remaining = mirror.render(100_000).decodeToString()
+            assertFalse(ids.first() in remaining)
+            assertContains(remaining, ids.last())
+            mirror.feed(host.filter(remove.replace("49408", "49409").toByteArray()))
             assertFalse(PictureRef.TAG in mirror.render(100_000).decodeToString())
             mirror.feed(host.filter(transfer.toByteArray()))
             mirror.feed("$esc[?1049l".toByteArray())

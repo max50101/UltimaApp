@@ -118,8 +118,21 @@ interface TerminalIo {
     fun resize(cols: Int, rows: Int)
 }
 
+/** Only gallery operations may use project history. Live controls always target the PTY. */
+fun TerminalHost.galleryProject(session: String, query: String): String? =
+    if (query == "list" || query.startsWith("thumb ") || query.startsWith("read ")) projectForSession(session)
+    else null
+
+/** Local owners already have access to their registered projects. */
+suspend fun TerminalHost.localTerminalResults(session: String, query: String): String {
+    val project = galleryProject(session, query)
+    return results(project != null, project ?: session, query)
+}
+
 /** Shell sessions started and owned by this application; nothing here uses the network. */
 interface TerminalHost {
+    /** Canonical project registered at launch, never inferred from the shell's working directory. */
+    fun projectForSession(id: String): String? = null
     /** Completed Codex turns and screenshot revisions only, never terminal output or filenames. */
     suspend fun activity(id: String): Pair<Long, Long> = error("Activity unavailable")
     suspend fun folderFiles(folder: SharedFolder, query: String): String = error("Files unavailable")

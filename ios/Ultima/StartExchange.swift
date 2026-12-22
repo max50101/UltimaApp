@@ -5,6 +5,21 @@ enum StartError: Error {
     case unavailable, busy, denied, invalid, timeout, limit, projectUnavailable, projectActive
 }
 
+enum ResultFilter: String, CaseIterable, Sendable {
+    case all = "All", images = "Images", text = "Text", markdown = "Markdown", others = "Others"
+
+    func matches(_ name: String) -> Bool { self == .all || self == Self.category(name) }
+
+    private static func category(_ name: String) -> Self {
+        switch (name as NSString).pathExtension.lowercased() {
+        case "png", "jpg", "jpeg", "gif", "webp", "heic", "heif", "avif", "bmp", "tif", "tiff", "svg": return .images
+        case "txt", "text", "log", "csv", "tsv", "json", "jsonl", "xml", "yaml", "yml", "ini", "conf", "properties": return .text
+        case "md", "markdown", "mdx", "mdown", "mkd": return .markdown
+        default: return .others
+        }
+    }
+}
+
 // A daemon-backed Codex chat may lack the PTY environment. Accept only the
 // host helper's numeric directory suffix and the exact attached session ID.
 enum CodexPublishing {

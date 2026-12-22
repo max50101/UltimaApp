@@ -33,9 +33,23 @@ import java.util.Base64
 import java.util.Date
 import kotlinx.coroutines.*
 
+internal enum class ResultFilter(val title: String) {
+    ALL("All"), IMAGES("Images"), TEXT("Text"), MARKDOWN("Markdown"), OTHERS("Others");
+
+    fun matches(file: PublishedFile) = this == ALL || this == file.category
+}
+
 internal data class PublishedFile(val id: String, val size: Int, val time: Long, val session: String, val name: String) {
     val folder get() = size == -1
-    val image get() = !folder && name.substringAfterLast('.').lowercase() in listOf("png", "jpg", "jpeg")
+    private val extension = name.substringAfterLast('.', "").lowercase()
+    // Preview support is narrower than the Images filter.
+    val image get() = !folder && extension in listOf("png", "jpg", "jpeg")
+    val category = when (extension) {
+        "png", "jpg", "jpeg", "gif", "webp", "heic", "heif", "avif", "bmp", "tif", "tiff", "svg" -> ResultFilter.IMAGES
+        "txt", "text", "log", "csv", "tsv", "json", "jsonl", "xml", "yaml", "yml", "ini", "conf", "properties" -> ResultFilter.TEXT
+        "md", "markdown", "mdx", "mdown", "mkd" -> ResultFilter.MARKDOWN
+        else -> ResultFilter.OTHERS
+    }
 
     companion object {
         fun parse(text: String, browsing: Boolean = false): List<PublishedFile> = if (text.isEmpty()) emptyList() else text.lines().map {
@@ -204,7 +218,9 @@ internal fun ResultsButton(close: (() -> Unit)?, watch: String?, toggleWatch: ((
         WorkspaceTheme {
             Surface(Modifier.fillMaxSize()) {
                 Column(Modifier.padding(20.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                    val items = files.orEmpty()
+                    var filter by remember { mutableStateOf(ResultFilter.ALL) }
+                    val all = files.orEmpty()
+                    val items = all.filter(filter::matches)
                     val images = items.filter { it.image }
                     val scope = rememberCoroutineScope()
                     var selected by remember { mutableStateOf(setOf<String>()) }
@@ -237,7 +253,12 @@ internal fun ResultsButton(close: (() -> Unit)?, watch: String?, toggleWatch: ((
                         }
                         val batch = showing.ifEmpty { chosen.ifEmpty { items } }
                         Button({ save(batch) }, enabled = batch.isNotEmpty() && !saving) {
-                            Text(if (showing.isNotEmpty()) "Save" else if (chosen.isEmpty()) "Save all" else "Save (${chosen.size})")
+                            Text(when {
+                                showing.isNotEmpty() -> "Save"
+                                chosen.isNotEmpty() -> "Save (${chosen.size})"
+                                filter != ResultFilter.ALL -> "Save all (${items.size})"
+                                else -> "Save all"
+                            })
                         }
                     }
                     if (toggleWatch != null && showing.isEmpty()) {
@@ -263,6 +284,19 @@ internal fun ResultsButton(close: (() -> Unit)?, watch: String?, toggleWatch: ((
                             }
                         }
                     }
+                    if (showing.isEmpty() && all.isNotEmpty()) {
+                        Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            for (type in ResultFilter.entries) {
+                                FilterChip(selected = filter == type, enabled = !saving, onClick = {
+                                    if (filter != type) {
+                                        filter = type
+                                        selected = emptySet()
+                                        message = ""
+                                    }
+                                }, label = { Text("${type.title}  ${all.count(type::matches)}") })
+                            }
+                        }
+                    }
                     if (message.isNotBlank()) Text(message, style = MaterialTheme.typography.bodySmall)
                     if (saving) DownloadProgress(progress) { job?.cancel() }
                     when {
@@ -279,11 +313,16 @@ internal fun ResultsButton(close: (() -> Unit)?, watch: String?, toggleWatch: ((
                         }
                         failure != null -> Text(failure.orEmpty(), color = MaterialTheme.colorScheme.error)
                         files == null -> CircularProgressIndicator()
-                        items.isEmpty() -> Column(Modifier.fillMaxSize(), verticalArrangement = Arrangement.Center,
+                        all.isEmpty() -> Column(Modifier.fillMaxSize(), verticalArrangement = Arrangement.Center,
                             horizontalAlignment = Alignment.CenterHorizontally) {
                             Text("No results yet", style = MaterialTheme.typography.titleLarge)
                             Text(if (sessionId != null) "Use Copy for Codex if this chat can’t find ultima publish."
                                 else "Ask Codex to run ultima publish screenshot.png in your Ultima terminal.")
+                        }
+                        items.isEmpty() -> Column(Modifier.fillMaxSize(), verticalArrangement = Arrangement.Center,
+                            horizontalAlignment = Alignment.CenterHorizontally) {
+                            Text("No files in ${filter.title}", style = MaterialTheme.typography.titleLarge)
+                            TextButton({ filter = ResultFilter.ALL }) { Text("Show all results") }
                         }
                         else -> LazyVerticalGrid(GridCells.Adaptive(170.dp), horizontalArrangement = Arrangement.spacedBy(12.dp),
                             verticalArrangement = Arrangement.spacedBy(12.dp)) {
