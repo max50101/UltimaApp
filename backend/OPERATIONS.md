@@ -171,3 +171,54 @@ The app uses the local Docker socket and the default Compose names `backend-back
 The backup action stops a running backend, saves the three archives from section 7 under `~/Ultima-backups`, and attempts to restart it even if a copy fails. Incomplete directories start with `.partial-`. Keep the backups private and retain the passwords separately. Follow section 8 for restoration.
 
 Device activity is an estimate based on authenticated requests within 45 seconds. The server keeps a bounded in-memory list and forgets it on restart. The desktop checks the list every 15 seconds while the server screen is open. Activity does not grant remote access or indicate that a specific terminal is shared.
+
+## Optional private VPN access to the Linux LAN host
+
+Use this with a working LAN installation and devices already paired to its pinned HTTPS
+IPv4 address. Keep the LAN address, certificate, port and pairing unchanged. Each VPN
+device should have its own profile. The VPN must allow traffic between peers.
+
+The bridge accepts HTTP CONNECT only for the local LAN endpoint on the same port.
+It forwards encrypted TLS traffic without reading the session. Every reachable peer in
+the configured subnet can contact the service. Ultima still checks credentials and
+device permissions. Connections through the bridge share a source address in server
+logs and IP-based rate limits. Keep the port closed on the public internet.
+
+On the Linux host, use Python 3.11+ and a systemd user session. Create
+`~/.config/ultima/vpn-bridge.conf` with the actual interface, assigned private VPN
+address, allowed subnet, LAN server address and HTTPS port. Example values follow.
+
+```ini
+VPN_INTERFACE=amn0
+VPN_IP=10.10.0.2
+VPN_SUBNET=10.10.0.0/24
+LAN_IP=192.168.1.10
+HTTPS_PORT=8443
+```
+
+From the repository root, install as the desktop user.
+
+```sh
+install -Dm700 backend/scripts/vpn-bridge.py ~/.local/lib/ultima/vpn-bridge.py
+install -Dm600 backend/scripts/ultima-vpn.service ~/.config/systemd/user/ultima-vpn.service
+systemctl --user daemon-reload
+systemctl --user enable --now ultima-vpn.service
+systemctl --user status ultima-vpn.service
+```
+
+The service starts at user login and retries when the VPN interface is unavailable.
+Keep the PC awake, the VPN connected and the LAN backend running. To share terminals,
+also keep the host desktop app running. Leave its route set to direct.
+
+On a paired desktop, open **Devices → Connection status → Set up VPN route**.
+On iPhone, open **Home → + → VPN route**. Enter the host's VPN IPv4 address
+without a port, then choose **Verify and use VPN**. This checks the pinned server's
+`/health` before saving the route on that device. Reconnect any existing streams.
+Test away from the LAN by opening a shared terminal.
+
+To return to the LAN, select **Use direct connection** on each client, even while
+offline. Disable the bridge with `systemctl --user disable --now ultima-vpn.service`.
+After changing VPN providers or servers, update any changed values in the config,
+run `systemctl --user restart ultima-vpn.service` and verify the new VPN address
+on each client. Changing the LAN server address itself may require a new certificate
+and pairing as described above.

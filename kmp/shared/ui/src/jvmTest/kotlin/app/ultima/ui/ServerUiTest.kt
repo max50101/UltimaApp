@@ -15,6 +15,23 @@ import kotlin.test.*
 @OptIn(ExperimentalTestApi::class)
 class ServerUiTest {
     @org.junit.Test(timeout = 30000)
+    fun vpnRouteCanBeSelectedAndRemovedWhileOffline() = runDesktopComposeUiTest(width = 1100, height = 1150) {
+        val events = mutableListOf<ServerIntent>()
+        val account = LinkedAccount(ServerConnection("https://192.168.1.2:8443", "ab".repeat(32)), "a", "Personal", "mac", "Mac")
+        var state by mutableStateOf(ServerState(ServerStatus(account), vpnAddress = ""))
+        setContent { MaterialTheme { ServerScreen(state, events::add) } }
+        onNodeWithText("Set up VPN route").performClick()
+        onNodeWithText("Verify and use VPN").assertIsNotEnabled()
+        onNodeWithTag("server-vpn-address").performTextInput("10.8.1.2")
+        onNodeWithText("Verify and use VPN").performClick()
+        assertEquals(ServerIntent.SetVpnRoute("10.8.1.2"), events.last())
+        runOnIdle { state = state.copy(vpnAddress = "10.8.1.2") }
+        onNodeWithText("VPN route · 10.8.1.2").performClick()
+        onNodeWithText("Use direct connection").performClick()
+        assertEquals(ServerIntent.SetVpnRoute(""), events.last())
+    }
+
+    @org.junit.Test(timeout = 30000)
     fun hostControlsRequireConfirmationAndRemainAvailableOffline() = runDesktopComposeUiTest(width = 1100, height = 1150) {
         val events = mutableListOf<ServerIntent>()
         val account = LinkedAccount(ServerConnection("https://pc"), "a", "Personal", "pc", "PC")

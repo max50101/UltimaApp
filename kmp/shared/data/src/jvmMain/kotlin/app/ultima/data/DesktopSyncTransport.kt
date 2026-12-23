@@ -12,6 +12,8 @@ import io.ktor.http.*
 import io.ktor.utils.io.*
 import io.ktor.websocket.Frame
 import io.ktor.websocket.readText
+import java.net.InetSocketAddress
+import java.net.Proxy
 import java.net.URI
 import java.security.MessageDigest
 import java.security.cert.CertificateException
@@ -39,6 +41,48 @@ class DesktopSyncTransport(
         ignoreUnknownKeys = true
     }
     private val clients = mutableMapOf<ServerConnection, HttpClient>()
+    private val routes = mutableMapOf<String, String>()
+
+    /** Only paired LAN origins can use a bridge. CONNECT preserves the TLS name and pin. */
+    @Synchronized
+    fun vpnAddress(connection: ServerConnection): String? {
+        if (ServerAnnouncement.accept(connection.endpoint) == null ||
+            !Regex("[0-9a-f]{64}").matches(pin(connection))) return null
+        return routes[pin(connection)].orEmpty()
+    }
+
+    private fun validBridge(address: String) = !address.startsWith("169.254.") &&
+        ':' !in address && ServerAnnouncement.accept("https://$address:8443") != null
+
+    /** Called once on the workspace IO dispatcher, before the first sync. */
+    fun restoreVpn(pin: String, address: String) {
+        if (validBridge(address)) routes[pin] = address
+    }
+
+    suspend fun configureVpn(connection: ServerConnection, address: String, save: suspend (String, String) -> Unit) {
+        val origin = origin(connection)
+        if (vpnAddress(connection) == null || (address.isNotEmpty() && !validBridge(address)))
+            throw SyncFailure("Enter the server’s private VPN IPv4 address.")
+        val fingerprint = pin(connection)
+        if (address.isNotEmpty()) {
+            val probe = newClient(pinnedTrust(fingerprint), InetSocketAddress(address, URI(origin).port))
+            try {
+                val health = send<Health>(probe, "$origin/health", null, null)
+                check(health.status == "ok" && health.protocolVersion == PROTOCOL_VERSION)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                throw SyncFailure("Couldn’t verify this VPN route. Check the VPN and bridge address.")
+            } finally {
+                probe.close()
+            }
+        }
+        save(fingerprint, address)
+        synchronized(this) {
+            if (address.isEmpty()) routes.remove(fingerprint) else routes[fingerprint] = address
+            clients.keys.filter { pin(it) == fingerprint }.forEach { clients.remove(it)?.close() }
+        }
+    }
 
     /** Checks [connection] and returns its origin without a trailing slash. */
     private fun origin(connection: ServerConnection): String {
@@ -73,17 +117,20 @@ class DesktopSyncTransport(
     private fun pin(connection: ServerConnection) =
         connection.certificatePin.replace(":", "").lowercase()
 
+    @Synchronized
     private fun client(connection: ServerConnection): Pair<String, HttpClient> {
         val origin = origin(connection)
         val pin = pin(connection)
         val client =
             clients.getOrPut(connection) {
-                newClient(if (pin.isEmpty()) null else pinnedTrust(pin))
+                val bridge = vpnAddress(connection)?.takeIf { it.isNotEmpty() }
+                newClient(if (pin.isEmpty()) null else pinnedTrust(pin),
+                    bridge?.let { InetSocketAddress(it, URI(origin).port) })
             }
         return origin to client
     }
 
-    private fun newClient(trust: X509TrustManager?): HttpClient =
+    private fun newClient(trust: X509TrustManager?, bridge: InetSocketAddress? = null): HttpClient =
         HttpClient(Java) {
             followRedirects = false
             install(HttpTimeout) {
@@ -94,6 +141,7 @@ class DesktopSyncTransport(
             // The ping lets this side notice a dead network (sleep, Wi-Fi drop) by itself.
             install(WebSockets) { pingIntervalMillis = pingMillis }
             engine {
+                if (bridge != null) proxy = Proxy(Proxy.Type.HTTP, bridge)
                 config {
                     sslParameters(
                         SSLParameters().apply { endpointIdentificationAlgorithm = "HTTPS" }
@@ -567,6 +615,7 @@ class DesktopSyncTransport(
         }
     }
 
+    @Synchronized
     override fun close() {
         clients.values.forEach { it.close() }
         clients.clear()

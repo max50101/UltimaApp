@@ -71,6 +71,11 @@ internal class DesktopSessionFactory : WorkspaceSessionFactory {
                 joinRandom = { size -> ByteArray(size).also(java.security.SecureRandom()::nextBytes) },
                 deviceCrypto = JdkDeviceCrypto(),
             )
+        val settings = UltimaDatabase(database).deviceSettingsQueries
+        val prefix = "server.vpn."
+        settings.all().executeAsList().filter { it.name.startsWith(prefix) }.forEach {
+            resources.transport.restoreVpn(it.name.removePrefix(prefix), it.value_)
+        }
         val discovery = LanServerDiscovery()
         val server =
             ServerPresenter(
@@ -87,6 +92,12 @@ internal class DesktopSessionFactory : WorkspaceSessionFactory {
                 discovery = discovery,
                 confirming = sync,
                 manageHost = LocalDockerServer()::manage,
+                vpnAddress = resources.transport::vpnAddress,
+                setVpnRoute = { connection, address ->
+                    resources.transport.configureVpn(connection, address) { pin, ip ->
+                        withContext(dispatcher) { settings.put(prefix + pin, ip) }
+                    }
+                },
             )
         val locked = queries.locked().executeAsOne() != 0L
         val applications = DesktopApplications.available()

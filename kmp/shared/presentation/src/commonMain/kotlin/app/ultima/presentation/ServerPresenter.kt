@@ -20,6 +20,8 @@ class ServerPresenter(
     private val discovery: ServerDiscovery? = null,
     /** Confirming device keys without relying on the server (ADR-042); without it nothing is confirmed. */
     private val confirming: KeyConfirming? = null,
+    private val vpnAddress: (ServerConnection) -> String? = { null },
+    private val setVpnRoute: (suspend (ServerConnection, String) -> Unit)? = null,
     private val manageHost: (suspend (ServerConnection, HostAction) -> Pair<LocalServer, String?>?)? = null,
     /** Milliseconds that only move forward: how long a number has been on screen (ADR-042). */
     private val monotonic: () -> Long = TimeSource.Monotonic.markNow().let { start -> { start.elapsedNow().inWholeMilliseconds } },
@@ -101,6 +103,7 @@ class ServerPresenter(
                 host = it.host.takeIf { _ -> !status.locked && status.account == it.status.account },
                 hostMessage = it.hostMessage.takeIf { _ -> !status.locked && status.account == it.status.account },
                 lastSyncLabel = label,
+                vpnAddress = status.account?.connection?.let(vpnAddress),
                 pausedLabels =
                     status.time?.pausedSessions.orEmpty().associate { row ->
                         row.id to formatTime(row.startedAt)
@@ -567,6 +570,12 @@ class ServerPresenter(
                 ServerIntent.TakeTimer -> sync.takeTimer()
                 is ServerIntent.ReviewTime -> sync.reviewTime(intent.id)
                 ServerIntent.RecoverSnapshot -> sync.rebootstrap()
+                is ServerIntent.SetVpnRoute -> {
+                    val connection = sync.status().account?.connection ?: return@protect
+                    val save = setVpnRoute ?: return@protect
+                    save(connection, intent.address.trim())
+                    if (!sync.status().connected && sync.status().autoConnect) sync.reconnect()
+                }
                 ServerIntent.SyncNow -> {
                     if (!sync.status().connected) sync.reconnect()
                     sync.synchronize()

@@ -119,6 +119,7 @@ actor TerminalStream {
         config.urlCache = nil
         config.httpCookieStorage = nil
         config.urlCredentialStorage = nil
+        try VPNRoute.apply(config, origin: account.origin, pin: account.pin)
         let session = URLSession(configuration: config, delegate: ServerTrust(account.pin), delegateQueue: nil)
         let task = session.webSocketTask(with: request)
         task.maximumMessageSize = 512 * 1024

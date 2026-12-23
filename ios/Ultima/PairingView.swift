@@ -13,6 +13,8 @@ struct PairingView: View {
     @State private var loaded = false
     @State private var message = ""
     @State private var confirmLogout = false
+    @State private var vpnDraft = ""
+    @State private var vpnActive = ""
     @State private var needsPublication = false
 
     var body: some View {
@@ -25,6 +27,21 @@ struct PairingView: View {
                         Text(account.identity.deviceId.wireID).font(.footnote.monospaced())
                         Button("Check identity") { check() }
                         Button("Sign out", role: .destructive) { confirmLogout = true }
+                    }
+                    if VPNRoute.supported(account.origin, pin: account.pin) {
+                        Section {
+                            TextField("Server VPN address", text: $vpnDraft)
+                                .keyboardType(.numbersAndPunctuation).autocorrectionDisabled()
+                            Button("Verify and use VPN") { setRoute(vpnDraft, account) }
+                                .disabled(vpnDraft.isEmpty)
+                            if !vpnActive.isEmpty {
+                                Button("Use direct connection") { setRoute("", account) }
+                            }
+                        } header: {
+                            Text(vpnActive.isEmpty ? "VPN route" : "VPN route · \(vpnActive)")
+                        } footer: {
+                            Text("Enter the private IP of the computer running the Ultima bridge. New connections keep the paired server certificate.")
+                        }
                     }
                 } else if let link {
                     Section("Review server before joining") {
@@ -114,11 +131,26 @@ struct PairingView: View {
         device = UUID()
         message = ""
         needsPublication = false
+        vpnDraft = ""
+        vpnActive = ""
+    }
+
+    private func setRoute(_ address: String, _ saved: Enrollment) {
+        perform {
+            try await client.setVPNRoute(address, for: saved)
+            vpnActive = address
+            vpnDraft = address
+            message = address.isEmpty ? "Using direct connections." : "VPN route verified. Reopen any active terminal to switch."
+        }
     }
 
     private func load() {
         perform {
             account = try await client.load()
+            if let account {
+                vpnActive = account.vpnAddress ?? ""
+                vpnDraft = vpnActive
+            }
             loaded = true
             if account != nil { message = "Saved enrollment. Check identity to refresh its status." }
         }

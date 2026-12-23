@@ -13,6 +13,30 @@ import org.flywaydb.core.Flyway
 
 /** The connection link of ADR-030 against the real server; the pairing endpoints are unchanged. */
 class PairingLinkFlowTest {
+    @Test
+    fun privateVpnRouteIsScopedToThePairedCertificateAndCanBeClearedOffline() = runBlocking<Unit> {
+        val pin = "ab".repeat(32)
+        val server = ServerConnection("https://192.168.1.2:8443", pin)
+        DesktopSyncTransport().use { transport ->
+            transport.restoreVpn(pin, "10.8.1.2")
+            assertEquals("10.8.1.2", transport.vpnAddress(server))
+            assertEquals("", transport.vpnAddress(server.copy(certificatePin = "cd".repeat(32))))
+            assertNull(transport.vpnAddress(server.copy(certificatePin = "")))
+            assertNull(transport.vpnAddress(server.copy(endpoint = "https://example.org")))
+            for (bad in listOf("127.0.0.1", "169.254.1.2", "8.8.8.8", "example.org", "10.8.1.2:8443", "10.0.0.256")) {
+                assertFailsWith<SyncFailure> {
+                    transport.configureVpn(server, bad) { _, _ -> fail("Invalid route was saved") }
+                }
+                assertEquals("10.8.1.2", transport.vpnAddress(server))
+            }
+            transport.configureVpn(server, "") { key, ip ->
+                assertEquals(pin, key)
+                assertEquals("", ip)
+            }
+            assertEquals("", transport.vpnAddress(server))
+        }
+    }
+
     private class Vault : CredentialStore {
         val values = mutableMapOf<String, String>()
 

@@ -1,0 +1,16 @@
+[Unit]
+Description=Ultima private VPN bridge
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+EnvironmentFile=%h/.config/ultima/vpn-bridge.conf
+ExecStart=/usr/bin/python3 -I %h/.local/lib/ultima/vpn-bridge.py --interface ${VPN_INTERFACE} --listen ${VPN_IP} --clients ${VPN_SUBNET} --server ${LAN_IP} --port ${HTTPS_PORT}
+Restart=always
+RestartSec=15
+NoNewPrivileges=yes
+UMask=0077
+LimitNOFILE=256
+
+[Install]
+WantedBy=default.target

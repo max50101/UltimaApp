@@ -44,6 +44,8 @@ data class ServerState(
     val hostMessage: String? = null,
     val hostBusy: Boolean = false,
     val refreshAvailable: Boolean = false,
+    /** null where unavailable, empty for the direct connection. */
+    val vpnAddress: String? = null,
 ) {
     val connectionLabel: String get() = when {
         status.locked || status.authorizationRequired -> "Authorization required"
@@ -83,6 +85,7 @@ data class JoinView(
 )
 
 sealed interface ServerIntent {
+    data class SetVpnRoute(val address: String) : ServerIntent
     data object PollServer : ServerIntent
     data object PollDevices : ServerIntent
     data class ManageHost(val action: HostAction) : ServerIntent

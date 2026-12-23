@@ -1,5 +1,6 @@
 import Foundation
 import Security
+import Network
 import CryptoKit
 
 enum PairingError: String, Error {
@@ -28,6 +29,8 @@ struct Enrollment: Codable {
     let agreement: Data
     var peer: PeerKeys?
     var additionalPeers: [PeerKeys]?
+    // The app and its Share extension read the same Keychain enrollment.
+    var vpnAddress: String?
 
     var peers: [PeerKeys] { [peer].compactMap { $0 } + (additionalPeers ?? []) }
 
@@ -115,6 +118,33 @@ final class ServerTrust: NSObject, URLSessionTaskDelegate {
     }
 }
 
+/// Only the connection path changes. The request URL, TLS host and pinned leaf stay paired.
+enum VPNRoute {
+    static func supported(_ origin: URL, pin: String) -> Bool {
+        Data(hex: pin) != nil && NumberPairing.endpoint(origin.absoluteString, discovered: true) != nil &&
+            origin.host.flatMap({ IPv4Address($0) }) != nil && origin.host?.hasPrefix("169.254.") == false
+    }
+
+    private static func saved(_ origin: URL, pin: String) throws -> String {
+        guard supported(origin, pin: pin), let account = try Enrollment.load(),
+              account.origin == origin, account.pin == pin else { return "" }
+        return account.vpnAddress ?? ""
+    }
+
+    static func apply(_ config: URLSessionConfiguration, origin: URL, pin: String,
+                      candidate: String? = nil) throws {
+        let address = try candidate ?? saved(origin, pin: pin)
+        guard !address.isEmpty else { return }
+        guard supported(origin, pin: pin), let ip = IPv4Address(address),
+              !address.hasPrefix("169.254."),
+              NumberPairing.endpoint("https://\(address):8443", discovered: true) != nil,
+              let value = origin.port, let number = UInt16(exactly: value),
+              let port = NWEndpoint.Port(rawValue: number) else { throw PairingError.transport }
+        let proxy = ProxyConfiguration(httpCONNECTProxy: .hostPort(host: .ipv4(ip), port: port), tlsOptions: nil)
+        config.proxyConfigurations = [proxy]
+    }
+}
+
 actor PairingClient {
     private var grant: Enrollment?
 
@@ -125,12 +155,13 @@ actor PairingClient {
         grant = nil
     }
 
-    private func session(pin: String) -> URLSession {
+    private func session(_ origin: URL, pin: String, candidate: String? = nil) throws -> URLSession {
         let configuration = URLSessionConfiguration.ephemeral
         configuration.urlCache = nil
         configuration.httpCookieStorage = nil
         configuration.urlCredentialStorage = nil
         configuration.timeoutIntervalForResource = 15
+        try VPNRoute.apply(configuration, origin: origin, pin: pin, candidate: candidate)
         return URLSession(configuration: configuration, delegate: ServerTrust(pin), delegateQueue: nil)
     }
 
@@ -140,7 +171,7 @@ actor PairingClient {
         if let verifiedRecipient, !account.peers.contains(where: { $0.deviceId == verifiedRecipient }) {
             throw TransferError.permission
         }
-        let session = session(pin: account.pin)
+        let session = try session(account.origin, pin: account.pin)
         let base = account.origin.appending(path: "v1/inbox/files")
         return InboxTransfer(device: device, close: { session.invalidateAndCancel() }) { path, query, body in
             var url = path.isEmpty ? base : base.appending(path: path)
@@ -165,8 +196,9 @@ actor PairingClient {
     }
 
     func request(_ origin: URL, pin: String, path: String, token: String? = nil,
-                         body: [String: String]? = nil, json: Data? = nil, query: [URLQueryItem] = []) async throws -> Data {
-        let session = session(pin: pin)
+                         body: [String: String]? = nil, json: Data? = nil, query: [URLQueryItem] = [],
+                         candidate: String? = nil) async throws -> Data {
+        let session = try session(origin, pin: pin, candidate: candidate)
         defer { session.invalidateAndCancel() }
         var url = origin.appending(path: path)
         if !query.isEmpty { url.append(queryItems: query) }
@@ -199,12 +231,23 @@ actor PairingClient {
                                    additional: Set(checked.peers.map(\.deviceId)))
     }
 
-    func checkServer(_ origin: URL, pin: String) async throws {
+    func setVPNRoute(_ address: String, for account: Enrollment) async throws {
+        guard VPNRoute.supported(account.origin, pin: account.pin) else { throw PairingError.identity }
+        if !address.isEmpty {
+            try await checkServer(account.origin, pin: account.pin, candidate: address)
+        }
+        guard var current = try load(), current.identity.deviceId == account.identity.deviceId,
+              current.origin == account.origin, current.pin == account.pin else { throw PairingError.identity }
+        current.vpnAddress = address.isEmpty ? nil : address
+        try current.save()
+    }
+
+    func checkServer(_ origin: URL, pin: String, candidate: String? = nil) async throws {
         struct Health: Decodable {
             let status: String
             let protocolVersion: Int
         }
-        let data = try await request(origin, pin: pin, path: "health")
+        let data = try await request(origin, pin: pin, path: "health", candidate: candidate)
         let health = try JSONDecoder().decode(Health.self, from: data)
         guard health.status == "ok", health.protocolVersion == 1 else { throw PairingError.transport }
     }

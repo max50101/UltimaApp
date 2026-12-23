@@ -3,6 +3,18 @@ import Network
 import XCTest
 
 final class PairingTests: XCTestCase {
+    func testVPNRouteRequiresPinnedServerAndPrivateBridge() throws {
+        let origin = try XCTUnwrap(URL(string: "https://192.168.0.100:8443"))
+        let pin = String(repeating: "a1", count: 32)
+        let config = URLSessionConfiguration.ephemeral
+        for address in ["example.org", "8.8.8.8", "127.0.0.1", "10.8.1.1:8080", "169.254.1.2"] {
+            XCTAssertThrowsError(try VPNRoute.apply(config, origin: origin, pin: pin, candidate: address))
+        }
+        XCTAssertThrowsError(try VPNRoute.apply(config, origin: origin, pin: "", candidate: "10.8.1.1"))
+        try VPNRoute.apply(config, origin: origin, pin: pin, candidate: "10.8.1.1")
+        XCTAssertEqual(config.proxyConfigurations.count, 1)
+    }
+
     func testAccountID() throws {
         XCTAssertEqual(NumberPairing.digits("012-345 678"), "012345678")
         XCTAssertNil(NumberPairing.digits("12345678"))
