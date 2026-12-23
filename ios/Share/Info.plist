@@ -24,6 +24,10 @@
 			<dict>
 				<key>NSExtensionActivationSupportsAttachmentsWithMaxCount</key>
 				<integer>1</integer>
+				<key>NSExtensionActivationSupportsText</key>
+				<true/>
+				<key>NSExtensionActivationSupportsWebURLWithMaxCount</key>
+				<integer>1</integer>
 				<key>NSExtensionActivationSupportsFileWithMaxCount</key>
 				<integer>1</integer>
 				<key>NSExtensionActivationSupportsImageWithMaxCount</key>
@@ -38,6 +42,6 @@
 		<string>$(PRODUCT_MODULE_NAME).ShareViewController</string>
 	</dict>
 	<key>NSLocalNetworkUsageDescription</key>
-	<string>Connect to your paired Ultima server to send a file.</string>
+	<string>Connect to your paired Ultima server to send text or a file.</string>
 </dict>
 </plist>

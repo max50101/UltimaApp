@@ -211,6 +211,10 @@ actor PairingClient {
         }
         let (data, response) = try await session.data(for: request)
         guard let http = response as? HTTPURLResponse else { throw PairingError.transport }
+        if path == "v1/inbox/text", json != nil {
+            if http.statusCode == 403 { throw MessageError.unavailable }
+            if http.statusCode == 429 { throw MessageError.quota }
+        }
         if (path == "v1/sync/push" || path == "v1/time/command") && [400, 409].contains(http.statusCode) {
             throw PairingError.rejected
         }

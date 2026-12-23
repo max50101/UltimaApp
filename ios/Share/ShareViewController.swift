@@ -30,7 +30,7 @@ private final class SharedFile: Sendable {
 final class ShareViewController: UIViewController {
     override func viewDidLoad() {
         super.viewDidLoad()
-        let content = ShareFileView(context: extensionContext)
+        let content = ShareInboxView(context: extensionContext)
         let host = UIHostingController(rootView: content)
         addChild(host)
         host.view.frame = view.bounds
@@ -40,9 +40,11 @@ final class ShareViewController: UIViewController {
     }
 }
 
-private struct ShareFileView: View {
+private struct ShareInboxView: View {
     let context: NSExtensionContext?
     @State private var file: SharedFile?
+    @State private var text: String?
+    @State private var draftID = UUID()
     @State private var directory: DeviceDirectory?
     @State private var recipient: UUID?
     @State private var message: String?
@@ -58,27 +60,33 @@ private struct ShareFileView: View {
     var body: some View {
         NavigationStack {
             Form {
-                if let file {
+                if file != nil || text != nil {
                     Section {
-                        Label(file.url.lastPathComponent, systemImage: "doc")
+                        if let file { Label(file.url.lastPathComponent, systemImage: "doc") }
+                        if let text { Text(verbatim: text).lineLimit(8) }
                         Picker("Send to", selection: $recipient) {
-                            Text("Choose computer").tag(UUID?.none)
+                            Text("Choose device").tag(UUID?.none)
                             ForEach(devices) { device in
                                 Text("\(device.name) · \(device.id.wireID.prefix(8))").tag(Optional(device.id))
                             }
                         }.disabled(sending != nil)
+                            .onChange(of: recipient) { draftID = UUID(); message = nil }
                     } footer: {
-                        Text("Up to 64 MiB. Your server can read Inbox files and stores them for up to 7 days.")
+                        Text(text == nil
+                             ? "Up to 64 MiB. Your server can read Inbox files and stores them for up to 7 days."
+                             : "Your server can read this text and stores it for up to 7 days.")
                     }
                 } else if message == nil {
-                    ProgressView("Preparing file…")
+                    ProgressView("Preparing to share…")
                 }
                 if let message { Text(message) }
                 if sending != nil {
-                    ProgressView(value: progress)
-                    Button("Cancel upload") { sending?.cancel() }
-                } else if let file, let directory, let destination = devices.first(where: { $0.id == recipient }) {
-                    Button("Send to \(destination.name)") { send(file, from: directory.local.id, to: destination.id) }
+                    if text != nil { ProgressView("Sending…") }
+                    else { ProgressView(value: progress) }
+                    Button("Cancel transfer") { sending?.cancel() }
+                } else if (text != nil || file != nil), let directory,
+                          let destination = devices.first(where: { $0.id == recipient }) {
+                    Button("Send to \(destination.name)") { send(from: directory.local.id, to: destination.id) }
                 }
             }
             .privacySensitive()
@@ -99,17 +107,37 @@ private struct ShareFileView: View {
     }
 
     private func prepare() async {
-        let providers = (context?.inputItems as? [NSExtensionItem])?.flatMap { $0.attachments ?? [] } ?? []
-        guard providers.count == 1, let provider = providers.first,
-              let type = provider.registeredContentTypes.first(where: { $0.conforms(to: .data) && !$0.conforms(to: .url) })
-        else { message = "Choose one file from Files or Photos."; return }
+        let items = context?.inputItems as? [NSExtensionItem] ?? []
+        let providers = items.flatMap { $0.attachments ?? [] }
+        let selection = items.count == 1 ? items.first?.attributedContentText?.string : nil
+        guard providers.count == 1 || (providers.isEmpty && selection != nil)
+        else { message = "Share one selection, link or file at a time."; return }
         do {
             let client = PairingClient()
             guard let account = try await client.load() else { message = "Pair a computer in Ultima first."; return }
             directory = try await client.devices(for: account)
             guard !devices.isEmpty else { message = "Verify a computer in Ultima first."; return }
             try Task.checkCancellation()
+            guard let provider = providers.first else {
+                guard let selection, InboxMessage.canSend(selection) else { message = MessageError.invalid.rawValue; return }
+                text = selection
+                return
+            }
+            let types = provider.registeredContentTypes
             let suggested = provider.suggestedName
+            let fileURL = types.contains { $0.conforms(to: .fileURL) }
+            let webURL = types.contains { $0.conforms(to: .url) }
+            let plainText = types.contains { $0.conforms(to: .plainText) }
+            let hasFileName = !(suggested.map { ($0 as NSString).pathExtension } ?? "").isEmpty
+            if !fileURL && (webURL || (plainText && !hasFileName)) {
+                let value = try await sharedText(provider, webURL: webURL)
+                try Task.checkCancellation()
+                guard InboxMessage.canSend(value) else { message = MessageError.invalid.rawValue; return }
+                text = value
+                return
+            }
+            guard let type = types.first(where: { $0.conforms(to: .data) && !$0.conforms(to: .url) })
+            else { message = "Choose text, a web link or a file from Files or Photos."; return }
             let staged: SharedFile = try await withCheckedThrowingContinuation { continuation in
                 providerProgress = provider.loadFileRepresentation(forTypeIdentifier: type.identifier) { url, error in
                     guard let url else { continuation.resume(throwing: error ?? TransferError.unavailable); return }
@@ -118,26 +146,59 @@ private struct ShareFileView: View {
             }
             try Task.checkCancellation()
             file = staged
-        } catch let error as TransferError { message = error.rawValue }
-        catch { message = "Couldn’t load the file or verify your devices. Check Ultima and try again." }
+        } catch let error as MessageError { message = error.rawValue }
+        catch let error as TransferError { message = error.rawValue }
+        catch { message = "Couldn’t load this item or verify your devices. Check Ultima and try again." }
     }
 
-    private func send(_ file: SharedFile, from local: UUID, to target: UUID) {
+    private func sharedText(_ provider: NSItemProvider, webURL: Bool) async throws -> String {
+        try await withCheckedThrowingContinuation { continuation in
+            if webURL {
+                providerProgress = provider.loadObject(ofClass: NSURL.self) { item, _ in
+                    guard let url = item as? URL, ["https", "http"].contains(url.scheme?.lowercased() ?? ""),
+                          url.host != nil else {
+                        continuation.resume(throwing: MessageError.invalid)
+                        return
+                    }
+                    continuation.resume(returning: url.absoluteString)
+                }
+            } else {
+                providerProgress = provider.loadObject(ofClass: NSString.self) { item, _ in
+                    guard let value = item as? String else {
+                        continuation.resume(throwing: MessageError.invalid)
+                        return
+                    }
+                    continuation.resume(returning: value)
+                }
+            }
+        }
+    }
+
+    private func send(from local: UUID, to target: UUID) {
         guard sending == nil else { return }
         message = nil
         progress = 0
         sending = Task {
             defer { sending = nil }
             do {
-                let client = try await PairingClient().inbox(for: local, verifiedRecipient: target)
-                try await client.upload(file.url, to: target) { progress = $0 }
-                self.file = nil
+                if let text {
+                    let client = try await PairingClient().messages(for: local, verifiedRecipient: target)
+                    _ = try await client.send(text, id: draftID, to: target)
+                    self.text = nil
+                } else if let file {
+                    let client = try await PairingClient().inbox(for: local, verifiedRecipient: target)
+                    try await client.upload(file.url, to: target) { progress = $0 }
+                    self.file = nil
+                } else { return }
                 context?.completeRequest(returningItems: nil)
+            } catch let error as MessageError {
+                message = error.rawValue
             } catch let error as TransferError {
                 message = error.rawValue
                 if error == .uncertain { self.file = nil }
             } catch {
-                message = Task.isCancelled ? "Upload cancelled." : "Couldn't send the file. Check your connection."
+                if text != nil { message = "Delivery unconfirmed. Retry here to avoid sending twice." }
+                else { message = Task.isCancelled ? "Upload cancelled." : "Couldn't send the file. Check your connection." }
             }
         }
     }

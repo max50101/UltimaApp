@@ -18,6 +18,11 @@ struct DesktopFiles: View {
             List {
                 Section {
                     NavigationLink {
+                        MessageInbox(directory: directory, computer: computer)
+                    } label: {
+                        Label("Messages with \(computer.name)", systemImage: "text.bubble")
+                    }
+                    NavigationLink {
                         FileInbox(directory: directory, computer: computer)
                     } label: {
                         Label("Transfers with \(computer.name)", systemImage: "tray.and.arrow.down")

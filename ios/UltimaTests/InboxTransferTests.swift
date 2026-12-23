@@ -149,6 +149,84 @@ final class InboxTransferTests: XCTestCase {
         XCTAssertEqual(InboxFile.maxBytes, 67108864)
     }
 
+    func testTextLimitUsesUTF8Bytes() {
+        let maximum = String(repeating: "я", count: 8192)
+        XCTAssertTrue(InboxMessage.canSend(maximum))
+        for value in ["", " \t\n", "a\0b", maximum + "x"] {
+            XCTAssertFalse(InboxMessage.canSend(value))
+        }
+    }
+
+    func testSendTextKeepsWhitespaceAndRetryIdentity() async throws {
+        let sender = UUID(), recipient = UUID(), id = UUID()
+        let text = "  Привет 👋\nhttps://example.org  "
+        let client = InboxMessages(device: sender) { path, query, body in
+            XCTAssertEqual(path, "")
+            XCTAssertTrue(query.isEmpty)
+            let fields = try JSONDecoder().decode([String: String].self, from: XCTUnwrap(body))
+            XCTAssertEqual(fields, ["id": id.wireID, "recipientDeviceId": recipient.wireID, "text": text])
+            return try JSONSerialization.data(withJSONObject: [
+                "id": id.wireID, "senderDeviceId": sender.wireID, "senderName": "iPhone",
+                "recipientDeviceId": recipient.wireID, "text": text, "createdAt": 1, "expiresAt": 2, "sequence": 3
+            ])
+        }
+        for _ in 0..<2 {
+            let item = try await client.send(text, id: id, to: recipient)
+            XCTAssertEqual(item.text, text)
+        }
+        do {
+            _ = try await client.send(text, id: id, to: sender)
+            XCTFail("Self delivery must be rejected")
+        } catch MessageError.invalid {}
+    }
+
+    func testDesktopTextPagesAndReceipt() async throws {
+        let phone = UUID(), computer = UUID(), first = UUID(), second = UUID()
+        let client = InboxMessages(device: phone) { path, query, body in
+            if path == "/received" {
+                let report = try JSONDecoder().decode([String: [String]].self, from: XCTUnwrap(body))
+                XCTAssertEqual(report, ["ids": [first.wireID, second.wireID]])
+                return Data()
+            }
+            XCTAssertNil(body)
+            XCTAssertEqual(query.first?.name, "cursor")
+            guard let cursor = query.first?.value, ["0", "7"].contains(cursor) else { throw MessageError.mismatch }
+            let more = cursor == "0"
+            let sequence = more ? 7 : 12
+            var item: [String: Any] = [
+                "id": (more ? first : second).wireID, "senderDeviceId": computer.wireID,
+                "senderName": "Desktop", "recipientDeviceId": phone.wireID, "text": more ? "Hello" : "",
+                "createdAt": 1, "expiresAt": 2, "sequence": sequence
+            ]
+            if !more { item["fileId"] = UUID().wireID }
+            return try JSONSerialization.data(withJSONObject: ["messages": [item], "cursor": sequence, "more": more])
+        }
+        let items = try await client.incoming(after: 0)
+        XCTAssertEqual(items.map(\.id), [first, second])
+        XCTAssertNotNil(items.last?.fileId)
+        try await client.acknowledge(items.map(\.id))
+    }
+
+    func testRejectsWrongRecipientAndStalledCursor() async throws {
+        let device = UUID()
+        for badRecipient in [true, false] {
+            let client = InboxMessages(device: device) { _, _, _ in
+                let item: [String: Any] = [
+                    "id": UUID().wireID, "senderDeviceId": UUID().wireID, "senderName": "Desktop",
+                    "recipientDeviceId": badRecipient ? UUID().wireID : device.wireID,
+                    "text": "Hi", "createdAt": 1, "expiresAt": 2, "sequence": 2
+                ]
+                return try JSONSerialization.data(withJSONObject: [
+                    "messages": [item], "cursor": badRecipient ? 2 : 1, "more": false
+                ])
+            }
+            do {
+                _ = try await client.incoming(after: 1)
+                XCTFail("Accepted invalid delivery")
+            } catch MessageError.mismatch {}
+        }
+    }
+
     func testInboxTab() {
         let app = XCUIApplication()
         app.launch()

@@ -103,6 +103,13 @@ struct FilesHome: View {
                     workspace.projectHost = nil
                     workspace.tab = .projects
                 } label: { Label("Project results", systemImage: "photo.stack") }
+            }
+            Section("Shared Inbox") {
+                NavigationLink {
+                    MessageInbox(directory: directory)
+                } label: {
+                    Label("Messages", systemImage: "text.bubble")
+                }.accessibilityIdentifier("inboxMessages")
                 NavigationLink {
                     FileInbox(directory: directory)
                 } label: {
