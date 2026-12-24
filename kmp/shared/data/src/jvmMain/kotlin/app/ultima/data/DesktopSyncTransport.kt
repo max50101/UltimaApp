@@ -24,6 +24,10 @@ import kotlinx.coroutines.channels.ReceiveChannel
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 
@@ -40,7 +44,12 @@ class DesktopSyncTransport(
         encodeDefaults = true
         ignoreUnknownKeys = true
     }
-    private val clients = mutableMapOf<ServerConnection, HttpClient>()
+    private val clients = mutableMapOf<Pair<ServerConnection, String>, HttpClient>()
+    private val selection = Mutex()
+    private class Route(val connection: ServerConnection, val bridge: String, val client: HttpClient,
+                        val measured: Long, val label: String)
+    @Volatile private var route: Route? = null
+    internal val routeLabel get() = route?.label.orEmpty()
     private val routes = mutableMapOf<String, String>()
 
     /** Only paired LAN origins can use a bridge. CONNECT preserves the TLS name and pin. */
@@ -80,7 +89,8 @@ class DesktopSyncTransport(
         save(fingerprint, address)
         synchronized(this) {
             if (address.isEmpty()) routes.remove(fingerprint) else routes[fingerprint] = address
-            clients.keys.filter { pin(it) == fingerprint }.forEach { clients.remove(it)?.close() }
+            route = null
+            clients.keys.filter { pin(it.first) == fingerprint }.forEach { clients.remove(it)?.close() }
         }
     }
 
@@ -118,16 +128,53 @@ class DesktopSyncTransport(
         connection.certificatePin.replace(":", "").lowercase()
 
     @Synchronized
-    private fun client(connection: ServerConnection): Pair<String, HttpClient> {
+    private fun endpoint(connection: ServerConnection, origin: String, address: String) =
+        clients.getOrPut(connection to address) {
+            val pin = pin(connection)
+            newClient(if (pin.isEmpty()) null else pinnedTrust(pin),
+                address.takeIf { it.isNotEmpty() }?.let { InetSocketAddress(it, URI(origin).port) })
+        }
+
+    // Only probe unauthenticated health. Never replay a mutation on another route.
+    private suspend fun client(connection: ServerConnection): Pair<String, HttpClient> {
         val origin = origin(connection)
-        val pin = pin(connection)
-        val client =
-            clients.getOrPut(connection) {
-                val bridge = vpnAddress(connection)?.takeIf { it.isNotEmpty() }
-                newClient(if (pin.isEmpty()) null else pinnedTrust(pin),
-                    bridge?.let { InetSocketAddress(it, URI(origin).port) })
+        val bridge = vpnAddress(connection).orEmpty()
+        if (bridge.isEmpty()) return origin to endpoint(connection, origin, "")
+        return selection.withLock {
+            route?.takeIf { it.connection == connection && it.bridge == bridge &&
+                System.nanoTime() - it.measured < 10_000_000_000L }?.let { return@withLock origin to it.client }
+            var start = 0L
+            val address = verifiedRoute(bridge) { candidate ->
+                val target = endpoint(connection, origin, candidate)
+                start = System.nanoTime()
+                val health = send<Health>(target, "$origin/health", null, null)
+                health.status == "ok" && health.protocolVersion == PROTOCOL_VERSION
             }
-        return origin to client
+            if (bridge != vpnAddress(connection)) throw SyncFailure("Network settings changed.")
+            if (address == null) {
+                route = null
+                throw SyncFailure("Server unavailable over LAN and VPN. Check the network and server certificate.")
+            }
+            val end = System.nanoTime()
+            val label = if (address.isEmpty()) "LAN" else "VPN"
+            val target = endpoint(connection, origin, address)
+            route = Route(connection, bridge, target, end, "$label · ${(end - start) / 1_000_000} ms")
+            origin to target
+        }
+    }
+
+    internal suspend fun verifiedRoute(bridge: String, healthy: suspend (String) -> Boolean): String? {
+        for (address in listOf("", bridge)) {
+            try {
+                val timeout = if (address.isEmpty()) 1200L else 3500L
+                if (withTimeoutOrNull(timeout) { healthy(address) } == true) return address
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                // Reachability and certificate failures permit only another pinned probe.
+            }
+        }
+        return null
     }
 
     private fun newClient(trust: X509TrustManager?, bridge: InetSocketAddress? = null): HttpClient =
@@ -202,7 +249,12 @@ class DesktopSyncTransport(
         body: String? = null,
     ): T {
         val (origin, client) = client(c)
-        return send(client, origin + path, token, body)
+        try {
+            return send(client, origin + path, token, body)
+        } catch (failure: java.io.IOException) {
+            if (route?.client === client) route = null
+            throw failure
+        }
     }
 
     private suspend inline fun <reified T> send(
@@ -568,6 +620,19 @@ class DesktopSyncTransport(
                     // Video never holds terminal frames up: when nobody takes it fast enough the
                     // frame is dropped, and the viewer, unable to decode on, asks for a key frame.
                     val video = Channel<ByteArray>(VIDEO_FRAMES)
+                    val monitor = launch {
+                        while (true) {
+                            delay(12_000)
+                            val next = try {
+                                this@DesktopSyncTransport.client(connection).second
+                            } catch (_: SyncFailure) {
+                                // A transient probe failure should not tear down a working socket.
+                                continue
+                            }
+                            if (next !== client)
+                                throw java.io.IOException("Server route changed")
+                        }
+                    }
                     val reader = launch {
                         try {
                             for (frame in socket.incoming)
@@ -595,6 +660,7 @@ class DesktopSyncTransport(
                         }
                     )
                     reader.cancel()
+                    monitor.cancel()
                 }
             }
         } catch (cancelled: CancellationException) {
@@ -617,6 +683,7 @@ class DesktopSyncTransport(
 
     @Synchronized
     override fun close() {
+        route = null
         clients.values.forEach { it.close() }
         clients.clear()
     }

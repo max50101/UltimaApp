@@ -20,6 +20,7 @@ class SqlFeatureVisibility(driver: SqlDriver, private val dispatcher: CoroutineD
             if (hidden && name == "TERMINALS") {
                 q.transaction {
                     q.hide(name)
+                    database.deviceSettingsQueries.put(SqlTerminalSettings.BOOT_GRANT, "")
                     database.deviceSettingsQueries.put(SqlDeviceScreenSettings.STARTS, "false")
                     database.deviceSettingsQueries.put(SqlDeviceScreenSettings.APPS, "{}")
                 }

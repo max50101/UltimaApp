@@ -239,13 +239,43 @@ data class TerminalSharingStatus(
     val startUnavailable: Boolean = false,
     val filePeers: Set<String> = emptySet(),
     val folders: List<SharedFolder> = emptyList(),
+    val routeLabel: String = "",
 )
+
+enum class ComputerCommand(val label: String) {
+    STATUS("Refresh"), RESTART_APP("Restart Ultima"), RESTART_SERVER("Restart server"),
+    REBOOT("Restart computer"), POWER_OFF("Shut down")
+}
+
+class ComputerReport private constructor(
+    val token: String,
+    val metrics: List<String>,
+    val actions: List<ComputerCommand>,
+) {
+    companion object {
+        fun parse(wire: String): ComputerReport? {
+            val fields = wire.split('|')
+            if (fields.size != 12 || fields.first() == ProjectRequest.ROOT ||
+                !Regex("[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}").matches(fields.first())) return null
+            val metrics = fields.subList(1, 11)
+            if (metrics.take(5).any { (it.toLongOrNull() ?: -1) < 0 } || metrics[1].toLong() > 100 ||
+                metrics.drop(5).any { !Regex("[a-z-]{1,30}").matches(it) }) return null
+            val actions = fields.last().split(',')
+            return ComputerReport(fields.first(), metrics, ComputerCommand.entries.filter {
+                it != ComputerCommand.STATUS && it.name in actions
+            })
+        }
+    }
+}
 
 /**
  * View-only sharing of local sessions with chosen paired devices through the server (ADR-026).
  * Output leaves this device only while at least one viewer is watching.
  */
 interface TerminalSharing {
+    suspend fun computer(deviceId: String, password: String, command: ComputerCommand, token: String): String =
+        throw SyncFailure("Computer status unavailable.")
+
     suspend fun shareFolder(folder: SharedFolder) { throw SyncFailure("Files unavailable.") }
     suspend fun stopFolder(id: String? = null) {}
     suspend fun results(source: String, scope: String, query: String): String = error("Results unavailable")

@@ -21,6 +21,21 @@ import org.flywaydb.core.Flyway
 
 /** Source side against the real relay; a second paired device plays the viewer on a raw stream. */
 class TerminalSharingTest {
+    @Test
+    fun computerRequestsUseExplicitCommandsAndSingleUseTokenShape() {
+        val token = UUID.randomUUID().toString()
+        val password = "test\nphrase"
+        val payload = SessionEdit(token, null, computer = ComputerCommand.REBOOT).encode(password)
+        val decoded = assertNotNull(SessionEdit.decode(payload))
+        assertEquals(ComputerCommand.REBOOT, decoded.first.computer)
+        assertEquals(password, decoded.second)
+        assertNull(SessionEdit.decode(payload.replace(token, ProjectRequest.ROOT)))
+        assertNull(SessionEdit.decode(payload.replace("REBOOT", "STATUS")))
+        assertNull(SessionEdit.decode(payload.replace("REBOOT", "reboot -f")))
+        assertNull(ComputerReport.parse("$token|1|120|1|2|3|ok|ok|ok|ok|ok|REBOOT"))
+        assertEquals(emptyList(), ComputerReport.parse("$token|1|0|1|2|3|ok|ok|ok|ok|stale|none")?.actions)
+    }
+
     private class Alerts : DesktopNotifications {
         val names = java.util.concurrent.CopyOnWriteArrayList<String>()
         override suspend fun availability() = NotificationAvailability(true, "")
@@ -245,9 +260,12 @@ class TerminalSharingTest {
 
     private class Client(transport: SyncTransport) : AutoCloseable {
         val driver = openDesktopDatabase(Files.createTempDirectory("ultima-terminal-").resolve("ultima.db"))
-        val sync =
+        private val vault = Vault()
+        val sync = newSync(transport)
+
+        fun newSync(transport: SyncTransport) =
             SqlServerSync(
-                driver, Dispatchers.IO.limitedParallelism(1), transport, Vault(), System::currentTimeMillis,
+                driver, Dispatchers.IO.limitedParallelism(1), transport, vault, System::currentTimeMillis,
                 deviceCrypto = JdkDeviceCrypto(),
             )
 
@@ -714,7 +732,17 @@ class TerminalSharingTest {
                         }
                         val access = RemoteStartAccess(first.driver, Dispatchers.IO, Vault(), "test")
                         val audit = Log()
-                        val sender = DesktopTerminalSharing(host, first.sync, line, audit, startAccess = access)
+                        // Simulate a fresh terminal-only process, before any inbox worker has run.
+                        app.ultima.data.db.UltimaDatabase(first.driver).inboxQueries.clearDevices(source.accountId)
+                        val boot = first.newSync(line)
+                        assertTrue(boot.reconnectForTerminals())
+                        assertEquals(laptop.deviceId, boot.pairedDevices().single().id)
+                        val requests = mutableListOf<ComputerCommand>()
+                        val sender = DesktopTerminalSharing(host, boot, line, audit, startAccess = access,
+                            hostControl = { _, command ->
+                                requests.add(command)
+                                "1|5|100|1000|100|ok|ok|ok|ok|ok|RESTART_SERVER"
+                            })
                         val viewer = DesktopTerminalSharing(Host(), second.sync, transport)
                         val jobs = listOf(launch { sender.run() }, launch { viewer.run() })
                         try {
@@ -760,6 +788,16 @@ class TerminalSharingTest {
                             val page = viewer.projects(source.deviceId, "", ProjectRequest(ProjectOp.LIST))
                             assertEquals(listOf(project), page.rows)
                             assertEquals(1, launches.get())
+                            delay(5_200)
+                            val status = viewer.computer(source.deviceId, "", ComputerCommand.STATUS, ProjectRequest.ROOT)
+                            val report = assertNotNull(ComputerReport.parse(status))
+                            assertEquals(listOf(ComputerCommand.RESTART_SERVER), report.actions)
+                            assertFailsWith<SyncFailure> { viewer.computer(source.deviceId, "", ComputerCommand.RESTART_SERVER, report.token) }
+                            delay(5_200)
+                            assertEquals("scheduled", viewer.computer(source.deviceId, secret, ComputerCommand.RESTART_SERVER, report.token))
+                            delay(5_200)
+                            assertFailsWith<SyncFailure> { viewer.computer(source.deviceId, secret, ComputerCommand.RESTART_SERVER, report.token) }
+                            assertEquals(listOf(ComputerCommand.STATUS, ComputerCommand.RESTART_SERVER), requests)
                             delay(5_200)
                             val opened = viewer.startProject(source.deviceId, "", ProjectRequest(ProjectOp.SHELL, project.id))
                             assertEquals(sessionId, opened.id)

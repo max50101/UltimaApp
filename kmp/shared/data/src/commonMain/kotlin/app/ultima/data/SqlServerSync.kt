@@ -18,6 +18,8 @@ import kotlinx.coroutines.withContext
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.*
 
+internal fun accountStoreKey(endpoint: String, account: String, device: String) = "$endpoint|$account|$device"
+
 /**
  * Network calls never run within SQLite transactions. One gate serializes connection lifecycle and
  * retries.
@@ -119,7 +121,7 @@ class SqlServerSync(
         }
 
     private fun key(account: LinkedAccount) =
-        "${account.connection.endpoint}|${account.accountId}|${account.deviceId}"
+        accountStoreKey(account.connection.endpoint, account.accountId, account.deviceId)
 
     /**
      * Gives the server's directory this device's public keys (ADR-042): new ones when the server
@@ -291,6 +293,15 @@ class SqlServerSync(
     }
 
     override suspend fun reconnect() = gate.withLock { restoreLogin() }
+
+    /** A terminal-only host needs current recipients without processing pending inbox messages. */
+    suspend fun reconnectForTerminals(): Boolean = gate.withLock {
+        restoreLogin()
+        if (token == null) return@withLock false
+        val (account, credential) = connected()
+        inbox.refreshDevices(account, credential)
+        true
+    }
 
     private suspend fun restoreLogin() {
         retryLogin = false
@@ -468,6 +479,7 @@ class SqlServerSync(
             }
         }
         db {
+            database.deviceSettingsQueries.put(SqlTerminalSettings.BOOT_GRANT, "")
             q.setAutoConnect(if (sessionOnly) 0 else 1)
             database.recoveryQueries.lockWorkspace(0)
         }
@@ -485,6 +497,7 @@ class SqlServerSync(
 
     override suspend fun disconnect() = gate.withLock {
         val account = db {
+            database.deviceSettingsQueries.put(SqlTerminalSettings.BOOT_GRANT, "")
             q.setAutoConnect(0)
             binding()
         }
@@ -640,6 +653,7 @@ class SqlServerSync(
     override suspend fun logout() = gate.withLock {
         db {
             database.recoveryQueries.lockWorkspace(1)
+            database.deviceSettingsQueries.put(SqlTerminalSettings.BOOT_GRANT, "")
             q.setAutoConnect(0)
         }
         val account = db { binding() }

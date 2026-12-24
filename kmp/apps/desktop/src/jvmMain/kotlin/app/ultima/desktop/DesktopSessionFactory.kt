@@ -10,13 +10,13 @@ import kotlinx.coroutines.*
 
 internal class WorkspaceAlreadyOpen : IllegalStateException("Workspace is already open")
 
-/** The only desktop class that constructs database, transport, native adapters and presenters. */
+/** Composes the graphical workspace, including native adapters and presenters. */
 internal class DesktopSessionFactory : WorkspaceSessionFactory {
     override suspend fun open(directory: Path): WorkspaceSession {
         var resources: DesktopResources? = null
         try {
             return withContext(Dispatchers.IO) {
-                val opened = DesktopResources.open(directory)
+                val opened = openAfterBootTerminal(directory)
                 resources = opened
                 createSession(opened)
             }
@@ -72,10 +72,7 @@ internal class DesktopSessionFactory : WorkspaceSessionFactory {
                 deviceCrypto = JdkDeviceCrypto(),
             )
         val settings = UltimaDatabase(database).deviceSettingsQueries
-        val prefix = "server.vpn."
-        settings.all().executeAsList().filter { it.name.startsWith(prefix) }.forEach {
-            resources.transport.restoreVpn(it.name.removePrefix(prefix), it.value_)
-        }
+        resources.restoreRoutes()
         val discovery = LanServerDiscovery()
         val server =
             ServerPresenter(
@@ -95,7 +92,7 @@ internal class DesktopSessionFactory : WorkspaceSessionFactory {
                 vpnAddress = resources.transport::vpnAddress,
                 setVpnRoute = { connection, address ->
                     resources.transport.configureVpn(connection, address) { pin, ip ->
-                        withContext(dispatcher) { settings.put(prefix + pin, ip) }
+                        withContext(dispatcher) { settings.put(DesktopResources.VPN_PREFIX + pin, ip) }
                     }
                 },
             )
@@ -119,6 +116,7 @@ internal class DesktopSessionFactory : WorkspaceSessionFactory {
                 listOf(screenSharing),
                 emulatorHost = screenHost,
                 connections = connections,
+                hostControl = LinuxHost::command,
                 startAccess = RemoteStartAccess(database, dispatcher, credentials, resources.directory.toString()),
             )
         commands.files = TerminalFiles(transfers, terminalSharing::fileRecipient)

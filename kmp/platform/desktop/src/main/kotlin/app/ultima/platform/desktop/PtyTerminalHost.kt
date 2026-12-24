@@ -210,7 +210,7 @@ class PtyTerminalHost(
                     // The launcher may suppress its own colours. The interactive PTY and
                     // remote viewer both support indexed and full RGB escape sequences.
                     .setEnvironment(
-                        (System.getenv() - "NO_COLOR" - "ULTIMA_OUTPUT_DIR" - "ULTIMA_SESSION_ID") +
+                        (System.getenv() - "CREDENTIALS_DIRECTORY" - "NO_COLOR" - "ULTIMA_OUTPUT_DIR" - "ULTIMA_SESSION_ID") +
                             mapOf("PATH" to path) +
                             (if (output == null) emptyMap() else mapOf("ULTIMA_OUTPUT_DIR" to output.toString())) +
                             // Advertise the graphics dialect while keeping standard xterm key bindings.

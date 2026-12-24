@@ -215,7 +215,9 @@ internal fun TerminalSidebar(
                     }
                 }
             }
+            if (state.sharing.routeLabel.isNotEmpty()) Text(state.sharing.routeLabel, color = ShellMuted)
             state.sharing.starters.forEach { target ->
+                if (target.password) key(target.deviceId) { ComputerStatus(target, state, onIntent) }
                 TextButton(onClick = { start(target) }, enabled = !state.busy && state.sharing.relay == RelayState.ONLINE) {
                     Text("New terminal on ${target.name.take(30)}")
                 }
@@ -235,6 +237,70 @@ internal fun TerminalSidebar(
             }
         }
     }
+}
+
+@Composable
+private fun ComputerStatus(target: RemoteStarter, state: TerminalsState, send: (TerminalsIntent) -> Unit) {
+    var request by remember { mutableStateOf<Long?>(null) }
+    var password by remember { mutableStateOf("") }
+    var pending by remember { mutableStateOf<ComputerCommand?>(null) }
+    val result = state.computer?.takeIf { it.request == request }
+    val report = result?.report
+    val enabled = !state.busy && state.sharing.relay == RelayState.ONLINE
+    fun submit(command: ComputerCommand) {
+        val id = kotlin.random.Random.nextLong()
+        request = id
+        send(TerminalsIntent.Computer(id, target.deviceId, password, command, report?.token
+            ?.takeUnless { command == ComputerCommand.STATUS } ?: ProjectRequest.ROOT))
+        password = ""
+        pending = null
+    }
+    fun close() { request = null; password = ""; pending = null }
+    TextButton(onClick = {
+        if (target.needsPassword) request = kotlin.random.Random.nextLong() else submit(ComputerCommand.STATUS)
+    }, enabled = enabled) { Text("Computer status · ${target.name.take(28)}") }
+    if (request == null) return
+    val action = pending
+    val prompt = action != null || target.needsPassword
+    AlertDialog(
+        onDismissRequest = ::close,
+        title = { Text(action?.let { "${it.label} on ${target.name}?" } ?: target.name) },
+        text = {
+            Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                if (action != null) {
+                    Text("This may interrupt sessions and lose unsaved work. Enter the Remote Start password again to confirm.")
+                } else if (report != null) {
+                    val m = report.metrics
+                    val minutes = m[0].toLong() / 60
+                    Text("Up ${minutes / 60}h ${minutes % 60}m  ·  CPU ${m[1]}%")
+                    Text("RAM ${m[2]} / ${m[3]} MiB  ·  ${m[4].toLong() / 1024} GiB free")
+                    HorizontalDivider()
+                    listOf("Server", "PostgreSQL", "Amnezia", "VPN bridge", "Watchdog", "Terminal host").forEachIndexed { index, name ->
+                        Row {
+                            Text(name, Modifier.weight(1f))
+                            Text(m.getOrNull(index + 5) ?: "connected", color = MaterialTheme.colorScheme.primary)
+                        }
+                    }
+                    if (report.actions.isNotEmpty()) HorizontalDivider()
+                    report.actions.forEach { item ->
+                        TextButton({ pending = item }, enabled = enabled) { Text(item.label + "…") }
+                    }
+                } else if (result != null) Text("Command scheduled. The computer may disconnect.")
+                if (state.busy) LinearProgressIndicator()
+                else state.error?.let { Text(it, color = MaterialTheme.colorScheme.error) }
+                if (prompt) OutlinedTextField(password, { if (it.length <= 256) password = it },
+                    label = { Text("Remote Start password") }, singleLine = true,
+                    visualTransformation = androidx.compose.ui.text.input.PasswordVisualTransformation())
+            }
+        },
+        confirmButton = {
+            TextButton({ submit(action ?: ComputerCommand.STATUS) },
+                enabled = enabled && (!prompt || password.isNotBlank()) && (action == null || report != null)) {
+                Text(action?.label ?: if (report == null) "Check status" else "Refresh")
+            }
+        },
+        dismissButton = { TextButton(::close) { Text(if (action == null) "Done" else "Cancel") } },
+    )
 }
 
 @Composable

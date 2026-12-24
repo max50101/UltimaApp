@@ -23,8 +23,12 @@ class SqlTerminalSettings(driver: SqlDriver, private val dispatcher: CoroutineDi
         stored[START_FAILURES]?.let { it.toIntOrNull()?.takeIf { n -> n in 0..LIMIT } ?: LIMIT } ?: 0
 
     internal suspend fun disarm() = withContext(dispatcher) {
+        q.transaction { disableStarts() }
+    }
+
+    private fun disableStarts() {
         q.put(START_NEW, "false")
-        Unit
+        q.put(BOOT_GRANT, "")
     }
 
     internal suspend fun failedStarts(): Int =
@@ -34,7 +38,7 @@ class SqlTerminalSettings(driver: SqlDriver, private val dispatcher: CoroutineDi
         withContext(dispatcher) {
             q.transaction {
                 q.put(START_FAILURES, count.toString())
-                if (count >= LIMIT) q.put(START_NEW, "false")
+                if (count >= LIMIT) disableStarts()
             }
         }
 
@@ -47,7 +51,7 @@ class SqlTerminalSettings(driver: SqlDriver, private val dispatcher: CoroutineDi
             val start = requested && stored[SHARE_NEW] == "true" && stored[TYPE_NEW] == "true" &&
                 password != null && startsAllowed(stored)
             // A hidden feature or invalid policy cannot silently re-arm on a later restart.
-            if (requested && !start) q.put(START_NEW, "false")
+            if (requested && !start) q.transaction { disableStarts() }
             TerminalPreferences(
                 detached = stored[DETACHED] == "true",
                 shareNew = stored[SHARE_NEW] == "true",
@@ -71,6 +75,7 @@ class SqlTerminalSettings(driver: SqlDriver, private val dispatcher: CoroutineDi
                     startsAllowed(q.all().executeAsList().associate { it.name to it.value_ })
                 q.put(START_NEW, start.toString())
                 q.put(START_PASSWORD, preferences.startPassword.toString())
+                if (!start || !preferences.startPassword) q.put(BOOT_GRANT, "")
             }
         }
 
@@ -97,6 +102,7 @@ class SqlTerminalSettings(driver: SqlDriver, private val dispatcher: CoroutineDi
 
     internal companion object {
         private const val PROJECT_PINS = "terminal.project_pins"
+        const val BOOT_GRANT = "terminal.boot_grant"
         const val LIMIT = 5
         private const val START_FAILURES = "terminal.start_failures"
         private const val START_NEW = "terminal.start_new"

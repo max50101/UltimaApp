@@ -78,6 +78,92 @@ class TerminalSettingsTest {
     }
 
     @Test
+    fun bootGrantIsReadOnlyScopedAndRevokedByPasswordChangeLockoutAndDisconnect() = runBlocking {
+        val path = Files.createTempDirectory("ultima-boot-").resolve("ultima.db")
+        val workspace = path.parent.toString()
+        val io = Dispatchers.Unconfined
+        val vault = Vault()
+        val endpoint = "https://example.test"
+        val key = accountStoreKey(endpoint, "account", "device")
+        vault.write(key, "a".repeat(64))
+        vault.write(DeviceKeys.signingEntry(key), "b".repeat(64))
+        vault.write(DeviceKeys.agreementEntry(key), "c".repeat(64))
+        vault.write("unrelated", "d".repeat(64))
+        lateinit var sealed: ByteArray
+        openDesktopDatabase(path).use { driver ->
+            val db = UltimaDatabase(driver)
+            db.syncQueries.bindAccount(endpoint, "f".repeat(64), "account", "Test", "device", "PC")
+            val settings = SqlTerminalSettings(driver, io)
+            val grant = BootTerminalGrant(driver, io, workspace)
+            assertFailsWith<IllegalStateException> { grant.enroll(vault) { fail() } }
+            RemoteStartAccess(driver, io, vault, workspace).configure(guarded, "first", true)
+            settings.save(guarded)
+            vault.available = false
+            assertFailsWith<IllegalStateException> { grant.enroll(vault) { fail() } }
+            vault.available = true
+            grant.enroll(vault) { sealed = it.copyOf() }
+            assertTrue(db.deviceSettingsQueries.all().executeAsList().none { it.value_ in vault.records.values })
+        }
+        openDesktopDatabase(path).use { driver ->
+            val grant = BootTerminalGrant(driver, io, workspace)
+            val db = UltimaDatabase(driver)
+            val settings = SqlTerminalSettings(driver, io)
+            suspend fun restore() = grant.open(sealed.copyOf())
+            suspend fun enroll() = grant.enroll(vault) { sealed = it.copyOf() }
+            assertNull(grant.open(sealed + 0.toByte()))
+            assertNull(grant.open(sealed.copyOf(12)))
+            assertNull(BootTerminalGrant(driver, io, "elsewhere").open(sealed.copyOf()))
+            db.recoveryQueries.lockWorkspace(1)
+            assertNull(restore())
+            db.recoveryQueries.lockWorkspace(0)
+            db.syncQueries.setAutoConnect(0)
+            assertNull(restore())
+            db.syncQueries.setAutoConnect(1)
+            val store = assertNotNull(restore())
+            assertEquals(vault.read(key), store.read(key))
+            assertNull(store.read("unrelated"))
+            assertFalse(store.write(key, "x"))
+            assertFalse(store.remove(key))
+            val old = sealed.copyOf()
+            enroll()
+            assertNull(grant.open(old))
+            val boot = RemoteStartAccess(driver, io, assertNotNull(restore()), workspace)
+            boot.configure(settings.load(), null)
+            assertTrue(boot.verify("first"))
+            repeat(5) { assertFalse(boot.verify("wrong")) }
+            assertTrue(boot.locked)
+            val gui = RemoteStartAccess(driver, io, vault, workspace)
+            gui.configure(guarded, null, true)
+            settings.save(guarded)
+            assertNull(restore())
+            enroll()
+            gui.configure(guarded, "replacement", true)
+            settings.save(guarded)
+            assertNull(restore())
+            enroll()
+            settings.save(guarded.copy(startPassword = false))
+            assertNull(restore())
+            settings.save(guarded)
+            assertNull(restore())
+            enroll()
+            settings.save(guarded.copy(startNew = false))
+            settings.save(guarded)
+            assertNull(restore())
+            enroll()
+            val visibility = SqlFeatureVisibility(driver, io)
+            visibility.setHidden("TERMINALS", true)
+            visibility.showAll()
+            assertNull(restore())
+            enroll()
+            DesktopSyncTransport().use { transport ->
+                SqlServerSync(driver, io, transport, vault, System::currentTimeMillis).disconnect()
+            }
+            db.syncQueries.setAutoConnect(1)
+            assertNull(restore())
+        }
+    }
+
+    @Test
     fun temporaryKeyringMissDoesNotDisarmOrBypassPasswordChecks() = runBlocking {
         val path = Files.createTempDirectory("ultima-start-").resolve("ultima.db")
         val store = Vault()

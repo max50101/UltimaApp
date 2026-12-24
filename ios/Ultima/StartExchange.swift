@@ -327,7 +327,22 @@ struct ProjectResults {
     }
 }
 
+enum ComputerCommand: String, CaseIterable {
+    case status = "STATUS", app = "RESTART_APP", server = "RESTART_SERVER", reboot = "REBOOT", powerOff = "POWER_OFF"
+
+    var title: String {
+        switch self {
+        case .status: "Refresh"
+        case .app: "Restart Ultima"
+        case .server: "Restart server"
+        case .reboot: "Restart computer"
+        case .powerOff: "Shut down"
+        }
+    }
+}
+
 enum StartAction: Equatable {
+    case computer(ComputerCommand, String)
     case project(ProjectQuery)
     case terminal
     case manage(SharedTerminal, title: String?, epoch: UUID)
@@ -346,7 +361,7 @@ enum StartAction: Equatable {
     var purpose: String {
         switch self {
         case .terminal: return "start"
-        case .manage, .project: return "manage"
+        case .manage, .project, .computer: return "manage"
         default: return "avd"
         }
     }
@@ -356,6 +371,10 @@ enum StartAction: Equatable {
     func request(password: String = "") throws -> String {
         guard password.utf16.count <= 256, !emulator || password.isEmpty else { throw StartError.invalid }
         switch self {
+        case .computer(let command, let token):
+            guard !password.isEmpty, UUID(uuidString: token)?.wireID == token,
+                  (command == .status) == (token == ProjectQuery.root) else { throw StartError.invalid }
+            return "computer\n\(token)\n\(command.rawValue)\n\(password)"
         case .terminal: return password
         case .project(let query): return try query.encode(password: password)
         case .manage(let terminal, let title, _):
@@ -385,6 +404,20 @@ enum StartAction: Equatable {
             case "busy": throw StartError.busy
             case "not_allowed": throw StartError.denied
             default:
+                if case .computer(let command, _) = self {
+                    guard value.hasPrefix("computer/") else { throw StartError.unavailable }
+                    let fields = String(value.dropFirst(9)).components(separatedBy: "|")
+                    if command != .status {
+                        guard fields == ["scheduled"] else { throw StartError.invalid }
+                    } else {
+                        guard fields.count == 12, UUID(uuidString: fields[0])?.wireID == fields[0],
+                              fields[0] != ProjectQuery.root,
+                              fields[1...5].allSatisfy({ UInt64($0) != nil }),
+                              fields[6...10].allSatisfy({ $0.wholeMatch(of: /[a-z-]{1,30}/) != nil })
+                        else { throw StartError.invalid }
+                    }
+                    return fields
+                }
                 if case .project(let query) = self, !query.launch {
                     guard value.hasPrefix("page/") else { throw StartError.invalid }
                     let lines = String(value.dropFirst(5)).components(separatedBy: "\n")
@@ -404,7 +437,7 @@ enum StartAction: Equatable {
         default: break
         }
         switch self {
-        case .terminal, .manage, .project: throw StartError.invalid
+        case .terminal, .manage, .project, .computer: throw StartError.invalid
         case .list:
             guard value.hasPrefix("ok/"), value.utf16.count <= 1453 else { throw StartError.invalid }
             let names = value.dropFirst(3).split(separator: "\n").map(String.init)

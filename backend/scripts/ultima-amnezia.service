@@ -1,0 +1,11 @@
+[Unit]
+Description=Start the selected AmneziaVPN client after a watchdog recovery
+Requisite=graphical-session.target
+After=graphical-session.target
+PartOf=graphical-session.target
+
+[Service]
+Type=exec
+EnvironmentFile=%h/.config/ultima/vpn-watchdog.conf
+ExecStart=/usr/bin/python3 -I %h/.local/lib/ultima/vpn-watchdog.py --launch
+UMask=0077

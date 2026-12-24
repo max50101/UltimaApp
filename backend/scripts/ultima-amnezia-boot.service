@@ -1,0 +1,11 @@
+[Unit]
+Description=AmneziaVPN on a private display until desktop login
+
+[Service]
+Type=exec
+EnvironmentFile=%h/.config/ultima/vpn-watchdog.conf
+Environment=PATH=/usr/bin:/bin:%h/.local/lib/ultima/xvfb
+Environment=QT_QUICK_BACKEND=software
+UnsetEnvironment=DISPLAY WAYLAND_DISPLAY XAUTHORITY
+ExecStart=/usr/bin/env xvfb-run -a -s "-screen 0 1024x768x24 -nolisten tcp" /usr/bin/python3 -I %h/.local/lib/ultima/vpn-watchdog.py --boot
+UMask=0077

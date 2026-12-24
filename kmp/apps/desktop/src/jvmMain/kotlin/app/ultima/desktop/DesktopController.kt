@@ -121,8 +121,11 @@ internal class DesktopController(
     }
 
     private suspend fun serve(session: WorkspaceSession): WorkspaceAction = coroutineScope {
-        active = ActiveWorkspace(session, this)
-        launch { session.run { mutableState.update { it.copy(locked = false) } } }
+        // A locked X11 desktop can stall Compose's event loop. Keep the relay and the
+        // session's intent handlers serialized off that loop, under the same parent job.
+        val workers = this + Dispatchers.Default.limitedParallelism(1)
+        active = ActiveWorkspace(session, workers)
+        workers.launch { session.run { mutableState.update { it.copy(locked = false) } } }
         try {
             actions.receive().also { receivedAction = it }
         } finally {

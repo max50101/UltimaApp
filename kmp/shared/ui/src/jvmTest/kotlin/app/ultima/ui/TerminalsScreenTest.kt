@@ -15,6 +15,31 @@ import kotlin.test.*
 
 @OptIn(ExperimentalTestApi::class)
 class TerminalsScreenTest {
+    @org.junit.Test(timeout = 30000)
+    fun computerControlNeedsNewPasswordAndExplicitConfirmation() = runDesktopComposeUiTest(width = 820, height = 750) {
+        val events = mutableListOf<TerminalsIntent>()
+        val source = RemoteStarter("host", "Office", password = true, remembered = true)
+        var state by mutableStateOf(TerminalsState(sharing = TerminalSharingStatus(
+            relay = RelayState.ONLINE, starters = listOf(source), routeLabel = "LAN · 7 ms")))
+        setContent { TerminalTheme { TerminalSidebar(state, events::add, {}, {}, {}) } }
+        onNodeWithText("LAN · 7 ms").assertExists()
+        onNodeWithText("Computer status · Office").performClick()
+        val request = assertIs<TerminalsIntent.Computer>(events.single())
+        assertEquals(ComputerCommand.STATUS, request.command)
+        val token = "12345678-0000-0000-0000-123456789abc"
+        state = state.copy(computer = ComputerResult(request.request, ComputerReport.parse(
+            "$token|3600|2|10|20|4000|ok|ok|ok|ok|ok|RESTART_APP")))
+        onNodeWithText("Shut down…").assertDoesNotExist()
+        onNodeWithText("Restart Ultima…").performClick()
+        onNodeWithText("Restart Ultima").assertIsNotEnabled()
+        assertEquals(1, events.size)
+        onNode(hasSetTextAction()).performTextInput("test phrase")
+        onNodeWithText("Restart Ultima").performClick()
+        val confirmed = assertIs<TerminalsIntent.Computer>(events.last())
+        assertEquals(ComputerCommand.RESTART_APP, confirmed.command)
+        assertEquals(token, confirmed.token)
+    }
+
     private val app = ProjectRow("10000000-0000-0000-0000-000000000001", "UltimaApp", "main")
     private val music = ProjectRow("10000000-0000-0000-0000-000000000002", "AiMusic", "feature/player")
     private fun library(): TerminalsState {

@@ -2,6 +2,7 @@ import Foundation
 import CryptoKit
 
 enum ViewerEvent {
+    case route(String)
     case latency(RelayLatency)
     case sessions([SharedTerminal], TerminalStartGrant?)
     case directory([SharedTerminal], [SharedApp], TerminalStartGrant?)
@@ -119,7 +120,9 @@ actor TerminalStream {
         config.urlCache = nil
         config.httpCookieStorage = nil
         config.urlCredentialStorage = nil
-        try VPNRoute.apply(config, origin: account.origin, pin: account.pin)
+        let address = try await client.route(account.origin, pin: account.pin)
+        try VPNRoute.apply(config, origin: account.origin, pin: account.pin, candidate: address)
+        try await update(.route(address.isEmpty ? (VPNRoute.supported(account.origin, pin: account.pin) ? "LAN" : "Direct") : "VPN"))
         let session = URLSession(configuration: config, delegate: ServerTrust(account.pin), delegateQueue: nil)
         let task = session.webSocketTask(with: request)
         task.maximumMessageSize = 512 * 1024
@@ -141,6 +144,14 @@ actor TerminalStream {
                     try await self.monitor(account, peer: peer, selected: selected != nil)
                 }
                 jobs.addTask { try await self.measureLatency(update) }
+                jobs.addTask { [client] in
+                    while true {
+                        try await Task.sleep(for: .seconds(12))
+                        // Keep a responsive socket during isolated health probe failures.
+                        let next = try? await client.route(account.origin, pin: account.pin)
+                        if let next, next != address { throw StreamError.timeout }
+                    }
+                }
                 defer {
                     task.cancel(with: .goingAway, reason: nil)
                     jobs.cancelAll()
@@ -270,7 +281,7 @@ actor TerminalStream {
             return
         }
         switch action {
-        case .terminal, .list, .project: guard channel == nil else { throw StartError.denied }
+        case .terminal, .list, .project, .computer: guard channel == nil else { throw StartError.denied }
         case .manage(let terminal, _, let epoch):
             guard channel?.inputEpoch == epoch, channel?.source.streamID == terminal.sessionId,
                   terminal.sourceDeviceId == starter?.peer.deviceId.wireID else { throw StartError.denied }

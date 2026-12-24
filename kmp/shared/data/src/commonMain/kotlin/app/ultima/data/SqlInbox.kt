@@ -97,6 +97,17 @@ internal class SqlInbox(
         q.cancel(account.accountId, id)
     }
 
+    suspend fun refreshDevices(account: LinkedAccount, token: String) {
+        val devices =
+            transport.devices(account.connection, token).filter {
+                !it.revoked && it.id != account.deviceId
+            }
+        db {
+            q.clearDevices(account.accountId)
+            devices.forEach { q.device(account.accountId, it.id, it.name) }
+        }
+    }
+
     suspend fun synchronize(
         account: LinkedAccount,
         token: String,
@@ -109,14 +120,7 @@ internal class SqlInbox(
                 q.cursor(account.accountId, account.deviceId).executeAsOneOrNull() ?: 0L
             }
             val initialPage = transport.pullInboxText(account.connection, token, initialCursor)
-            val devices =
-                transport.devices(account.connection, token).filter {
-                    !it.revoked && it.id != account.deviceId
-                }
-            db {
-                q.clearDevices(account.accountId)
-                devices.forEach { q.device(account.accountId, it.id, it.name) }
-            }
+            refreshDevices(account, token)
             for (row in db { q.pending(account.accountId).executeAsList() }) {
                 val request = SendInboxText(row.id, row.recipient_id, row.body, row.file_id)
                 try {

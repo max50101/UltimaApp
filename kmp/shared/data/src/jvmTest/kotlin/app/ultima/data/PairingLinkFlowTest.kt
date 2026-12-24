@@ -14,6 +14,24 @@ import org.flywaydb.core.Flyway
 /** The connection link of ADR-030 against the real server; the pairing endpoints are unchanged. */
 class PairingLinkFlowTest {
     @Test
+    fun automaticRoutePrefersVerifiedLanAndHonorsCancellation() = runBlocking<Unit> {
+        DesktopSyncTransport().use { transport ->
+            val bridge = "10.8.1.2"
+            val probes = mutableListOf<String>()
+            assertEquals("", transport.verifiedRoute(bridge) { probes.add(it) })
+            assertEquals(listOf(""), probes)
+            assertEquals(bridge, transport.verifiedRoute(bridge) {
+                if (it.isEmpty()) throw java.security.cert.CertificateException()
+                it == bridge
+            })
+            assertNull(transport.verifiedRoute(bridge) { false })
+            assertFailsWith<kotlinx.coroutines.CancellationException> {
+                transport.verifiedRoute(bridge) { throw kotlinx.coroutines.CancellationException() }
+            }
+        }
+    }
+
+    @Test
     fun privateVpnRouteIsScopedToThePairedCertificateAndCanBeClearedOffline() = runBlocking<Unit> {
         val pin = "ab".repeat(32)
         val server = ServerConnection("https://192.168.1.2:8443", pin)

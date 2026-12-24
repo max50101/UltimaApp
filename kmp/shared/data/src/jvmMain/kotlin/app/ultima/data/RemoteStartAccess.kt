@@ -16,6 +16,9 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 
+internal fun remoteStartEntry(workspace: String) =
+    "ultima-start-v1-" + Hex.encode(MessageDigest.getInstance("SHA-256").digest(workspace.encodeToByteArray()))
+
 /** Local authorization for creating a shell. Only the OS credential store holds the verifier. */
 class RemoteStartAccess(
     driver: SqlDriver,
@@ -25,7 +28,7 @@ class RemoteStartAccess(
 ) {
     private val settings = SqlTerminalSettings(driver, dispatcher)
     private val gate = Mutex()
-    private val entry = "ultima-start-v1-" + Hex.encode(MessageDigest.getInstance("SHA-256").digest(workspace.encodeToByteArray()))
+    private val entry = remoteStartEntry(workspace)
 
     @Volatile var enabled = false
         private set

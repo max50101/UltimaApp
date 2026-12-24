@@ -101,16 +101,16 @@ fun ServerScreen(state: ServerState, onIntent: (ServerIntent) -> Unit) {
                         var editing by remember(linked?.connection, active) { mutableStateOf(false) }
                         if (!editing) {
                             TextButton({ editing = true }) {
-                                Text(if (active.isEmpty()) "Set up VPN route" else "VPN route · $active")
+                                Text(if (active.isEmpty()) "Set up VPN route" else "Auto · LAN or VPN ($active)")
                             }
                         } else {
                             OutlinedTextField(draft, { if (it.length <= 15) draft = it },
                                 label = { Text("Server VPN address") }, singleLine = true,
                                 modifier = Modifier.fillMaxWidth().testTag("server-vpn-address"))
-                            ScreenNote("Use the private IP of the computer running the Ultima bridge. New connections keep the paired server certificate.")
+                            ScreenNote("Use the private IP of the computer running the Ultima bridge. Ultima tries LAN first, then VPN, using the paired certificate for both.")
                             FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                                 AppButton({ onIntent(ServerIntent.SetVpnRoute(draft)) },
-                                    enabled = !state.busy && draft.isNotBlank()) { Text("Verify and use VPN") }
+                                    enabled = !state.busy && draft.isNotBlank()) { Text("Verify and enable auto-switching") }
                                 if (active.isNotEmpty()) TextButton({ onIntent(ServerIntent.SetVpnRoute("")) },
                                     enabled = !state.busy) { Text("Use direct connection") }
                                 TextButton({ draft = active; editing = false }) { Text("Cancel") }

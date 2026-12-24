@@ -15,6 +15,8 @@ import javax.imageio.ImageIO
 import app.ultima.presentation.*
 import java.nio.file.Files
 import java.nio.file.Path
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 import kotlin.test.*
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -287,6 +289,7 @@ class DesktopControllerTest {
         override val terminalState = MutableStateFlow(TerminalsState())
         val started = CompletableDeferred<Unit>()
         val intentStarted = CompletableDeferred<Unit>()
+        val fileHandled = CompletableDeferred<Unit>()
         val closed = CompletableDeferred<Unit>()
         private val name
             get() = directory.fileName.toString()
@@ -335,6 +338,7 @@ class DesktopControllerTest {
 
         override suspend fun handleFiles(intent: FileIntent) {
             events += "$name:file"
+            fileHandled.complete(Unit)
         }
 
         override suspend fun logout() {
@@ -345,6 +349,32 @@ class DesktopControllerTest {
             events += "$name:close"
             closed.complete(Unit)
         }
+    }
+
+    @Test
+    fun remoteWorkContinuesWhenTheDesktopStopsDispatchingEvents() = runBlocking {
+        val base = Session(Path.of("locked-desktop"), mutableListOf())
+        val packet = CompletableDeferred<Unit>()
+        val received = CountDownLatch(1)
+        val session = object : WorkspaceSession by base {
+            override suspend fun run(onUnlocked: () -> Unit) {
+                base.started.complete(Unit)
+                packet.await()
+                received.countDown()
+                awaitCancellation()
+            }
+        }
+        val controller = DesktopController(Selection(base.directory), WorkspaceSessionFactory { session })
+        val job = launch { controller.run() }
+        try {
+            withTimeout(5_000) { base.started.await() }
+            packet.complete(Unit)
+            // Block only the controller's event loop, as when a window server stops responding.
+            assertTrue(received.await(2, TimeUnit.SECONDS), "Remote work waited for the UI thread")
+        } finally {
+            job.cancelAndJoin()
+        }
+        assertTrue(base.closed.isCompleted)
     }
 
     @Test
@@ -375,15 +405,13 @@ class DesktopControllerTest {
                 assertTrue(events.indexOf("first:close") < events.indexOf("second:open"))
                 assertEquals(listOf(second.directory), selection.selected)
                 controller.sendFiles(first.directory, FileIntent.Refresh)
-                yield()
-                assertFalse("second:file" in events)
                 controller.sendFiles(second.directory, FileIntent.Refresh)
-                yield()
-                assertTrue("second:file" in events)
+                second.fileHandled.await()
             } finally {
                 job.cancelAndJoin()
             }
             assertTrue(second.closed.isCompleted)
+            assertEquals(1, events.count { it == "second:file" })
         }
     }
 
@@ -483,6 +511,26 @@ class DesktopControllerTest {
             assertTrue(session.closed.isCompleted)
             assertNotNull(controller.state.value.error)
             Unit
+        }
+    }
+
+    @Test
+    fun graphicalLoginWaitsForTheBootHostToReleaseItsLock() = runBlocking {
+        val directory = Files.createTempDirectory("ultima-handoff-")
+        try {
+            val boot = DesktopResources.open(directory)
+            val desktop = async(start = CoroutineStart.UNDISPATCHED) {
+                openAfterBootTerminal(directory, marker = directory)
+            }
+            try {
+                assertFalse(desktop.isCompleted)
+                assertFailsWith<WorkspaceAlreadyOpen> { openAfterBootTerminal(directory, marker = null) }
+            } finally {
+                boot.close()
+            }
+            withTimeout(3_000) { desktop.await() }.close()
+        } finally {
+            directory.toFile().deleteRecursively()
         }
     }
 

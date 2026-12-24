@@ -1,0 +1,10 @@
+[Unit]
+Description=Check Ultima VPN health and recover the client when enabled
+
+[Service]
+Type=oneshot
+EnvironmentFile=%h/.config/ultima/vpn-bridge.conf
+EnvironmentFile=%h/.config/ultima/vpn-watchdog.conf
+ExecStart=/usr/bin/python3 -I %h/.local/lib/ultima/vpn-watchdog.py
+TimeoutStartSec=40s
+UMask=0077

@@ -51,6 +51,8 @@ struct LiveTerminals: View {
     @State private var layout = ViewerLayout()
     @State private var resumeControl = false
     @State private var latency: RelayLatency?
+    @State private var route = "Relay"
+    @State private var computerStatus = false
     @State private var retryNumber = 0
     private var fullScreen: Bool {
         layout.fullScreen && phase == .active && (screen != nil || player != nil)
@@ -290,7 +292,7 @@ struct LiveTerminals: View {
                     ToolbarItem(placement: .principal) {
                         VStack(spacing: 0) {
                             Text(heading).font(.headline).lineLimit(1)
-                            Text("Relay · \(latency.milliseconds) ms · \(latency.quality)")
+                            Text("\(route) · \(latency.milliseconds) ms · \(latency.quality)")
                                 .font(.caption2.monospacedDigit()).foregroundStyle(.secondary)
                                 .lineLimit(1).minimumScaleFactor(0.75)
                         }
@@ -531,6 +533,7 @@ struct LiveTerminals: View {
     }
 
     private func resetStart() {
+        computerStatus = false
         gitReports = [:]
         chatPage = .init()
         browsingFiles = false
@@ -728,7 +731,7 @@ struct LiveTerminals: View {
                 let names = try await stream.perform(action, grant: grant)
                 guard !Task.isCancelled, grant == emulatorGrant else { return }
                 switch action {
-                case .terminal, .manage, .project: return
+                case .terminal, .manage, .project, .computer: return
                 case .list: devices = names
                 case .start(let name, _):
                     emulatorMessage = "\(name) is ready. Open it in Shared apps when the computer shares it."
@@ -807,6 +810,18 @@ struct LiveTerminals: View {
                     .disabled(operation != nil)
                 }
                 if let starter {
+                    if starter.password, let stream {
+                        Button { computerStatus = true } label: {
+                            Label("Computer status", systemImage: "gauge.with.dots.needle.67percent")
+                        }
+                        .disabled(operation != nil || startTask != nil)
+                        .sheet(isPresented: $computerStatus) {
+                            ComputerPanel(name: computer?.name ?? "Computer", needsPassword: needsPassword) { action, secret in
+                                try await performStart(action, stream: stream, grant: starter, entered: secret)
+                            }
+                            .id(starter.id)
+                        }
+                    }
                     if startTask != nil {
                         ProgressView("Starting terminal…")
                     } else {
@@ -900,6 +915,8 @@ struct LiveTerminals: View {
                 try await current.run(computerID: computer?.id, selected: selected) { event in
                     guard generation == attempt, stream === current, !Task.isCancelled else { return }
                     switch event {
+                    case .route(let label):
+                        route = label
                     case .latency(let sample):
                         latency = sample
                     case .emulators(let grant, let target):
@@ -1341,5 +1358,92 @@ private final class VideoPlayerView: UIView {
             picture = size
         }
         renderer.enqueue(sample)
+    }
+}
+
+
+private struct ComputerPanel: View {
+    let name: String
+    let needsPassword: Bool
+    let send: @MainActor (StartAction, String) async throws -> [String]
+    @Environment(\.dismiss) private var dismiss
+    @State private var password = ""
+    @State private var report: [String] = []
+    @State private var pending: ComputerCommand?
+    @State private var operation: Task<Void, Never>?
+    @State private var message = ""
+    @State private var lastRequest: ContinuousClock.Instant?
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section(name) {
+                    if report.count == 12 {
+                        let minutes = (UInt64(report[1]) ?? 0) / 60
+                        LabeledContent("Uptime", value: "\(minutes / 60)h \(minutes % 60)m")
+                        LabeledContent("CPU", value: "\(report[2])%")
+                        LabeledContent("RAM", value: "\(report[3]) / \(report[4]) MiB")
+                        LabeledContent("Free space", value: "\((UInt64(report[5]) ?? 0) / 1024) GiB")
+                        LabeledContent("Server", value: report[6])
+                        LabeledContent("PostgreSQL", value: report[7])
+                        LabeledContent("Amnezia", value: report[8])
+                        LabeledContent("VPN bridge", value: report[9])
+                        LabeledContent("Watchdog", value: report[10])
+                        LabeledContent("Terminal host", value: "Connected")
+                    }
+                    if needsPassword { SecureField("Remote Start password", text: $password) }
+                    if operation != nil { ProgressView() }
+                    else {
+                        Button(report.isEmpty ? "Check status" : "Refresh") { request(.status) }
+                            .disabled(needsPassword && password.isEmpty)
+                    }
+                    if !message.isEmpty { Text(message).font(.footnote) }
+                }
+                if report.count == 12 {
+                    ForEach(ComputerCommand.allCases, id: \.rawValue) { command in
+                        if command != .status && report[11].components(separatedBy: ",").contains(command.rawValue) {
+                            Button(command.title, role: .destructive) { password = ""; pending = command }
+                                .disabled(operation != nil)
+                        }
+                    }
+                }
+            }
+            .navigationTitle("Computer status")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar { Button("Done") { dismiss() } }
+            .alert("\(pending?.title ?? "Confirm") on \(name)?", isPresented: Binding(
+                get: { pending != nil }, set: { if !$0 { pending = nil } }), presenting: pending) { command in
+                    SecureField("Remote Start password", text: $password)
+                    Button(command.title, role: .destructive) { request(command) }.disabled(password.isEmpty)
+                    Button("Cancel", role: .cancel) { password = "" }
+                } message: { _ in
+                    Text("This may interrupt sessions and lose unsaved work. Enter the password again to confirm.")
+                }
+            .onAppear { if !needsPassword && report.isEmpty { request(.status) } }
+            .onDisappear { operation?.cancel(); password = "" }
+        }
+    }
+
+    private func request(_ command: ComputerCommand) {
+        guard operation == nil, command == .status || (!password.isEmpty && report.count == 12) else { return }
+        let token = command == .status ? ProjectQuery.root : report[0]
+        message = ""
+        operation = Task { @MainActor [password] in
+            defer { operation = nil }
+            do {
+                if let lastRequest { try await Task.sleep(until: lastRequest + .milliseconds(5100), clock: .continuous) }
+                try Task.checkCancellation()
+                let result = try await send(.computer(command, token), password)
+                lastRequest = .now
+                report = command == .status ? result : []
+                if command != .status { message = "Command scheduled. The computer may disconnect." }
+            } catch StartError.denied {
+                message = "Check your Remote Start password and permissions."
+            } catch {
+                report = []
+                message = "No confirmation. Check host settings and refresh before trying again."
+            }
+        }
+        password = ""
     }
 }

@@ -2,8 +2,11 @@
 """Linux-only, fixed-destination HTTP CONNECT bridge for a pinned Ultima LAN server."""
 import argparse
 import asyncio
+import errno
 import ipaddress
 import socket
+
+CHECK_INTERVAL = 2
 
 
 def local_address(interface, address):
@@ -51,19 +54,26 @@ async def bridge(reader, writer, args):
 async def serve(args):
     interface = args.interface.encode()
     address = str(args.listen)
-    active = set()
+    active = {}
+    closing = False
 
     async def accept(reader, writer):
+        if closing or len(active) >= 64:
+            writer.transport.abort()
+            return
+        active[writer] = asyncio.current_task()
         try:
-            if len(active) >= 64:
-                return
-            active.add(writer)
             await bridge(reader, writer, args)
         except (OSError, EOFError, asyncio.LimitOverrunError):
             pass
         finally:
-            active.discard(writer)
             writer.close()
+            try:
+                await writer.wait_closed()
+            except OSError:
+                pass
+            finally:
+                active.pop(writer, None)
 
     index = local_address(interface, address)
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
@@ -71,10 +81,32 @@ async def serve(args):
         sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         sock.bind((address, args.port))
         async with await asyncio.start_server(accept, sock=sock, limit=8192) as server:
-            while True:
-                await asyncio.sleep(5)
-                if local_address(interface, address) != index:
-                    return
+            try:
+                while True:
+                    await asyncio.sleep(CHECK_INTERVAL)
+                    if local_address(interface, address) != index:
+                        return
+            finally:
+                # Python 3.12 waits for every accepted transport on server exit.
+                # A tunnel on a removed interface may never drain its pending writes.
+                closing = True
+                server.close()
+                tasks = list(active.values())
+                for writer, task in active.items():
+                    writer.transport.abort()
+                    task.cancel()
+                await asyncio.gather(*tasks, return_exceptions=True)
+
+
+async def run(args):
+    while True:
+        try:
+            await serve(args)
+        except OSError as error:
+            # The VPN may recreate the same address with a different interface index.
+            if error.errno not in (errno.ENODEV, errno.ENXIO, errno.EADDRNOTAVAIL):
+                raise
+            await asyncio.sleep(CHECK_INTERVAL)
 
 
 def options():
@@ -97,6 +129,6 @@ def options():
 if __name__ == "__main__":
     config = options()
     try:
-        asyncio.run(serve(config))
+        asyncio.run(run(config))
     except OSError as error:
         raise SystemExit(f"VPN bridge unavailable: {error}")

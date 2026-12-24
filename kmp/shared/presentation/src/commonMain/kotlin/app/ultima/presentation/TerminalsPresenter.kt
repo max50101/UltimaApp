@@ -1,5 +1,7 @@
 package app.ultima.presentation
 
+import app.ultima.domain.ComputerCommand
+import app.ultima.domain.ComputerReport
 import app.ultima.domain.ProjectRequest
 import app.ultima.domain.ProjectRow
 import app.ultima.domain.ProjectOp
@@ -145,6 +147,8 @@ data class EmulatorPaneState(
 /** The pane's key of an emulator on another device; a local emulator id never begins like this. */
 fun remoteKey(screen: RemoteScreen) = "remote:${screen.sourceDeviceId}:${screen.id}"
 
+class ComputerResult(val request: Long, val report: ComputerReport?)
+
 data class TerminalsState(
     val sessions: List<TerminalSession> = emptyList(),
     val selected: String? = null,
@@ -181,6 +185,7 @@ data class TerminalsState(
     val chats: Map<Pair<String?, String>, ProjectPage> = emptyMap(),
     val localSessionProjects: Map<String, ProjectRow> = emptyMap(),
     val remoteSessionProjects: Map<Pair<String, String>, ProjectRow> = emptyMap(),
+    val computer: ComputerResult? = null,
 ) {
     val canStart
         get() = sessions.size < TERMINAL_SESSION_LIMIT
@@ -223,6 +228,8 @@ sealed interface TerminalsIntent {
     // Regular classes so credentials do not enter a generated toString or UI state.
     class StartPassword(val password: String?) : TerminalsIntent
 
+    class Computer(val request: Long, val deviceId: String, val password: String, val command: ComputerCommand,
+                   val token: String = ProjectRequest.ROOT) : TerminalsIntent
     class StartRemote(val deviceId: String, val password: String = "") : TerminalsIntent
 
     /** Lets the devices a terminal is shared with type into it, or stops them at once. */
@@ -1192,6 +1199,20 @@ class TerminalsPresenter(
                     TerminalsIntent.CloseProjects -> mutable.update { it.copy(projectsOpen = false, projectResults = null, chats = emptyMap(), gitReports = emptyMap(), projectSessions = emptyMap()) }
                     is TerminalsIntent.Project -> project(intent)
                     TerminalsIntent.DisconnectAll -> disconnectAll()
+                    is TerminalsIntent.Computer -> {
+                        mutable.update { it.copy(computer = null) }
+                        awaitRemoteRequest()
+                        val relay = sharing ?: throw SyncFailure("Connect to a server first.")
+                        val reply = relay.computer(intent.deviceId, intent.password, intent.command, intent.token)
+                        lastRemoteRequest = kotlin.time.TimeSource.Monotonic.markNow()
+                        val report = if (intent.command == ComputerCommand.STATUS) {
+                            ComputerReport.parse(reply) ?: throw SyncFailure("Invalid computer status.")
+                        } else {
+                            if (reply != "scheduled") throw SyncFailure("Command was not confirmed.")
+                            null
+                        }
+                        mutable.update { it.copy(computer = ComputerResult(intent.request, report)) }
+                    }
                     is TerminalsIntent.StartRemote -> {
                         awaitRemoteRequest()
                         val relay = sharing ?: throw SyncFailure("Connect to a server to start a remote terminal.")

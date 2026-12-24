@@ -46,6 +46,7 @@ class DesktopTerminalSharing(
     private val startAccess: RemoteStartAccess? = null,
     private val emulatorHost: DeviceScreenHost? = null,
     private val connections: SqlConnectionLog? = null,
+    private val hostControl: (suspend (ServerConnection, ComputerCommand) -> String?)? = null,
     private val retryMillis: (attempt: Int) -> Long = { attempt ->
         // 1, 2, 5, then 10 s, with a little jitter so several devices do not reconnect in step.
         listOf(1000L, 2000L, 5000L).getOrElse(attempt) { 10_000L }.let { it + Random.nextLong(it / 5) }
@@ -157,6 +158,8 @@ class DesktopTerminalSharing(
     @Volatile private var outbound: Line? = null
     private var streamIdentity: StreamIdentity? = null
     private val startGate = Mutex()
+    private class Approval(val identity: StreamIdentity, val at: Long, val report: ComputerReport)
+    private val approvals = mutableMapOf<String, Approval>() // guarded by startGate
     // A settings change cancels pending authorization before waiting for a slow key store.
     @Volatile private var startPolicy: Any? = null
     private var startUnavailable = false
@@ -329,6 +332,7 @@ class DesktopTerminalSharing(
                 startUnavailable = startUnavailable,
                 filePeers = if (resultChannel == null) emptySet() else streamIdentity?.peers?.keys.orEmpty().toSet(),
                 folders = folders.values.toList(),
+                routeLabel = (transport as? DesktopSyncTransport)?.routeLabel.orEmpty(),
             )
     }
 
@@ -343,6 +347,7 @@ class DesktopTerminalSharing(
         startPolicy = null
         startGate.withLock {
             try {
+                approvals.clear()
                 access.configure(preferences, password, reenable)
                 if (access.enabled) startPolicy = Any()
             } finally {
@@ -355,6 +360,11 @@ class DesktopTerminalSharing(
                 }
             }
         }
+    }
+
+    override suspend fun computer(deviceId: String, password: String, command: ComputerCommand, token: String): String {
+        if (command != ComputerCommand.STATUS && password.isBlank()) throw SyncFailure("Enter the Remote Start password.")
+        return startRequest(deviceId, password, SessionEdit(token, null, computer = command))
     }
 
     private suspend fun startRequest(deviceId: String, entered: String, edit: SessionEdit? = null): String {
@@ -522,7 +532,7 @@ class DesktopTerminalSharing(
         return ProjectPage(rows, chats.more || count < chats.rows.size)
     }
 
-    private suspend fun receiveStart(channel: SecureStarts, frame: StartExchange, identity: StreamIdentity) {
+    private suspend fun receiveStart(channel: SecureStarts, frame: StartExchange, identity: StreamIdentity, connection: ServerConnection) {
         val access = startAccess ?: return
         startGate.withLock {
             val policy = startPolicy ?: return
@@ -537,6 +547,24 @@ class DesktopTerminalSharing(
                     fun current() = startPolicy === policy && System.nanoTime() - created in 0L..SecureStarts.START_WINDOW_NANOS
                     if (!access.verify(password)) "not_allowed"
                     else if (edit == null) startHere(viewer, identity, ::current)
+                    else if (edit.computer != null) {
+                        val command = edit.computer
+                        val grant = approvals.remove(viewer)
+                        val permitted = command == ComputerCommand.STATUS || (grant != null &&
+                            grant.identity === identity && at - grant.at in 0..60_000_000_000L &&
+                            grant.report.token == edit.id && command in grant.report.actions)
+                        if (!permitted || !access.passwordRequired || !gate.withLock {
+                                current() && identity.active() && streamIdentity === identity &&
+                                    viewer in identity.peers && devices.any { it.id == viewer && !it.revoked }
+                            }) return@receiveTerminal "computer_unavailable"
+                        val result = hostControl?.invoke(connection, command) ?: return@receiveTerminal "computer_unavailable"
+                        if (command == ComputerCommand.STATUS) {
+                            val wire = "${java.util.UUID.randomUUID()}|$result"
+                            val report = ComputerReport.parse(wire) ?: return@receiveTerminal "computer_unavailable"
+                            approvals[viewer] = Approval(identity, at, report)
+                            "computer/$wire"
+                        } else "computer/scheduled"
+                    }
                     else if (edit.project != null) {
                         val project = edit.project
                         suspend fun visible(session: String) = gate.withLock {
@@ -661,6 +689,7 @@ class DesktopTerminalSharing(
     private suspend fun refreshDevices() {
         val now = sync.pairedDevices()
         gate.withLock {
+            if (state.value.routeLabel != (transport as? DesktopSyncTransport)?.routeLabel.orEmpty()) announce()
             if (now != devices) {
                 devices = now
                 // A share with all devices follows the list: a device paired later is included,
@@ -1167,7 +1196,7 @@ class DesktopTerminalSharing(
                     if (wire is Failure && wire.code in setOf("avd_busy", "avd_unavailable")) avds?.interrupted()
                     if (wire is StartExchange) {
                         if (wire.kind == "answer" || wire.kind == "result") startChannel.reply(wire)
-                        else receiveStart(startChannel, wire, identity)
+                        else receiveStart(startChannel, wire, identity, account.connection)
                         continue
                     }
                     if (wire is Failure && wire.code in setOf("start_busy", "start_unavailable"))

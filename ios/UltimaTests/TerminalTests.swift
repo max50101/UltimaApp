@@ -3,6 +3,20 @@ import CryptoKit
 import XCTest
 
 final class TerminalTests: XCTestCase {
+    func testComputerCommandsRequirePasswordAndStatusToken() throws {
+        let token = UUID().wireID
+        let status = StartAction.computer(.status, ProjectQuery.root)
+        XCTAssertEqual(status.purpose, "manage")
+        XCTAssertThrowsError(try status.request())
+        XCTAssertThrowsError(try StartAction.computer(.reboot, ProjectQuery.root).request(password: "example"))
+        let command = StartAction.computer(.app, token)
+        XCTAssertEqual(try command.request(password: "example"), "computer\n\(token)\nRESTART_APP\nexample")
+        XCTAssertEqual(try command.result("computer/scheduled"), ["scheduled"])
+        XCTAssertThrowsError(try command.result("ok/ready"))
+        XCTAssertThrowsError(try status.result("computer/scheduled"))
+        XCTAssertEqual(try status.result("computer/\(token)|1|3|10|30|40|ok|ok|ok|ok|ok|none").count, 12)
+    }
+
     func testResultFiltersByLastExtension() {
         let files = ["screen.PNG", "figure.webp", "log.txt", "trace.LOG", "report.Md", "notes.markdown",
                      "image.png.zip", "README"]

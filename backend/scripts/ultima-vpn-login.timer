@@ -1,0 +1,14 @@
+[Unit]
+Description=Check the Ultima VPN once at graphical login
+PartOf=graphical-session.target ultima-vpn-watchdog.timer
+Requisite=ultima-vpn-watchdog.timer
+After=ultima-vpn-watchdog.timer
+
+[Timer]
+OnActiveSec=1s
+AccuracySec=1s
+Unit=ultima-vpn-watchdog.service
+RemainAfterElapse=no
+
+[Install]
+WantedBy=graphical-session.target

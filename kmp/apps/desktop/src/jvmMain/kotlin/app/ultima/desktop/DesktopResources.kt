@@ -2,6 +2,7 @@ package app.ultima.desktop
 
 import app.cash.sqldelight.driver.jdbc.sqlite.JdbcSqliteDriver
 import app.ultima.data.*
+import app.ultima.data.db.UltimaDatabase
 import app.ultima.domain.*
 import app.ultima.platform.desktop.*
 import app.ultima.presentation.*
@@ -21,6 +22,13 @@ internal class DesktopResources(
     private val lock: FileLock,
     private val channel: FileChannel,
 ) {
+    fun restoreRoutes() {
+        val settings = UltimaDatabase(database).deviceSettingsQueries
+        settings.all().executeAsList().filter { it.name.startsWith(VPN_PREFIX) }.forEach {
+            transport.restoreVpn(it.name.removePrefix(VPN_PREFIX), it.value_)
+        }
+    }
+
     fun close() {
         var failure: Throwable? = null
         for (close in
@@ -35,6 +43,8 @@ internal class DesktopResources(
     }
 
     companion object {
+        const val VPN_PREFIX = "server.vpn."
+
         fun open(requested: Path): DesktopResources {
             val directory = Files.createDirectories(requested).toRealPath()
             val channel =

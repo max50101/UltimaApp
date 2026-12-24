@@ -21,12 +21,12 @@ class ServerUiTest {
         var state by mutableStateOf(ServerState(ServerStatus(account), vpnAddress = ""))
         setContent { MaterialTheme { ServerScreen(state, events::add) } }
         onNodeWithText("Set up VPN route").performClick()
-        onNodeWithText("Verify and use VPN").assertIsNotEnabled()
+        onNodeWithText("Verify and enable auto-switching").assertIsNotEnabled()
         onNodeWithTag("server-vpn-address").performTextInput("10.8.1.2")
-        onNodeWithText("Verify and use VPN").performClick()
+        onNodeWithText("Verify and enable auto-switching").performClick()
         assertEquals(ServerIntent.SetVpnRoute("10.8.1.2"), events.last())
         runOnIdle { state = state.copy(vpnAddress = "10.8.1.2") }
-        onNodeWithText("VPN route · 10.8.1.2").performClick()
+        onNodeWithText("Auto · LAN or VPN (10.8.1.2)").performClick()
         onNodeWithText("Use direct connection").performClick()
         assertEquals(ServerIntent.SetVpnRoute(""), events.last())
     }

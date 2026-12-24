@@ -11,9 +11,9 @@ import kotlinx.coroutines.withContext
 
 /**
  * The device's own signing and agreement keys (ADR-042). The private halves are kept in the same
- * system key store as the device credential, each as its own entry beside it, and nowhere else:
- * when the store cannot take them they live in memory until the application closes, like a
- * session-only credential, and are never written to a file or to SQLite.
+ * system key store as the device credential. An explicit Linux boot enrollment also seals the
+ * persisted entries in a TPM-bound systemd credential. Session-only keys stay in memory and
+ * cannot be enrolled. SQLite never stores the private halves.
  *
  * Only the public halves and signatures leave this class.
  */
@@ -125,7 +125,7 @@ internal class DeviceKeys(
     private fun public(pair: Keys) =
         DevicePublicKeys(Hex.encode(crypto.signingPublicKey(pair.signing)), Hex.encode(crypto.agreementPublicKey(pair.agreement)))
 
-    private companion object {
+    companion object {
         // The stores accept 64 hexadecimal digits per entry, which is exactly one private key.
         fun signingEntry(storeKey: String) = "$storeKey|signing-key"
 

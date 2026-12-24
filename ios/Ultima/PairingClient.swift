@@ -125,7 +125,7 @@ enum VPNRoute {
             origin.host.flatMap({ IPv4Address($0) }) != nil && origin.host?.hasPrefix("169.254.") == false
     }
 
-    private static func saved(_ origin: URL, pin: String) throws -> String {
+    static func saved(_ origin: URL, pin: String) throws -> String {
         guard supported(origin, pin: pin), let account = try Enrollment.load(),
               account.origin == origin, account.pin == pin else { return "" }
         return account.vpnAddress ?? ""
@@ -147,11 +147,33 @@ enum VPNRoute {
 
 actor PairingClient {
     private var grant: Enrollment?
+    private var routeCache: (origin: URL, pin: String, bridge: String, address: String, at: ContinuousClock.Instant)?
+
+    // Test the paired certificate without sending credentials. A failed write is never replayed.
+    func route(_ origin: URL, pin: String) async throws -> String {
+        let bridge = try VPNRoute.saved(origin, pin: pin)
+        guard !bridge.isEmpty else { return "" }
+        if let cache = routeCache, cache.origin == origin, cache.pin == pin, cache.bridge == bridge,
+           cache.at.duration(to: .now) < .seconds(10) { return cache.address }
+        let address: String
+        do {
+            try await checkServer(origin, pin: pin, candidate: "")
+            address = ""
+        } catch {
+            try Task.checkCancellation()
+            try await checkServer(origin, pin: pin, candidate: bridge)
+            address = bridge
+        }
+        guard try VPNRoute.saved(origin, pin: pin) == bridge else { throw PairingError.transport }
+        routeCache = (origin, pin, bridge, address, .now)
+        return address
+    }
 
     func load() throws -> Enrollment? { try Enrollment.load() }
 
     func forget() throws {
         try Enrollment.forget()
+        routeCache = nil
         grant = nil
     }
 
@@ -171,7 +193,8 @@ actor PairingClient {
         if let verifiedRecipient, !account.peers.contains(where: { $0.deviceId == verifiedRecipient }) {
             throw TransferError.permission
         }
-        let session = try session(account.origin, pin: account.pin)
+        let address = try await route(account.origin, pin: account.pin)
+        let session = try session(account.origin, pin: account.pin, candidate: address)
         let base = account.origin.appending(path: "v1/inbox/files")
         return InboxTransfer(device: device, close: { session.invalidateAndCancel() }) { path, query, body in
             var url = path.isEmpty ? base : base.appending(path: path)
@@ -198,11 +221,15 @@ actor PairingClient {
     func request(_ origin: URL, pin: String, path: String, token: String? = nil,
                          body: [String: String]? = nil, json: Data? = nil, query: [URLQueryItem] = [],
                          candidate: String? = nil) async throws -> Data {
-        let session = try session(origin, pin: pin, candidate: candidate)
+        let address: String
+        if let candidate { address = candidate }
+        else { address = try await route(origin, pin: pin) }
+        let session = try session(origin, pin: pin, candidate: address)
         defer { session.invalidateAndCancel() }
         var url = origin.appending(path: path)
         if !query.isEmpty { url.append(queryItems: query) }
         var request = URLRequest(url: url)
+        if let candidate { request.timeoutInterval = candidate.isEmpty ? 1.2 : 3.5 }
         if let token { request.setValue("Bearer " + token, forHTTPHeaderField: "Authorization") }
         if let payload = try json ?? body.map({ try JSONEncoder().encode($0) }) {
             request.httpMethod = "POST"
@@ -242,6 +269,7 @@ actor PairingClient {
         }
         guard var current = try load(), current.identity.deviceId == account.identity.deviceId,
               current.origin == account.origin, current.pin == account.pin else { throw PairingError.identity }
+        routeCache = nil
         current.vpnAddress = address.isEmpty ? nil : address
         try current.save()
     }

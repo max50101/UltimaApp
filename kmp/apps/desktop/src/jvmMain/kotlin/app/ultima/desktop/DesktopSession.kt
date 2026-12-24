@@ -56,6 +56,7 @@ internal class DesktopSession(
             // Recover previous process leases even when the account workspace is locked.
             focus.recover()
             coroutineScope {
+                launch { LinuxHost.heartbeat(terminalHost) }
                 launch { server.run() }
                 launch {
                     if (initiallyLocked) {

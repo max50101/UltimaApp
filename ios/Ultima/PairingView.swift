@@ -32,15 +32,15 @@ struct PairingView: View {
                         Section {
                             TextField("Server VPN address", text: $vpnDraft)
                                 .keyboardType(.numbersAndPunctuation).autocorrectionDisabled()
-                            Button("Verify and use VPN") { setRoute(vpnDraft, account) }
+                            Button("Verify and enable auto-switching") { setRoute(vpnDraft, account) }
                                 .disabled(vpnDraft.isEmpty)
                             if !vpnActive.isEmpty {
                                 Button("Use direct connection") { setRoute("", account) }
                             }
                         } header: {
-                            Text(vpnActive.isEmpty ? "VPN route" : "VPN route · \(vpnActive)")
+                            Text(vpnActive.isEmpty ? "VPN route" : "Auto · LAN or VPN · \(vpnActive)")
                         } footer: {
-                            Text("Enter the private IP of the computer running the Ultima bridge. New connections keep the paired server certificate.")
+                            Text("Enter the private IP of the computer running the Ultima bridge. Ultima tries LAN first, then VPN, using the paired certificate for both.")
                         }
                     }
                 } else if let link {
@@ -140,7 +140,7 @@ struct PairingView: View {
             try await client.setVPNRoute(address, for: saved)
             vpnActive = address
             vpnDraft = address
-            message = address.isEmpty ? "Using direct connections." : "VPN route verified. Reopen any active terminal to switch."
+            message = address.isEmpty ? "Using direct connections." : "VPN verified. Automatic switching enabled."
         }
     }
 

@@ -1,0 +1,26 @@
+[Unit]
+Description=Ultima remote terminals before graphical login for UID %i
+Wants=user@%i.service
+After=user@%i.service
+ConditionPathExists=/etc/credstore.encrypted/ultima-terminal-%i
+StartLimitIntervalSec=300
+StartLimitBurst=5
+
+[Service]
+Type=exec
+User=%i
+WorkingDirectory=~
+Environment=XDG_RUNTIME_DIR=/run/user/%i
+RuntimeDirectory=ultima-terminal-%i
+RuntimeDirectoryMode=0700
+LoadCredentialEncrypted=ultima-terminal-%i:/etc/credstore.encrypted/ultima-terminal-%i
+ExecStart=:/bin/sh -ec 'export PATH="$HOME/.local/lib/ultima/boot-tools:$HOME/.local/bin:$HOME/Android/Sdk/platform-tools:$PATH"; exec "$HOME/.local/lib/ultima/boot-host/bin/Ultima" --boot-terminal'
+NoNewPrivileges=yes
+UMask=0077
+LimitCORE=0
+Restart=on-failure
+RestartSec=15
+TimeoutStopSec=10
+
+[Install]
+WantedBy=multi-user.target

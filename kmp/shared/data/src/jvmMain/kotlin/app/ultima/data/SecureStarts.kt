@@ -1,5 +1,6 @@
 package app.ultima.data
 
+import app.ultima.domain.ComputerCommand
 import app.ultima.domain.LinkedAccount
 import app.ultima.domain.ProjectRequest
 import app.ultima.domain.ProjectOp
@@ -70,7 +71,11 @@ internal class SecureStarts(
     ): String {
         require(edit == null || !emulator)
         if (password.length > 256) throw SyncFailure("The password is too long.")
-        val action = if (emulator) "emulator request" else "terminal start"
+        val action = when {
+            emulator -> "emulator request"
+            edit?.computer != null -> "computer request"
+            else -> "terminal start"
+        }
         val id = UUID.randomUUID().toString()
         val session = session(source, self, id, edit != null) ?: throw SyncFailure("Confirm this device before requesting access.")
         val request = Pending(source, id)
@@ -105,6 +110,8 @@ internal class SecureStarts(
                     value == "project_error" -> throw SyncFailure("Check the project folder, Codex installation and selected chat on the host.")
                     value == "project_active" -> throw SyncFailure("This chat is open in another terminal. Ask the host to share it.")
                     edit?.project?.launch == false && value?.startsWith("page/") == true -> value.drop(5)
+                    edit?.computer != null && value?.startsWith("computer/") == true -> value.drop(9)
+                    value == "computer_unavailable" -> throw SyncFailure("Computer control unavailable. Check host settings or refresh the status.")
                     value == "limit" -> throw SyncFailure("Close a terminal on that computer first. Six are already open.")
                     value == "not_allowed" -> {
                         onDenied()
@@ -180,8 +187,12 @@ internal class SecureStarts(
 }
 
 // Fields stay inside the encrypted record. A password may contain newlines.
-internal class SessionEdit(val id: String, val title: String?, val project: ProjectRequest? = null) {
-    fun encode(password: String): String = if (project != null) {
+internal class SessionEdit(val id: String, val title: String?, val project: ProjectRequest? = null,
+                           val computer: ComputerCommand? = null) {
+    fun encode(password: String): String = if (computer != null) {
+        require((id == ProjectRequest.ROOT) == (computer == ComputerCommand.STATUS))
+        "computer\n$id\n${computer.name}\n$password"
+    } else if (project != null) {
         require(project.valid() && project.id == id)
         "project\n$id\n${project.op.name}\t${project.argument}\n$password"
     } else (if (title == null) "close" else "rename") + "\n$id\n${title.orEmpty()}\n$password"
@@ -193,6 +204,11 @@ internal class SessionEdit(val id: String, val title: String?, val project: Proj
             val (operation, id, title, password) = fields
             if (id.length != 36 || runCatching { UUID.fromString(id).toString() }.getOrNull() != id) return null
             when (operation) {
+                "computer" -> {
+                    val command = ComputerCommand.entries.find { it.name == title } ?: return null
+                    if ((id == ProjectRequest.ROOT) != (command == ComputerCommand.STATUS)) return null
+                    return SessionEdit(id, null, computer = command) to password
+                }
                 "project" -> {
                     val parts = title.split('\t', limit = 2)
                     if (parts.size != 2) return null
