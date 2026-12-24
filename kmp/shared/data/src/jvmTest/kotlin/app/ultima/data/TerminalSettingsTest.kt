@@ -33,6 +33,29 @@ class TerminalSettingsTest {
         }
     }
 
+    @Test
+    fun pinnedProjectsAreLocalToThisWorkspaceAndScopedByComputer() = runBlocking {
+        val path = Files.createTempDirectory("ultima-pins-").resolve("ultima.db")
+        val id = "10000000-0000-0000-0000-000000000001"
+        val remote = "20000000-0000-0000-0000-000000000001"
+        val pins = setOf(null to id, remote to id)
+        openDesktopDatabase(path).use { driver ->
+            val settings = SqlTerminalSettings(driver, Dispatchers.Unconfined)
+            assertTrue(settings.loadProjectPins().isEmpty())
+            settings.saveProjectPins(pins)
+            settings.save(TerminalPreferences(fontSize = 17))
+            assertEquals(0L, UltimaDatabase(driver).outboxQueries.changedRows().executeAsOne())
+        }
+        openDesktopDatabase(path).use { driver ->
+            val settings = SqlTerminalSettings(driver, Dispatchers.Unconfined)
+            assertEquals(pins, settings.loadProjectPins())
+            settings.saveProjectPins(pins - (null to id))
+            assertEquals(remote to id, settings.loadProjectPins().single())
+            settings.saveProjectPins(emptySet())
+            assertTrue(settings.loadProjectPins().isEmpty())
+        }
+    }
+
     private val guarded = TerminalPreferences(shareNew = true, typeNew = true, startNew = true, startPassword = true)
 
     private class Vault : CredentialStore {

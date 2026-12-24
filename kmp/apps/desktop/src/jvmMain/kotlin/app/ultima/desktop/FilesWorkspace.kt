@@ -147,6 +147,81 @@ private fun PasteImageDialog(
     )
 }
 
+private suspend fun WorkspaceSession.queueTransfer(recipient: String, name: String, prepare: suspend (Path) -> Unit) {
+    withTransferSource(name, prepare) { source ->
+        val current = terminalState.value.sharing
+        check(recipient in current.filePeers && current.devices.any { it.id == recipient && !it.revoked })
+        handleFiles(FileIntent.Queue(recipient, source.toString()))
+    }
+}
+
+/** A window owns the preview. Only an explicit paste reads the clipboard. */
+@Composable
+internal fun rememberImagePaste(
+    session: WorkspaceSession, sharing: TerminalSharingStatus,
+    onQueued: (() -> Unit)? = null, readImage: suspend () -> ByteArray = { pasteTransferImage() },
+): (String?) -> Unit {
+    val scope = rememberCoroutineScope()
+    val peers = sharing.devices.filter { it.id in sharing.filePeers && !it.revoked }
+    var pasted by remember(session) { mutableStateOf<PastedImage?>(null) }
+    var progress by remember(session) { mutableStateOf<String?>(null) }
+    var message by remember(session) { mutableStateOf<String?>(null) }
+    fun prepareImage(label: String, action: suspend () -> Unit) {
+        progress = label
+        scope.launch {
+            try {
+                action()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: SyncFailure) {
+                message = e.message ?: "Image unavailable."
+            } catch (_: Exception) {
+                message = "Couldn’t prepare this image. Check the clipboard and device connection."
+            } finally { progress = null }
+        }
+    }
+    progress?.let { label ->
+        // Small screenshots usually finish before the spinner would become visible.
+        var show by remember(label) { mutableStateOf(false) }
+        LaunchedEffect(label) { delay(250); show = true }
+        if (show) AlertDialog(onDismissRequest = {}, title = { Text(label) },
+            text = { LinearProgressIndicator(Modifier.fillMaxWidth()) }, confirmButton = {})
+    }
+    message?.let { text ->
+        AlertDialog(onDismissRequest = { message = null }, title = { Text("Shared inbox") },
+            text = { Text(text) },
+            confirmButton = { TextButton({ message = null }) { Text("OK") } })
+    }
+    pasted?.let { image ->
+        PasteImageDialog(image, peers, { pasted = null }) { recipient ->
+            pasted = null
+            prepareImage("Preparing Inbox transfer…") {
+                session.queueTransfer(recipient, image.name) { directory ->
+                    Files.write(directory.resolve(image.name), image.png)
+                }
+                if (onQueued != null) onQueued() else {
+                    message = session.fileState.value.error ?: "Image queued. Check the transfer in Shared inbox → Files."
+                }
+            }
+        }
+    }
+    return { peer ->
+        if (progress == null && pasted == null && message == null) {
+            if (peers.isEmpty()) {
+                message = "Connect a verified device to send an image."
+            } else {
+                val selected = peer ?: peers.singleOrNull()?.id
+                prepareImage("Reading image…") {
+                    pasted = withContext(Dispatchers.IO) {
+                        val bytes = readImage()
+                        PastedImage(bytes, decodePicture(bytes), selected)
+                    }
+                }
+            }
+        }
+    }
+}
+
 @Composable
 internal fun FilesWorkspace(
     session: WorkspaceSession, locations: FileLocations, sharing: TerminalSharingStatus, server: ServerStatus,
@@ -169,31 +244,9 @@ internal fun FilesWorkspace(
     val drops = remember(locations) { FileDrops() }
     var sending by remember { mutableStateOf(false) }
     val place = locations.current
-    var reading by remember { mutableStateOf(false) }
-    var pasted by remember { mutableStateOf<PastedImage?>(null) }
+    val pasteImage = rememberImagePaste(session, sharing, transfers, readImage)
     fun paste() {
-        if (reading || sending || pasted != null || choose != null || drops.pending != null) return
-        if (peers.isEmpty()) {
-            issue = "Connect a verified device to send an image."
-            return
-        }
-        issue = ""
-        val initialPeer = place.peer ?: peers.singleOrNull()?.id
-        reading = true
-        scope.launch {
-            try {
-                pasted = withContext(Dispatchers.IO) {
-                    val bytes = readImage()
-                    PastedImage(bytes, decodePicture(bytes), initialPeer)
-                }
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: SyncFailure) {
-                issue = e.message.orEmpty()
-            } catch (_: Exception) {
-                issue = "Couldn’t read the clipboard. Copy the image again and retry."
-            } finally { reading = false }
-        }
+        if (!sending && choose == null && drops.pending == null) pasteImage(place.peer)
     }
     fun send(recipient: String, name: String, prepare: suspend (Path) -> Unit) {
         if (sending) return
@@ -201,21 +254,11 @@ internal fun FilesWorkspace(
         issue = ""
         scope.launch {
             try {
-                withTransferSource(name, prepare) { source ->
-                    val current = session.terminalState.value.sharing
-                    check(recipient in current.filePeers && current.devices.any { it.id == recipient && !it.revoked })
-                    session.handleFiles(FileIntent.Queue(recipient, source.toString()))
-                }
+                session.queueTransfer(recipient, name, prepare)
                 transfers()
             } catch (e: CancellationException) { throw e } catch (_: Exception) {
                 issue = "Couldn’t send the file. Check the device connection and available disk space."
             } finally { sending = false }
-        }
-    }
-    pasted?.let { image ->
-        PasteImageDialog(image, peers, { pasted = null }) { recipient ->
-            pasted = null
-            send(recipient, image.name) { directory -> Files.write(directory.resolve(image.name), image.png) }
         }
     }
     drops.pending?.let { drop ->
@@ -233,7 +276,7 @@ internal fun FilesWorkspace(
                         send(recipient.id, file.name) { directory ->
                             file.save(directory, { session.localFiles(checkNotNull(drop.drag.from.local), it) })
                         }
-                    }, enabled = valid && !sending && !reading) { Text("Send file") }
+                    }, enabled = valid && !sending) { Text("Send file") }
                 },
                 dismissButton = { TextButton({ drops.pending = null }) { Text("Cancel") } })
         }
@@ -324,8 +367,8 @@ internal fun FilesWorkspace(
                     if (compact) TextButton({ sources = true }) { Text("Locations and sharing") }
                     Spacer(Modifier.weight(1f))
                     val shortcut = if (System.getProperty("os.name").startsWith("Mac")) "⌘V" else "Ctrl+V"
-                    OutlinedButton(::paste, enabled = !sending && !reading) {
-                        Text(if (reading) "Reading image…" else "Paste image  $shortcut")
+                    OutlinedButton(::paste, enabled = !sending) {
+                        Text("Paste image  $shortcut")
                     }
                 }
                 if (sending) Text("Preparing Inbox transfer…")

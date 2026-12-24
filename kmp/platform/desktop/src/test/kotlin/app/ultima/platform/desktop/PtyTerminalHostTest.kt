@@ -132,6 +132,29 @@ class PtyTerminalHostTest {
     }
 
     @Test
+    fun catalogIncludesProjectsPastTheFirstSixteenAndKeepsRemoteFramesBounded() = runBlocking {
+        val work = Files.createTempDirectory("ultima-project-pages")
+        val projects = DesktopProjects(work, work)
+        try {
+            val names = List(35) { "app-$it" }
+            for (name in names) projects.page(ProjectRequest(ProjectOp.CREATE, argument = name), true)
+            val local = projects.page(ProjectRequest(ProjectOp.LIST), false)
+            assertFalse(local.more)
+            assertEquals(names, local.rows.map { it.name })
+            val remote = mutableListOf<String>()
+            do {
+                val page = projects.page(ProjectRequest(ProjectOp.LIST, argument = remote.size.toString()), true)
+                assertEquals(page, ProjectPage.decode(page.encode()))
+                assertTrue(page.rows.isNotEmpty())
+                remote.addAll(page.rows.map { it.name })
+            } while (page.more && remote.size < 100)
+            assertEquals(names, remote)
+        } finally {
+            work.toFile().deleteRecursively()
+        }
+    }
+
+    @Test
     fun projectFolderRegistrationAndPtyStart() = runBlocking {
         val work = Files.createTempDirectory("ultima-project-test")
         val projects = DesktopProjects(work, work)
@@ -417,6 +440,24 @@ class PtyTerminalHostTest {
             assertEquals(listOf(100 to 30), host.sessions.value.map { it.cols to it.rows })
         } finally {
             host.closeAll()
+        }
+    }
+
+    @Test
+    fun aLateViewerKeepsOutputPositionedBeforeTheFirstResize() = runBlocking {
+        val shell = PtyTerminalHost(listOf("/bin/sh", "-c", "printf '\\033[99;1Hbottom-row'; read line"))
+        try {
+            val io = assertNotNull(shell.io(shell.start()))
+            Capture(this, io).use { local ->
+                waitFor(local::text, "bottom-row")
+                io.resize(100, 40)
+                val screen = io.screenThenOutput(100_000).first().decodeToString()
+                // The cursor movement was clamped to the original 24 rows when it was printed.
+                assertContains(screen, "bottom-row")
+                assertEquals(40 - 24, screen.substringAfter("bottom-row").count { it == '\n' })
+            }
+        } finally {
+            shell.closeAll()
         }
     }
 

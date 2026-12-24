@@ -54,8 +54,12 @@ class DesktopTerminalSharing(
     private class Share(var recipients: List<String>, val all: Boolean, val creator: String? = null) {
         // Only a password-checked project launch can create this grant for its creator.
         var launchHistory: HistoryGrant? = null
-        fun controlsSize(viewer: String) = typing && creator == viewer &&
-            recipients.singleOrNull() == viewer && viewers.singleOrNull() == viewer
+        var fitViewer: String? = null
+        var originalSize: Pair<Int, Int>? = null
+        fun fitCandidate() = viewers.singleOrNull()?.takeIf { creator == null && typing && it in recipients }
+        fun controlsSize(viewer: String) = typing && viewers.singleOrNull() == viewer &&
+            (if (creator == null) fitViewer == viewer && viewer in recipients
+             else creator == viewer && recipients.singleOrNull() == viewer)
         var lastResize: Long? = null
         val viewers = mutableSetOf<String>()
         // A writable viewer can opt into counter-only checks after detaching, for up to one day.
@@ -305,7 +309,8 @@ class DesktopTerminalSharing(
                         share.viewers.size,
                         share.typing,
                         share.typists.filterValues { it.now }.keys.toSet(),
-                        viewerControlsSize = share.creator?.let(share::controlsSize) == true,
+                        viewerControlsSize = share.viewers.singleOrNull()?.let(share::controlsSize) == true,
+                        fitCandidate = share.fitCandidate(),
                     )
                 },
                 devices,
@@ -756,6 +761,33 @@ class DesktopTerminalSharing(
             host.sessions.value.find { it.id == id && it.running }?.let { publish(it, share) }
             announce()
         }
+
+    override suspend fun fitToViewer(id: String, viewer: String, enabled: Boolean): Unit = gate.withLock {
+        val share = shares[id] ?: throw SyncFailure("This terminal is no longer shared.")
+        if (enabled) {
+            val identity = streamIdentity
+            val session = host.sessions.value.singleOrNull { it.id == id && it.running }
+            if (session == null || viewer != share.fitCandidate() || identity == null || !identity.active() ||
+                viewer !in identity.peers || devices.none { it.id == viewer && !it.revoked })
+                throw SyncFailure("Connect one verified viewer with typing allowed.")
+            if (share.fitViewer == viewer) return@withLock
+            share.originalSize = session.cols to session.rows
+            share.fitViewer = viewer
+            share.lastResize = null
+            // The viewer may already have sent its first size before the host opted in.
+            share.refresh.trySend(Unit)
+        } else if (share.fitViewer == viewer) restoreHostSize(id, share)
+        announce()
+    }
+
+    private fun restoreHostSize(id: String, share: Share) {
+        val original = share.originalSize ?: return
+        share.originalSize = null
+        share.fitViewer = null
+        share.lastResize = null
+        if (host.sessions.value.any { it.id == id && it.running })
+            host.io(id)?.resize(original.first, original.second)
+    }
 
     override fun view(remote: RemoteTerminal): TerminalIo =
         object : TerminalIo {
@@ -1323,6 +1355,7 @@ class DesktopTerminalSharing(
     /** Turns typing off, ending every open period first. Called with the gate held. */
     private suspend fun endTyping(id: String, share: Share) {
         if (!share.typing) return
+        restoreHostSize(id, share)
         share.keys?.stop()
         share.keys = null
         share.typists.keys.toList().forEach { endTypist(id, share, it) }
@@ -1407,6 +1440,7 @@ class DesktopTerminalSharing(
             val viewer = frame.viewerDeviceId
             if (viewer !in share.recipients) return
             if (share.viewers.add(viewer)) {
+                if (share.viewers.size > 1) restoreHostSize(frame.sessionId, share)
                 connections?.connected("terminal:${frame.sessionId}", viewer,
                     devices.find { it.id == viewer }?.name ?: "Paired device", "Terminal · ${title(frame.sessionId, share)}", frame.address)
             }
@@ -1418,6 +1452,7 @@ class DesktopTerminalSharing(
         }
 
     private fun leave(id: String, share: Share, viewer: String) {
+        if (share.fitViewer == viewer) restoreHostSize(id, share)
         if (share.viewers.remove(viewer)) connections?.disconnected("terminal:$id", viewer)
     }
 

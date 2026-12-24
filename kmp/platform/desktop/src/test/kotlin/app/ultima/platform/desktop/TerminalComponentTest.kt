@@ -26,7 +26,7 @@ import org.junit.Assume
 
 class TerminalComponentTest {
     @Test
-    fun remoteResetKeepsThePromptOnTheDarkSurface() = runBlocking {
+    fun remoteResetKeepsThePromptAndLiveMessageBackgrounds() = runBlocking {
         Assume.assumeFalse("Needs a display", GraphicsEnvironment.isHeadless())
         val io = object : TerminalIo {
             override val output = kotlinx.coroutines.flow.flowOf(
@@ -34,7 +34,8 @@ class TerminalComponentTest {
                     // zsh marks a partial line in reverse video before redrawing its first prompt.
                     feed(("\u001b[1m\u001b[7m%\u001b[27m\u001b[0m" + " ".repeat(79) +
                         "\r \r\u001b[KMacBook % ").toByteArray())
-                }.render(100_000)
+                }.render(100_000),
+                "\r\n\u001b[48;2;56;59;70m› запрос\u001b[K\u001b[0m\r\nОтвет".toByteArray()
             )
             override fun screenThenOutput(maxBytes: Int) = output
             override fun input(bytes: ByteArray) = Unit
@@ -50,10 +51,12 @@ class TerminalComponentTest {
                     buffer.lock()
                     try {
                         val line = buffer.getLine(0)
-                        if (line.text.startsWith("MacBook %")) {
+                        if (line.text.startsWith("MacBook %") && buffer.getLine(2).text.startsWith("Ответ")) {
                             val style = checkNotNull(line.getStyleAt(0))
                             assertEquals(com.jediterm.terminal.TerminalColor.rgb(21, 26, 36), style.background)
                             assertEquals(com.jediterm.terminal.TerminalColor.rgb(244, 246, 252), style.foreground)
+                            val edge = buffer.getLine(1).getStyleAt(buffer.width - 1)
+                            assertEquals(com.jediterm.terminal.TerminalColor.rgb(56, 59, 70), edge?.background)
                             break
                         }
                     } finally { buffer.unlock() }

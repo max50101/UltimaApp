@@ -153,6 +153,7 @@ fun TerminalsScreen(
         }
         if (appSettings) AppAccessDialog(state, onIntent) { appSettings = false }
         val viewing = state.viewing
+        val pasteImage = LocalPasteImage.current
         val closeTarget = viewing?.takeIf { it.input && it.canClose && state.sharing.relay == RelayState.ONLINE }
         val closeHost = state.sharing.starters.find { it.deviceId == closeTarget?.sourceDeviceId }
         var confirming by remember(closeTarget?.id, closeTarget?.sourceDeviceId, closeHost) { mutableStateOf(false) }
@@ -290,6 +291,16 @@ fun TerminalsScreen(
                             settingsOpen, { settingsOpen = it }, state.preferences.fontSize, viewing != null,
                             fileAccess = if (state.filesAvailable) ({ settingsOpen = false; fileSettings = true }) else null,
                             accessSettings = if (state.canShareWindow) ({ settingsOpen = false; appSettings = true }) else null,
+                            viewerSizing = current?.let { session ->
+                                val share = state.sharing.shares[session.id]
+                                share?.fitCandidate?.let { viewer ->
+                                    val name = state.sharing.devices.find { it.id == viewer }?.name ?: "Connected device"
+                                    val action: (Boolean) -> Unit = { enabled ->
+                                        onIntent(TerminalsIntent.FitToViewer(session.id, viewer, enabled))
+                                    }
+                                    ViewerSizing(name, share.viewerControlsSize, action)
+                                }
+                            },
                             onZoom = { onIntent(TerminalsIntent.Zoom(it)) },
                             allowHd = allowHd, onAllowHd = onAllowHd, emulators = state.pane.offered,
                         )
@@ -321,6 +332,8 @@ fun TerminalsScreen(
                                                 Modifier.width(275.dp).padding(12.dp))
                                     }
                                     "Files" -> {
+                                        if (pasteImage != null) DropdownMenuItem(text = { Text("Paste image…") },
+                                            onClick = { menu = null; pasteImage(viewing?.sourceDeviceId) })
                                         if (browseFiles != null) DropdownMenuItem(text = { Text("Browse files…") },
                                             onClick = { menu = null; browseFiles() })
                                         Text("Run ultima files in the remote shell to browse its approved folder. Downloads arrive in Inbox.",
@@ -693,12 +706,15 @@ private fun AppAccessDialog(state: TerminalsState, onIntent: (TerminalsIntent) -
     )
 }
 
+private class ViewerSizing(val device: String, val enabled: Boolean, val change: (Boolean) -> Unit)
+
 @Composable
 private fun TerminalSettingsMenu(
     expanded: Boolean,
     onExpanded: (Boolean) -> Unit,
     size: Int,
     remote: Boolean,
+    viewerSizing: ViewerSizing?,
     onZoom: (Int) -> Unit,
     allowHd: Boolean,
     onAllowHd: (Boolean) -> Unit,
@@ -751,6 +767,15 @@ private fun TerminalSettingsMenu(
                 )
                 if (remote) TextButton(onClick = { onZoom(0) }, enabled = size != TERMINAL_FONT_DEFAULT) {
                     Text("Fit to window")
+                }
+                if (viewerSizing != null) {
+                    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                        Text("Fit to viewer", Modifier.weight(1f), style = MaterialTheme.typography.titleSmall)
+                        Switch(checked = viewerSizing.enabled, onCheckedChange = viewerSizing.change,
+                            modifier = Modifier.semantics { contentDescription = "Fit to viewer" })
+                    }
+                    Text("Use the window size of ${viewerSizing.device} for this terminal until it disconnects or another viewer joins.",
+                        style = MaterialTheme.typography.bodySmall)
                 }
                 if (fileAccess != null) {
                     AppOutlinedButton(onClick = fileAccess, modifier = Modifier.fillMaxWidth()) { Text("Terminal file access") }

@@ -32,6 +32,10 @@ interface TerminalSettings {
     suspend fun load(): TerminalPreferences
 
     suspend fun save(preferences: TerminalPreferences)
+
+    /** Local sidebar order, keyed by source computer (null for this computer) and project. */
+    suspend fun loadProjectPins(): Set<Pair<String?, String>>
+    suspend fun saveProjectPins(pins: Set<Pair<String?, String>>)
 }
 
 /** One authenticated inbound stream. No shell output, commands or window titles. */
@@ -193,8 +197,10 @@ data class TerminalShare(
     val viewers: Int,
     val typing: Boolean = false,
     val typingNow: Set<String> = emptySet(),
-    /** The sole writable creator is attached and controls this PTY's grid. */
+    /** A single authorized viewer controls this PTY's grid. */
     val viewerControlsSize: Boolean = false,
+    /** Host-opened session with one writable viewer eligible for temporary sizing. */
+    val fitCandidate: String? = null,
 )
 
 /** A confirmed computer that offers remote starts on the current encrypted connection. */
@@ -294,10 +300,15 @@ interface TerminalSharing {
      */
     suspend fun allowTyping(id: String, allowed: Boolean)
 
+    /** Local consent for this attachment only. Does not confer typing or session ownership. */
+    suspend fun fitToViewer(id: String, viewer: String, enabled: Boolean) {
+        throw SyncFailure("This host does not support fitting the viewer.")
+    }
+
     /**
      * Access to a remote session. Collecting [TerminalIo.output] starts watching and cancelling it
      * stops. [TerminalIo.input] reaches the source only while watching and while the session
-     * accepts typing, and does nothing otherwise; resizing does nothing. Nothing is stored.
+     * accepts typing. The host decides whether to honor viewport requests. Nothing is stored.
      */
     fun view(remote: RemoteTerminal): TerminalIo
 }

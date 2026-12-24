@@ -175,6 +175,9 @@ data class TerminalsState(
     val gitLinks: Map<Pair<String?, String>, ProjectLink> = emptyMap(),
     val gitReports: Map<Pair<String?, String>, ProjectGitReport> = emptyMap(),
     val projects: Map<String?, ProjectPage> = emptyMap(),
+    val projectPins: Set<Pair<String?, String>> = emptySet(),
+    // Imported folders can appear at the top before their catalog page has been read.
+    val projectOffsets: Map<String?, Int> = emptyMap(),
     val chats: Map<Pair<String?, String>, ProjectPage> = emptyMap(),
     val localSessionProjects: Map<String, ProjectRow> = emptyMap(),
     val remoteSessionProjects: Map<Pair<String, String>, ProjectRow> = emptyMap(),
@@ -186,6 +189,7 @@ data class TerminalsState(
 sealed interface TerminalsIntent {
     data object DisconnectAll : TerminalsIntent
     data object CloseProjects : TerminalsIntent
+    data class PinProject(val device: String?, val id: String, val pinned: Boolean) : TerminalsIntent
     data object CloseResults : TerminalsIntent
     class Project(val device: String?, val request: ProjectRequest, val password: String = "") : TerminalsIntent
     data class FileAccess(val folder: TerminalFolder) : TerminalsIntent
@@ -223,6 +227,7 @@ sealed interface TerminalsIntent {
 
     /** Lets the devices a terminal is shared with type into it, or stops them at once. */
     data class AllowTyping(val id: String, val allowed: Boolean) : TerminalsIntent
+    data class FitToViewer(val id: String, val viewer: String, val enabled: Boolean) : TerminalsIntent
 
     /** Font size one step up or down; zero returns to the default. */
     data class DetachWorkspace(val detached: Boolean) : TerminalsIntent
@@ -283,6 +288,9 @@ sealed interface TerminalsIntent {
     data class ScreenEvent(val event: ScreenInput, val key: String? = null) : TerminalsIntent
 }
 
+const val REMOTE_PROJECT_INTERVAL_MS = 5200L
+private const val PIN_ERROR = "Couldn’t save pinned projects. Try again."
+
 class TerminalsPresenter(
     private val host: TerminalHost,
     private val sharing: TerminalSharing? = null,
@@ -326,6 +334,8 @@ class TerminalsPresenter(
             preferencesGate.withLock {
                 val loaded = stored.load().withStartPrerequisites()
                 applyPreferences(loaded, restore = true)
+                val pins = stored.loadProjectPins()
+                mutable.update { it.copy(projectPins = pins) }
             }
         }
         connections?.let { log ->
@@ -764,7 +774,7 @@ class TerminalsPresenter(
     // Starts, project commands and session edits share the relay's five-second cooldown.
     private suspend fun awaitRemoteRequest() {
         lastRemoteRequest?.let {
-            val wait = 5200 - it.elapsedNow().inWholeMilliseconds
+            val wait = REMOTE_PROJECT_INTERVAL_MS - it.elapsedNow().inWholeMilliseconds
             if (wait > 0) delay(wait)
         }
     }
@@ -871,6 +881,8 @@ class TerminalsPresenter(
             }
             val page = if (device == null) host.projects(request, false)
                 else checkNotNull(relay).projects(device, intent.password, request)
+            if (request.op == ProjectOp.LIST && page.more && page.rows.isEmpty())
+                throw SyncFailure("Couldn’t load more projects. Refresh the list.")
             fun merged(old: ProjectPage?): ProjectPage {
                 val registering = request.op in listOf(ProjectOp.IMPORT, ProjectOp.CREATE)
                 val before = old?.rows.orEmpty()
@@ -891,7 +903,14 @@ class TerminalsPresenter(
                         projectSessions = state.projectSessions + (key to page))
                 } else if (request.op == ProjectOp.CHATS) {
                     state.copy(chats = state.chats + (key to merged(state.chats[key])))
-                } else state.copy(projects = state.projects + (device to merged(state.projects[device])))
+                } else state.copy(
+                    projects = state.projects + (device to merged(state.projects[device])),
+                    projectOffsets = when {
+                        request.op != ProjectOp.LIST -> state.projectOffsets
+                        page.more -> state.projectOffsets + (device to (request.offset + page.rows.size))
+                        else -> state.projectOffsets - device
+                    },
+                )
             }
         } finally {
             if (device != null) lastRemoteRequest = kotlin.time.TimeSource.Monotonic.markNow()
@@ -910,6 +929,23 @@ class TerminalsPresenter(
 
     suspend fun handle(intent: TerminalsIntent) {
         when (intent) {
+            is TerminalsIntent.PinProject -> {
+                preferencesGate.withLock {
+                    val state = mutable.value
+                    if (state.projects[intent.device]?.rows.orEmpty().none { it.id == intent.id }) return
+                    val key = intent.device to intent.id
+                    val pins = if (intent.pinned) state.projectPins + key else state.projectPins - key
+                    try {
+                        settings?.saveProjectPins(pins)
+                        mutable.update { it.copy(projectPins = pins, error = it.error?.takeUnless { e -> e == PIN_ERROR }) }
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (_: Exception) {
+                        mutable.update { it.copy(error = PIN_ERROR) }
+                    }
+                }
+                return
+            }
             TerminalsIntent.CloseResults -> return mutable.update { it.copy(projectResults = null) }
             is TerminalsIntent.AllowEmulatorStarts -> {
                 paneGate.withLock {
@@ -1190,6 +1226,7 @@ class TerminalsPresenter(
                             sharing?.shareWithAll(intent.id)
                         else sharing?.stopSharing(intent.id)
                     is TerminalsIntent.AllowTyping -> sharing?.allowTyping(intent.id, intent.allowed)
+                    is TerminalsIntent.FitToViewer -> sharing?.fitToViewer(intent.id, intent.viewer, intent.enabled)
                     is TerminalsIntent.Rename -> host.rename(intent.id, intent.title)
                 }
             } catch (cancelled: CancellationException) {

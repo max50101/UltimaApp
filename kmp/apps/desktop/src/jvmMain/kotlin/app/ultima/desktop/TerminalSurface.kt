@@ -27,12 +27,12 @@ internal class TerminalWidgets {
     private data class Entry(val widget: TerminalComponent, val sourceGrid: Pair<Int, Int>?)
     private val open = HashMap<String, Entry>()
 
-    fun get(key: String, sourceGrid: Pair<Int, Int>? = null, make: () -> TerminalComponent?): TerminalComponent? {
+    fun get(key: String, sourceGrid: Pair<Int, Int>? = null, make: (restoringLocalGrid: Boolean) -> TerminalComponent?): TerminalComponent? {
         val existing = open[key]
         if (existing != null && existing.sourceGrid == sourceGrid) return existing.widget
         // A cursor-addressed redraw cannot be replayed at a different column count.
         open.remove(key)?.widget?.dispose()
-        return make()?.also { open[key] = Entry(it, sourceGrid) }
+        return make(existing?.sourceGrid != null && sourceGrid == null)?.also { open[key] = Entry(it, sourceGrid) }
     }
 
     /** Disposes the widgets of sessions that no longer exist. */

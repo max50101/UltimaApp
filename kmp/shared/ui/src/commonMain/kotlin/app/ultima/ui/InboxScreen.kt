@@ -1,11 +1,15 @@
 package app.ultima.ui
 
+import androidx.compose.foundation.focusable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.input.key.*
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.role
@@ -16,12 +20,15 @@ import app.ultima.domain.TransferDirection
 import app.ultima.domain.TransferPhase
 import app.ultima.presentation.*
 
+val LocalPasteImage = compositionLocalOf<((String?) -> Unit)?> { null }
+
 private enum class InboxTab {
     MESSAGES,
     FILES,
 }
 
 /** Shared inbox: text on one tab and files on the other, each with its own composer. */
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun InboxScreen(
     state: InboxState,
@@ -39,9 +46,19 @@ fun InboxScreen(
     var fileRecipient by rememberSaveable { mutableStateOf<String?>(null) }
     val onMessages = tab == InboxTab.MESSAGES
     val linked = if (onMessages) state.status.linked else files.status.linked
+    val pasteImage = LocalPasteImage.current
+    val canPaste = !onMessages && linked && !pickerBusy && !files.busy && pasteImage != null
+    val focus = remember { FocusRequester() }
+    LaunchedEffect(tab) { if (!onMessages && pasteImage != null) focus.requestFocus() }
     ScreenSurface {
         LazyColumn(
-            Modifier.fillMaxSize(),
+            Modifier.fillMaxSize().onKeyEvent {
+                if (canPaste && it.key == Key.V && (it.isCtrlPressed || it.isMetaPressed) &&
+                    !it.isShiftPressed && !it.isAltPressed) {
+                    if (it.type == KeyEventType.KeyDown) pasteImage?.invoke(fileRecipient)
+                    true
+                } else false
+            }.focusRequester(focus).focusable(),
             contentPadding = PaddingValues(28.dp),
             verticalArrangement = Arrangement.spacedBy(20.dp),
         ) {
@@ -64,9 +81,9 @@ fun InboxScreen(
                         )
                     }
                 }
-                Row(
+                FlowRow(
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    verticalAlignment = androidx.compose.ui.Alignment.CenterVertically,
+                    itemVerticalAlignment = androidx.compose.ui.Alignment.CenterVertically,
                 ) {
                     InboxTabChip(
                         "Messages",
@@ -90,6 +107,10 @@ fun InboxScreen(
                         "inbox-tab-files",
                     ) {
                         tab = InboxTab.FILES
+                    }
+                    if (pasteImage != null) {
+                        OutlinedButton({ pasteImage(if (onMessages) state.recipient else fileRecipient) },
+                            enabled = linked && !pickerBusy && !files.busy) { Text("Paste image") }
                     }
                     if (linked)
                         TextButton(

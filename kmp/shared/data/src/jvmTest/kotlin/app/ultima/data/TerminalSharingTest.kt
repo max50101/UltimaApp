@@ -1494,6 +1494,16 @@ class TerminalSharingTest {
                         delay(300)
                         assertEquals(80, host.session.cols)
 
+                        // This host-opened tab stays at its local size until the host opts in.
+                        assertEquals(laptop, source.status.value.shares.getValue("t1").fitCandidate)
+                        assertFailsWith<SyncFailure> { source.fitToViewer("t1", "another-device", true) }
+                        source.fitToViewer("t1", laptop, true)
+                        until("viewer resends its viewport") { host.session.cols == 100 && host.session.rows == 30 }
+                        assertTrue(source.status.value.shares.getValue("t1").viewerControlsSize)
+                        source.fitToViewer("t1", laptop, false)
+                        until("host grid restored") { host.session.cols == 80 && host.session.rows == 24 }
+                        assertFalse(source.status.value.shares.getValue("t1").viewerControlsSize)
+
                         // The source checks for itself what a faulty relay might pass on: another
                         // device, another source, a broken payload. A correct frame still works.
                         val before = host.received
@@ -1541,8 +1551,13 @@ class TerminalSharingTest {
                         // "Typed just now" fades after a few quiet seconds while the period goes on.
                         until("typing just now") { source.status.value.shares.getValue("t1").typingNow == setOf(laptop) }
                         until("quiet") { source.status.value.shares.getValue("t1").typingNow.isEmpty() }
+                        source.fitToViewer("t1", laptop, true)
+                        io.resize(116, 35)
+                        until("viewer controls size again") { host.session.cols == 116 }
                         watching.cancelAndJoin()
                         until("detached") { source.status.value.shares.getValue("t1").viewers == 0 }
+                        assertEquals(80 to 24, host.session.cols to host.session.rows)
+                        assertFalse(source.status.value.shares.getValue("t1").viewerControlsSize)
                         io.input("x".toByteArray())
                         line.inject(Input(self, "t1", "eA==", laptop))
                         delay(300)

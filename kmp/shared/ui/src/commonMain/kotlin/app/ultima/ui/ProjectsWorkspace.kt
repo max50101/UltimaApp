@@ -4,6 +4,7 @@ import androidx.compose.foundation.*
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
@@ -28,6 +29,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import app.ultima.domain.*
 import app.ultima.presentation.*
+import kotlinx.coroutines.delay
 
 internal fun openProjects() = TerminalsIntent.Project(null, ProjectRequest(ProjectOp.LIST))
 
@@ -51,6 +53,7 @@ internal fun ProjectsWorkspace(state: TerminalsState, send: (TerminalsIntent) ->
     val ready = !locked && !offline
     val page = state.projects[device]
     val focus = remember { FocusRequester() }
+    val searchFocus = remember { FocusRequester() }
     fun close() { if (!state.busy) send(TerminalsIntent.CloseProjects) }
     fun catalog(op: ProjectOp = ProjectOp.LIST, argument: String = "", password: String = "") {
         send(TerminalsIntent.Project(device, ProjectRequest(op, argument = argument), password))
@@ -90,7 +93,11 @@ internal fun ProjectsWorkspace(state: TerminalsState, send: (TerminalsIntent) ->
             }
         }
         Column(Modifier.fillMaxSize().onPreviewKeyEvent {
-            if (it.key != Key.Escape || it.type != KeyEventType.KeyDown || adding) false
+            if (it.type != KeyEventType.KeyDown || adding) false
+            else if (library && it.key == Key.F && (it.isCtrlPressed || it.isMetaPressed)) {
+                searchFocus.requestFocus()
+                true
+            } else if (it.key != Key.Escape) false
             else {
                 if (!split && !library) selected = null
                 else if (search.isNotEmpty()) search = ""
@@ -107,6 +114,12 @@ internal fun ProjectsWorkspace(state: TerminalsState, send: (TerminalsIntent) ->
             Row(Modifier.weight(1f)) {
                 if (library) {
                     ProjectLibrary(state, device, page, project?.id, search, { search = it }, ::switch,
+                        searchFocus = searchFocus,
+                        pin = { id, pinned ->
+                            // The focused row may leave the viewport when it moves between groups.
+                            focus.requestFocus()
+                            send(TerminalsIntent.PinProject(device, id, pinned))
+                        },
                         choose = { selected = it }, add = { adding = true }, load = { catalog(argument = it) },
                         unlock = { catalog(password = it) }, close = if (split) null else ::close,
                         modifier = if (split) Modifier.width(256.dp * scale) else Modifier.fillMaxWidth())
@@ -159,13 +172,32 @@ internal fun ProjectsWorkspace(state: TerminalsState, send: (TerminalsIntent) ->
 private fun ProjectLibrary(
     state: TerminalsState, device: String?, page: ProjectPage?, current: String?, search: String,
     updateSearch: (String) -> Unit, switch: (String?) -> Unit, choose: (String) -> Unit,
+    searchFocus: FocusRequester, pin: (String, Boolean) -> Unit,
     add: () -> Unit, load: (String) -> Unit, unlock: (String) -> Unit, close: (() -> Unit)?, modifier: Modifier,
 ) {
     val target = state.sharing.starters.find { it.deviceId == device }
     val offline = device != null && target == null
     val enabled = !state.busy && !offline && target?.needsPassword != true
-    val matches = page?.rows.orEmpty().filter {
-        it.name.contains(search.trim(), true) || it.detail.contains(search.trim(), true)
+    val rows = page?.rows.orEmpty()
+    val query = search.trim()
+    val (pinned, folders) = remember(rows, query, device, state.projectPins) {
+        rows.filter { it.name.contains(query, true) || it.detail.contains(query, true) }
+            .partition { (device to it.id) in state.projectPins }
+    }
+    val list = rememberLazyListState()
+    LaunchedEffect(device, query) { list.scrollToItem(0) }
+    val missingPin = remember(rows, device, state.projectPins) {
+        state.projectPins.any { (source, id) -> source == device && rows.none { it.id == id } }
+    }
+    val offset = state.projectOffsets[device] ?: rows.size
+    val searchingMore = page?.more == true && !offline && target?.needsPassword != true &&
+        (query.isNotEmpty() || missingPin) && state.error == null
+    if (searchingMore && enabled) {
+        // Leave the picker interactive during the relay cooldown. Cancel on host change or close.
+        LaunchedEffect(device, offset) {
+            delay(REMOTE_PROJECT_INTERVAL_MS)
+            load(offset.toString())
+        }
     }
     Column(modifier.fillMaxHeight().background(panel).padding(horizontal = 12.dp)) {
         Row(Modifier.fillMaxWidth().padding(start = 8.dp, top = 6.dp, bottom = 6.dp),
@@ -176,8 +208,8 @@ private fun ProjectLibrary(
                 ProjectSymbol(Symbol.PLUS, if (enabled) colors.primary else colors.onSurfaceVariant)
             }
         }
-        ProjectSearch(search, updateSearch)
-        LazyColumn(Modifier.fillMaxWidth().weight(1f), contentPadding = PaddingValues(bottom = 16.dp)) {
+        ProjectSearch(search, updateSearch, searchFocus)
+        LazyColumn(Modifier.fillMaxWidth().weight(1f), state = list, contentPadding = PaddingValues(bottom = 16.dp)) {
             item {
                 Text("Computers", Modifier.padding(start = 9.dp, top = 20.dp, bottom = 6.dp),
                     color = colors.onSurfaceVariant, style = type.titleSmall)
@@ -193,7 +225,8 @@ private fun ProjectLibrary(
             item {
                 HorizontalDivider(Modifier.padding(top = 14.dp), color = colors.outlineVariant)
                 Row(Modifier.fillMaxWidth().padding(start = 9.dp), verticalAlignment = Alignment.CenterVertically) {
-                    Text("Folders", Modifier.weight(1f), style = type.titleSmall, color = colors.onSurfaceVariant)
+                    Text(if (pinned.isNotEmpty() && target?.needsPassword != true) "Pinned" else "Folders",
+                        Modifier.weight(1f), style = type.titleSmall, color = colors.onSurfaceVariant)
                     IconButton({ load("") }, enabled = enabled,
                         modifier = Modifier.semantics { contentDescription = "Refresh projects" }) {
                         ProjectSymbol(Symbol.REFRESH, colors.onSurfaceVariant)
@@ -222,28 +255,24 @@ private fun ProjectLibrary(
                     AppButton(::submit, enabled = valid, modifier = Modifier.fillMaxWidth()) { Text("Unlock projects") }
                 }
             } else {
-                items(matches, key = { it.id }) { row ->
-                    val chosen = current == row.id
-                    val tint = if (chosen) colors.onPrimary else colors.onSurface
-                    Row(Modifier.fillMaxWidth().testTag("project-${row.id}").clip(RoundedCornerShape(9.dp))
-                        .background(if (chosen) colors.primary else Color.Transparent)
-                        .clickable(enabled = !state.busy) { choose(row.id) }.semantics { selected = chosen }
-                        .padding(horizontal = 10.dp, vertical = 9.dp),
-                        verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                        FolderMark(Modifier.size(25.dp), small = true, selected = chosen)
-                        Column(Modifier.weight(1f)) {
-                            Text(row.name, color = tint, style = type.titleMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                            Text(row.detail, color = if (chosen) tint else colors.onSurfaceVariant,
-                                style = type.bodyMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                        }
-                    }
+                items(pinned, key = { it.id }) { row ->
+                    ProjectFolder(row, current == row.id, true, !state.busy, choose, pin)
                 }
-                if (matches.isEmpty() && !state.busy) item {
-                    Text(if (search.isBlank()) "No folders listed" else "No matching folders",
+                if (pinned.isNotEmpty() && folders.isNotEmpty()) item {
+                    Text("Folders", Modifier.padding(start = 9.dp, top = 14.dp, bottom = 8.dp),
+                        style = type.titleSmall, color = colors.onSurfaceVariant)
+                }
+                items(folders, key = { it.id }) { row ->
+                    ProjectFolder(row, current == row.id, false, !state.busy, choose, pin)
+                }
+                if (searchingMore) item {
+                    Text("Loading more projects…", Modifier.padding(10.dp), style = type.bodyMedium, color = colors.onSurfaceVariant)
+                } else if (pinned.isEmpty() && folders.isEmpty() && !state.busy) item {
+                    Text(if (query.isEmpty()) "No folders listed" else "No matching folders",
                         Modifier.padding(10.dp), style = type.bodyMedium, color = colors.onSurfaceVariant)
                 }
-                if (page?.more == true) item {
-                    TextButton({ load(page.rows.size.toString()) }, enabled = enabled) { Text("Load more projects") }
+                if (page?.more == true && !searchingMore) item {
+                    TextButton({ load(offset.toString()) }, enabled = enabled) { Text("Load more projects") }
                 }
             }
         }
@@ -255,19 +284,48 @@ private fun ProjectLibrary(
 }
 
 @Composable
-private fun ProjectSearch(value: String, update: (String) -> Unit) {
+private fun ProjectFolder(
+    row: ProjectRow, chosen: Boolean, pinned: Boolean, enabled: Boolean,
+    choose: (String) -> Unit, pin: (String, Boolean) -> Unit,
+) {
+    val tint = if (chosen) colors.onPrimary else colors.onSurface
+    Row(Modifier.fillMaxWidth().testTag("project-${row.id}").clip(RoundedCornerShape(9.dp))
+        .background(if (chosen) colors.primary else Color.Transparent)
+        .clickable(enabled = enabled) { choose(row.id) }.semantics { selected = chosen }
+        .padding(start = 10.dp, end = 2.dp, top = 7.dp, bottom = 7.dp),
+        verticalAlignment = Alignment.CenterVertically) {
+        FolderMark(Modifier.size(25.dp), small = true, selected = chosen)
+        Column(Modifier.weight(1f).padding(start = 10.dp)) {
+            Text(row.name, color = tint, style = type.titleMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            Text(row.detail, color = if (chosen) tint else colors.onSurfaceVariant,
+                style = type.bodyMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
+        }
+        IconButton({ pin(row.id, !pinned) }, modifier = Modifier.size(36.dp).semantics {
+            contentDescription = if (pinned) "Unpin ${row.name}" else "Pin ${row.name}"
+        }) {
+            ProjectSymbol(if (pinned) Symbol.PINNED else Symbol.PIN, when {
+                chosen -> tint
+                pinned -> colors.primary
+                else -> colors.onSurfaceVariant.copy(alpha = .75f)
+            })
+        }
+    }
+}
+
+@Composable
+private fun ProjectSearch(value: String, update: (String) -> Unit, requester: FocusRequester) {
     var focus by remember { mutableStateOf(false) }
     val shape = RoundedCornerShape(9.dp)
     BasicTextField(value, update, singleLine = true, textStyle = type.bodyLarge.copy(color = colors.onSurface),
         cursorBrush = SolidColor(colors.primary),
-        modifier = Modifier.fillMaxWidth().semantics { contentDescription = "Search projects" }
+        modifier = Modifier.fillMaxWidth().focusRequester(requester).semantics { contentDescription = "Search projects" }
             .onFocusChanged { focus = it.isFocused }.background(paper, shape)
             .border(if (focus) 2.dp else 1.dp, if (focus) colors.primary else colors.outlineVariant, shape),
         decorationBox = { input ->
             Row(Modifier.heightIn(min = 38.dp).padding(horizontal = 10.dp), verticalAlignment = Alignment.CenterVertically) {
                 ProjectSymbol(Symbol.SEARCH, colors.onSurfaceVariant)
                 Box(Modifier.weight(1f).padding(start = 6.dp)) {
-                    if (value.isEmpty()) Text("Search projects", color = colors.onSurfaceVariant, style = type.bodyMedium)
+                    if (value.isEmpty()) Text("Search name or branch", color = colors.onSurfaceVariant, style = type.bodyMedium)
                     input()
                 }
                 if (value.isNotEmpty()) IconButton({ update("") }, modifier = Modifier.size(30.dp)
@@ -468,7 +526,7 @@ internal fun FolderMark(modifier: Modifier, small: Boolean = false, selected: Bo
     }
 }
 
-private enum class Symbol { PLUS, REFRESH, SEARCH, BRANCH, CHAT }
+private enum class Symbol { PLUS, REFRESH, SEARCH, BRANCH, CHAT, PIN, PINNED }
 
 @Composable
 private fun ProjectSymbol(symbol: Symbol, tint: Color) {
@@ -481,6 +539,22 @@ private fun ProjectSymbol(symbol: Symbol, tint: Color) {
                 Symbol.PLUS -> {
                     line(3f, 10f, 17f, 10f)
                     line(10f, 3f, 10f, 17f)
+                }
+                Symbol.PIN, Symbol.PINNED -> {
+                    val pin = Path().apply {
+                        moveTo(6f, 2f)
+                        lineTo(14f, 2f)
+                        lineTo(13f, 8f)
+                        lineTo(16f, 11f)
+                        lineTo(16f, 12f)
+                        lineTo(4f, 12f)
+                        lineTo(4f, 11f)
+                        lineTo(7f, 8f)
+                        close()
+                    }
+                    drawPath(pin, tint, style = stroke)
+                    if (symbol == Symbol.PINNED) drawPath(pin, tint)
+                    line(10f, 12f, 10f, 18f)
                 }
                 Symbol.SEARCH -> {
                     drawCircle(tint, 6f, Offset(8f, 8f), style = stroke)

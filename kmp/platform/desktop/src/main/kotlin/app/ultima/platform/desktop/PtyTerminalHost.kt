@@ -269,10 +269,11 @@ class PtyTerminalHost(
         private val ring = ByteArray(RING_BYTES)
         private var written = 0L
         private val collectors = mutableSetOf<Channel<ByteArray>>()
-        /** Made when a screen copy is first asked for, then fed with everything printed. */
-        private var mirror: ScreenMirror? = null
         @Volatile private var cols = 80
         @Volatile private var rows = 24
+        // Parse at the grid in effect when each chunk arrives. Replaying the ring at the
+        // first viewer's size can move cursor-addressed output or start inside an escape.
+        private val mirror = ScreenMirror(cols, rows)
 
         /** The user's own name for the session; wins over what the shell sets. */
         @Volatile var named: String? = null
@@ -356,7 +357,7 @@ class PtyTerminalHost(
             }
             synchronized(ring) {
                 for (byte in bytes) ring[(written++ % RING_BYTES).toInt()] = byte
-                mirror?.feed(bytes)
+                mirror.feed(bytes)
                 // Unlimited buffers: a slow collector delays itself, never the shell reader.
                 collectors.forEach { it.trySend(bytes) }
             }
@@ -365,11 +366,7 @@ class PtyTerminalHost(
         override val output: Flow<ByteArray> = replayThenLive(false) { kept() }
 
         override fun screenThenOutput(maxBytes: Int): Flow<ByteArray> = replayThenLive(true) {
-            val screen = mirror ?: ScreenMirror(cols, rows).also {
-                it.feed(kept())
-                mirror = it
-            }
-            screen.render(maxBytes)
+            mirror.render(maxBytes)
         }
 
         private fun kept(): ByteArray {
@@ -405,10 +402,12 @@ class PtyTerminalHost(
 
         override fun resize(cols: Int, rows: Int) {
             if (cols <= 0 || rows <= 0 || !process.isAlive) return
-            if (cols == this.cols && rows == this.rows) return
-            this.cols = cols
-            this.rows = rows
-            synchronized(ring) { mirror?.resize(cols, rows) }
+            synchronized(ring) {
+                if (cols == this.cols && rows == this.rows) return
+                mirror.resize(cols, rows)
+                this.cols = cols
+                this.rows = rows
+            }
             changed()
             try {
                 process.winSize = WinSize(cols, rows)

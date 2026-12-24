@@ -100,9 +100,16 @@ class DesktopProjects(
     suspend fun page(request: ProjectRequest, remote: Boolean, allowed: suspend () -> Boolean = { true }): ProjectPage = withContext(Dispatchers.IO) {
         require(request.valid())
         if (request.op.git) return@withContext git.run(request, resolve(request.id), allowed)
+        var moreFolders = false
         val rows = when (request.op) {
             ProjectOp.CREATE, ProjectOp.IMPORT -> listOf(register(request, remote))
-            ProjectOp.LIST -> snapshot().drop(request.offset).take(16).map { (id, path) -> row(id, path) }
+            ProjectOp.LIST -> {
+                val remaining = snapshot().drop(request.offset)
+                // Only the remote catalog needs to fit the encrypted exchange frame.
+                if (!remote) return@withContext ProjectPage(remaining.map { (id, path) -> row(id, path) })
+                moreFolders = remaining.size > 16
+                remaining.take(16).map { (id, path) -> row(id, path) }
+            }
             ProjectOp.CHATS -> codex.list(resolve(request.id), request.offset + 16).drop(request.offset)
             else -> throw SyncFailure("Invalid project operation.")
         }
@@ -111,7 +118,7 @@ class DesktopProjects(
             if (ProjectPage(page + next).encode().encodeToByteArray().size > 1480) break
             page.add(next)
         }
-        ProjectPage(page, rows.size > page.size)
+        ProjectPage(page, moreFolders || rows.size > page.size)
     }
 
     internal data class Launch(val path: Path, val command: List<String>, val chat: String?)

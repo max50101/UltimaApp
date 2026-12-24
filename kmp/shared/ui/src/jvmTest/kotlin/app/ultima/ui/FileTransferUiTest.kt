@@ -1,6 +1,8 @@
 package app.ultima.ui
 
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.ui.graphics.asSkiaBitmap
+import androidx.compose.ui.input.key.Key
 import androidx.compose.ui.test.*
 import app.ultima.domain.*
 import app.ultima.presentation.*
@@ -10,6 +12,48 @@ import org.jetbrains.skia.Image
 
 @OptIn(ExperimentalTestApi::class)
 class FileTransferUiTest {
+    @Test
+    fun pasteImageIsAvailableInBothInboxTabsButOnlyFilesInterceptsPaste() =
+        runDesktopComposeUiTest(width = 660, height = 750) {
+            val requests = mutableListOf<String?>()
+            setContent {
+                CompositionLocalProvider(LocalPasteImage provides { requests.add(it); Unit }) {
+                    InboxScreen(
+                        InboxState(status = InboxStatus(linked = true), recipient = "mac"), {},
+                        FileTransferView(status = FileTransferStatus(linked = true)),
+                    )
+                }
+            }
+            fun paste() = onRoot().performKeyInput {
+                keyDown(Key.MetaLeft)
+                pressKey(Key.V)
+                keyUp(Key.MetaLeft)
+            }
+            onNodeWithText("Paste image").assertIsDisplayed().performClick()
+            paste()
+            assertEquals(listOf<String?>("mac"), requests)
+            onNodeWithTag("inbox-tab-files").performClick()
+            onNodeWithText("Paste image").assertIsDisplayed().performClick()
+            paste()
+            assertEquals(listOf<String?>("mac", null, null), requests)
+        }
+
+    @Test
+    fun terminalFilesMenuOffersClipboardImageForTheSelectedComputer() =
+        runDesktopComposeUiTest(width = 1280, height = 800) {
+            val requests = mutableListOf<String?>()
+            val remote = RemoteTerminal("pc", "PC", "r1", "Shell", 120, 40)
+            setContent {
+                CompositionLocalProvider(LocalPasteImage provides { requests.add(it); Unit }) {
+                    TerminalsScreen(TerminalsState(filesAvailable = true, viewing = remote), {}, { _, _ -> })
+                }
+            }
+            onNodeWithText("Files").performClick()
+            onNodeWithText("Paste image…").assertIsDisplayed().performClick()
+            assertEquals(listOf<String?>("pc"), requests)
+        }
+
+
     @org.junit.Test(timeout = 30000)
     fun downloadRequiresExplicitSaveAndRevocationRequiresConfirmation() =
         runDesktopComposeUiTest(width = 1440, height = 1100) {

@@ -8,6 +8,7 @@ import com.jediterm.core.Color
 import com.jediterm.terminal.emulator.ColorPalette
 import com.jediterm.core.util.TermSize
 import com.jediterm.terminal.TerminalColor
+import com.jediterm.terminal.TerminalDisplay
 import com.jediterm.terminal.TerminalStarter
 import com.jediterm.terminal.TextStyle
 import com.jediterm.terminal.model.StyleState
@@ -155,6 +156,12 @@ class TerminalComponent(
 
     /** The widget with a panel that can be held to a given grid instead of its pixel size. */
     private inner class Widget : JediTermWidget(initial.columns, initial.rows, settings) {
+        override fun createTerminal(
+            display: TerminalDisplay,
+            textBuffer: TerminalTextBuffer,
+            styleState: StyleState,
+        ) = DesktopJediTerminal(display, textBuffer, styleState)
+
         override fun createTerminalPanel(
             settingsProvider: SettingsProvider,
             styleState: StyleState,
@@ -285,7 +292,7 @@ class TerminalComponent(
         }
 
         // Use the chosen font, never the temporary fit font, to calculate the requested grid.
-        // Only a sole writable creator can resize the host. Other viewers keep the fit fallback.
+        // The host checks which single writable viewer may resize the terminal. Other viewers keep the fit fallback.
         val preferred = base.toInt()
         settings.fontSize = base
         val cell = panel.refit()

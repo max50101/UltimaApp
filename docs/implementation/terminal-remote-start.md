@@ -136,6 +136,8 @@ Remote live access requires a confirmed device actively viewing that terminal wi
 
 While the sole writable creator watches a remote terminal, the host displays a snapshot at the creator’s grid size. Its window cannot resize the PTY until control returns. A reconnect rechecks the requested dimensions. On iPhone, vertical swipes send wheel events to a writable full-screen app that requests SGR mouse tracking. Ordinary shells and view-only terminals keep local scrolling.
 
+For terminals opened on the host, the host keeps its own size by default. When exactly one verified viewer is attached and typing is allowed, open **Terminal settings → Fit to viewer** on the host. This temporarily uses the viewer’s grid for that tab. Turning the switch off, disabling typing, disconnecting or attaching another viewer restores the host grid. The viewer gains no additional rights to close the terminal or access project history.
+
 ### Project activity
 
 Start Codex from **Projects**. New PNG and JPEG files published to the session appear automatically in Results. On desktop, open the live terminal’s **Results** window and select **Notify me**. You can close the window and switch screens. The watch ends when you disable it, leave the workspace or lose the shared session. A notification reports a completed Codex turn, which can include a question or a request for approval.

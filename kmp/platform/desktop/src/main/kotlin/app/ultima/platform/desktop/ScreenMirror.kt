@@ -12,7 +12,6 @@ import com.jediterm.terminal.emulator.mouse.MouseFormat
 import com.jediterm.terminal.emulator.mouse.MouseMode
 import com.jediterm.terminal.model.JediTerminal
 import com.jediterm.terminal.model.StyleState
-import com.jediterm.terminal.model.TerminalLine
 import com.jediterm.terminal.model.TerminalSelection
 import com.jediterm.terminal.model.TerminalTextBuffer
 import com.jediterm.terminal.util.CharUtils
@@ -20,6 +19,30 @@ import java.io.ByteArrayOutputStream
 import java.nio.ByteBuffer
 import java.nio.CharBuffer
 import java.nio.charset.CodingErrorAction
+
+/** Keep live widgets and late viewers consistent when a TUI paints a row with EL. */
+internal class DesktopJediTerminal(
+    display: TerminalDisplay,
+    private val buffer: TerminalTextBuffer,
+    private val styles: StyleState,
+) : JediTerminal(display, buffer, styles) {
+    override fun eraseInLine(mode: Int) {
+        if (styles.current.background == null || (mode != 0 && mode != 2)) {
+            return super.eraseInLine(mode)
+        }
+        // JediTerm ends EL at the last written cell. Extend it to the margin here,
+        // while we can still distinguish EL from an erase of a fixed number of cells.
+        buffer.lock()
+        try {
+            super.eraseInLine(mode)
+            val row = cursorPosition.y - 1
+            val start = buffer.getLine(row).length()
+            if (start < buffer.width) buffer.eraseCharacters(start, buffer.width, row)
+        } finally {
+            buffer.unlock()
+        }
+    }
+}
 
 /**
  * A terminal emulator without a window. It follows the raw output of one session so that the
@@ -37,7 +60,7 @@ internal class ScreenMirror(cols: Int, rows: Int) {
     private val buffer = TerminalTextBuffer(cols, rows, styles, HISTORY_LINES)
     private val pictures = PictureLayout()
     private val display = Display(pictures::clear)
-    private val terminal = JediTerminal(display, buffer, styles)
+    private val terminal = DesktopJediTerminal(display, buffer, styles)
     init {
         terminal.addCustomCommandListener { args ->
             if (args.firstOrNull() == PictureRef.TAG) {
@@ -99,7 +122,7 @@ internal class ScreenMirror(cols: Int, rows: Int) {
             val tail = ByteArrayOutputStream()
             if (alternate) tail.write("\u001b[?1049h\u001b[H".toByteArray())
             tail.write(display.mouseTracking().toByteArray())
-            for (row in 0 until rows) tail.write(line(buffer.getLine(row), row == rows - 1, true))
+            for (row in 0 until rows) tail.write(line(row, true))
             pictures.refs.value.forEach {
                 tail.write(("\u001b[${it.y};${it.x}H" + it.marker()).toByteArray())
             }
@@ -107,7 +130,7 @@ internal class ScreenMirror(cols: Int, rows: Int) {
             tail.write((sgr(styles.current) + "\u001b[${cursor.y};${cursor.x}H").toByteArray())
             if (!display.cursorShown) tail.write("\u001b[?25l".toByteArray())
 
-            var scrollback = (-history until 0).map { line(buffer.getLine(it), false, true) }
+            var scrollback = (-history until 0).map { line(it, true) }
             var size = tail.size() + scrollback.sumOf { it.size }
             while (size > maxBytes && scrollback.isNotEmpty()) {
                 size -= scrollback.first().size
@@ -116,7 +139,7 @@ internal class ScreenMirror(cols: Int, rows: Int) {
             if (size > maxBytes) {
                 // Even the screen alone is too large with colours: send its plain text.
                 val plain = ByteArrayOutputStream()
-                for (row in 0 until rows) plain.write(line(buffer.getLine(row), row == rows - 1, false))
+                for (row in 0 until rows) plain.write(line(row, false))
                 return plain.toByteArray().let { it.copyOf(minOf(it.size, maxBytes)) }
             }
             val out = ByteArrayOutputStream(size)
@@ -128,11 +151,12 @@ internal class ScreenMirror(cols: Int, rows: Int) {
         }
     }
 
-    private fun line(line: TerminalLine, last: Boolean, styled: Boolean): ByteArray {
+    private fun line(row: Int, styled: Boolean): ByteArray {
+        val line = buffer.getLine(row)
         val text = StringBuilder()
         var width = 0
-        // Cells never written are skipped at the end of a line and become spaces inside it.
-        val entries = line.entries.dropLastWhile { it.isNul }
+        // A cleared cell with a background is visible even at the end of the row.
+        val entries = line.entries.dropLastWhile { it.isNul && (!styled || it.style.background == null) }
         var current = TextStyle.EMPTY
         for (entry in entries) {
             if (styled && entry.style != current) {
@@ -146,10 +170,12 @@ internal class ScreenMirror(cols: Int, rows: Int) {
             width += entry.length
         }
         if (styled && current != TextStyle.EMPTY) text.append("\u001b[0m")
-        if (line.isWrapped) {
-            // A wrapped line continues on the next one without a line break; it must be full.
-            repeat(buffer.width - width) { text.append(' ') }
-        } else if (!last) text.append("\r\n")
+        if (line.isWrapped) repeat((buffer.width - width).coerceAtLeast(0)) { text.append(' ') }
+        // Autowrap is deferred until the next printable character. An erased continuation
+        // has none, so its CR would otherwise cancel the wrap and shift later replies up.
+        if (row < buffer.height - 1 && (!line.isWrapped || buffer.getLine(row + 1).text.isEmpty())) {
+            text.append("\r\n")
+        }
         return text.toString().toByteArray()
     }
 
@@ -216,8 +242,10 @@ internal class ScreenMirror(cols: Int, rows: Int) {
         }
 
         override fun readNonControlCharacters(maxChars: Int): String {
-            val all = CharArray(chars.length - position).also { chars.getChars(position, chars.length, it, 0) }
-            val text = CharUtils.getNonControlCharacters(maxChars, all, 0, all.size)
+            // Copy at most one run, not the entire remaining PTY chunk for each style change.
+            val count = minOf(maxChars.coerceAtLeast(0), chars.length - position)
+            val run = CharArray(count).also { chars.getChars(position, position + count, it, 0) }
+            val text = CharUtils.getNonControlCharacters(count, run, 0, count)
             position += text.length
             return text
         }

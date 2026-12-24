@@ -2,6 +2,7 @@ package app.ultima.data
 
 import app.cash.sqldelight.db.SqlDriver
 import app.ultima.data.db.UltimaDatabase
+import app.ultima.domain.ProjectRequest
 import app.ultima.domain.TERMINAL_FONT_MAX
 import app.ultima.domain.TERMINAL_FONT_MIN
 import app.ultima.domain.TerminalPreferences
@@ -73,7 +74,29 @@ class SqlTerminalSettings(driver: SqlDriver, private val dispatcher: CoroutineDi
             }
         }
 
+    override suspend fun loadProjectPins(): Set<Pair<String?, String>> = withContext(dispatcher) {
+        val value = q.all().executeAsList().firstOrNull { it.name == PROJECT_PINS }?.value_.orEmpty()
+        value.lineSequence().mapNotNull { line ->
+            val device = line.substringBefore(':')
+            val project = line.substringAfter(':', "")
+            if (ProjectRequest.uuid.matches(device) && ProjectRequest.uuid.matches(project) && project != ProjectRequest.ROOT)
+                device.takeUnless { it == ProjectRequest.ROOT } to project
+            else null
+        }.toSet()
+    }
+
+    override suspend fun saveProjectPins(pins: Set<Pair<String?, String>>) = withContext(dispatcher) {
+        val value = pins.joinToString("\n") { (device, project) ->
+            require(device == null || (ProjectRequest.uuid.matches(device) && device != ProjectRequest.ROOT))
+            require(ProjectRequest.uuid.matches(project) && project != ProjectRequest.ROOT)
+            "${device ?: ProjectRequest.ROOT}:$project"
+        }
+        q.put(PROJECT_PINS, value)
+        Unit
+    }
+
     internal companion object {
+        private const val PROJECT_PINS = "terminal.project_pins"
         const val LIMIT = 5
         private const val START_FAILURES = "terminal.start_failures"
         private const val START_NEW = "terminal.start_new"

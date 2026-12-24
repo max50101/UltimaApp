@@ -283,8 +283,12 @@ internal fun DesktopApplication(controller: DesktopController, exit: () -> Unit)
                                 }
                             }
                         }
+                        val pasteAvailable = !state.locked && WorkspaceDestination.INBOX !in activityState.hidden
                         key(state.directory) {
-                            androidx.compose.runtime.CompositionLocalProvider(app.ultima.ui.LocalResults provides resultButton) {
+                            androidx.compose.runtime.CompositionLocalProvider(
+                                app.ultima.ui.LocalResults provides resultButton,
+                                app.ultima.ui.LocalPasteImage provides if (pasteAvailable) key(owner) { rememberImagePaste(session, terminalState.sharing) } else null,
+                            ) {
                             DesktopWorkspaceScreen(
                                 boardState,
                                 activityState,
@@ -326,9 +330,9 @@ internal fun DesktopApplication(controller: DesktopController, exit: () -> Unit)
                                     val controlled = terminalState.sharing.shares[terminal.id]?.viewerControlsSize == true
                                     val fromRemote = terminal.id in terminalState.sharing.startedFrom
                                     TerminalSurface(
-                                        widgets.get(terminal.id, size.takeIf { controlled }) {
+                                        widgets.get(terminal.id, size.takeIf { controlled }) { restoring ->
                                             session.terminalIo(terminal.id)?.let { io ->
-                                                val local = if (fromRemote || controlled) LocalTerminalView(io, controlled) else io
+                                                val local = if (fromRemote || controlled || restoring) LocalTerminalView(io, controlled) else io
                                                 TerminalComponent(local, grid = if (controlled) kotlinx.coroutines.flow.emptyFlow() else null,
                                                     font = terminalFont, initialGrid = size,
                                                     pictureRequest = { query -> session.results(null, "S:${terminal.id}", query) })
@@ -385,7 +389,9 @@ internal fun DesktopApplication(controller: DesktopController, exit: () -> Unit)
                                             terminalFrame = window
                                             onDispose { terminalFrame = null }
                                         }
-                                        content()
+                                        androidx.compose.runtime.CompositionLocalProvider(
+                                            app.ultima.ui.LocalPasteImage provides if (pasteAvailable) key(owner) { rememberImagePaste(session, terminalState.sharing) } else null,
+                                        ) { content() }
                                     }
                                 },
                                 terminalFullscreen = fullscreen,

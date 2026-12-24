@@ -3,6 +3,7 @@ package app.ultima.ui
 import androidx.compose.material3.Text
 import androidx.compose.runtime.*
 import androidx.compose.ui.graphics.asSkiaBitmap
+import androidx.compose.ui.input.key.*
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.unit.Density
 import java.io.File
@@ -99,6 +100,67 @@ class TerminalsScreenTest {
             assertEquals(music.id, assertIs<TerminalsIntent.Project>(events.last()).request.id)
             onNodeWithTag("navigation-TERMINALS").performClick()
             assertEquals(TerminalsIntent.CloseProjects, events.last())
+        }
+
+    @org.junit.Test(timeout = 30000)
+    @OptIn(androidx.compose.ui.InternalComposeUiApi::class)
+    fun pinningDoesNotChooseTheFolderAndSearchIncludesBothGroups() =
+        runDesktopComposeUiTest(width = 1160, height = 850) {
+            var state by mutableStateOf(library())
+            setContent {
+                WorkspaceTheme {
+                    ProjectsWorkspace(state) { action ->
+                        if (action is TerminalsIntent.PinProject) {
+                            val key = action.device to action.id
+                            state = state.copy(projectPins = if (action.pinned) state.projectPins + key else state.projectPins - key)
+                        }
+                    }
+                }
+            }
+            onNodeWithContentDescription("Pin AiMusic").performClick()
+            onNodeWithText("Pinned").assertIsDisplayed()
+            onNodeWithContentDescription("Unpin AiMusic").assertIsDisplayed()
+            onNodeWithTag("project-${app.id}").assertIsSelected()
+            onAllNodesWithTag("project-${music.id}").assertCountEquals(1)
+            assertTrue(onNodeWithTag("project-${music.id}").fetchSemanticsNode().boundsInRoot.top <
+                onNodeWithTag("project-${app.id}").fetchSemanticsNode().boundsInRoot.top)
+            saveProjects("pinned")
+            onRoot().performKeyPress(KeyEvent(Key.F, KeyEventType.KeyDown, isCtrlPressed = true))
+            val field = onNodeWithContentDescription("Search projects")
+            field.assertIsFocused().performTextInput(" PLAYER ")
+            onNodeWithTag("project-${app.id}").assertDoesNotExist()
+            onNodeWithContentDescription("Unpin AiMusic").assertIsDisplayed()
+            field.performTextReplacement("ultima")
+            onNodeWithText("Pinned").assertDoesNotExist()
+            onNodeWithTag("project-${app.id}").assertIsDisplayed()
+            onNodeWithContentDescription("Clear search").performClick()
+            onNodeWithContentDescription("Unpin AiMusic").performClick()
+            onNodeWithText("Pinned").assertDoesNotExist()
+            onNodeWithContentDescription("Pin AiMusic").assertIsDisplayed()
+        }
+
+    @org.junit.Test(timeout = 30000)
+    fun remotePinsLoadTheNextPageWithoutReusingLocalPinsOrSkippingNewImports() =
+        runDesktopComposeUiTest(width = 1160, height = 850) {
+            val events = mutableListOf<TerminalsIntent>()
+            val local = library()
+            var state by mutableStateOf(local.copy(
+                sharing = TerminalSharingStatus(starters = listOf(RemoteStarter("mac", "MacBook Air", false))),
+                projectPins = setOf("mac" to music.id),
+                projectOffsets = mapOf("mac" to 1),
+                projects = local.projects + ("mac" to ProjectPage(listOf(local.projects.getValue(null).rows.last(), app), true)),
+            ))
+            setContent { WorkspaceTheme { ProjectsWorkspace(state, events::add) } }
+            onNodeWithText("Pinned").assertDoesNotExist()
+            onNodeWithText("MacBook Air").performClick()
+            onNodeWithText("Loading more projects…").assertIsDisplayed()
+            mainClock.advanceTimeBy(REMOTE_PROJECT_INTERVAL_MS + 100)
+            val next = assertIs<TerminalsIntent.Project>(events.last())
+            assertEquals("mac", next.device)
+            assertEquals(ProjectRequest(ProjectOp.LIST, argument = "1"), next.request)
+            state = state.copy(projects = local.projects + ("mac" to local.projects.getValue(null)))
+            onNodeWithContentDescription("Unpin AiMusic").assertIsDisplayed()
+            onNodeWithText("Pinned").assertIsDisplayed()
         }
 
     @org.junit.Test(timeout = 30000)
@@ -353,6 +415,26 @@ class TerminalsScreenTest {
             onNodeWithText("Open Inbox files").performClick()
             onNodeWithText("Send a file").assertIsDisplayed()
             onNodeWithText("New message").assertDoesNotExist()
+        }
+
+    @org.junit.Test(timeout = 30000)
+    fun hostCanFitOnlyTheCurrentWritableViewer() =
+        runDesktopComposeUiTest(width = 1400, height = 900) {
+            val events = mutableListOf<TerminalsIntent>()
+            var share by mutableStateOf(TerminalShare(listOf("mac", "phone"), 1, typing = true))
+            setContent {
+                val status = TerminalSharingStatus(true, RelayState.ONLINE, mapOf("t1" to share),
+                    listOf(PairedDevice("mac", "Mac", false)))
+                TerminalsScreen(TerminalsState(sessions(1), "t1", sharing = status), events::add, { _, _ -> })
+            }
+            onNodeWithContentDescription("Terminal settings").performClick()
+            onNodeWithContentDescription("Fit to viewer").assertDoesNotExist()
+            share = share.copy(fitCandidate = "mac")
+            onNodeWithContentDescription("Fit to viewer").assertIsOff().performClick()
+            assertEquals(TerminalsIntent.FitToViewer("t1", "mac", true), events.last())
+            share = share.copy(viewerControlsSize = true)
+            onNodeWithContentDescription("Fit to viewer").assertIsOn().performClick()
+            assertEquals(TerminalsIntent.FitToViewer("t1", "mac", false), events.last())
         }
 
     private fun sessions(count: Int) =

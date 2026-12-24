@@ -295,11 +295,47 @@ class TerminalsPresenterTest {
         var failing = false
 
         override suspend fun load() = saved
+        var pins = emptySet<Pair<String?, String>>()
+        override suspend fun loadProjectPins() = pins
+        override suspend fun saveProjectPins(pins: Set<Pair<String?, String>>) {
+            if (failing) error("disk full")
+            this.pins = pins
+        }
 
         override suspend fun save(preferences: TerminalPreferences) {
             if (failing) error("disk full")
             saved = preferences
         }
+    }
+
+    @Test
+    fun projectPinsSurviveRestartAndFailedChangesWithoutChangingTheRemotePolicy() = runBlocking {
+        val project = ProjectRow("10000000-0000-0000-0000-000000000001", "App", "main")
+        val host = object : TerminalHost by Host() {
+            override suspend fun projects(request: ProjectRequest, remote: Boolean, allowed: suspend () -> Boolean) =
+                ProjectPage(listOf(project))
+        }
+        val store = Stored(TerminalPreferences(shareNew = true, typeNew = true, startNew = true))
+        val presenter = TerminalsPresenter(host, settings = store)
+        presenter.handle(TerminalsIntent.Project(null, ProjectRequest(ProjectOp.LIST)))
+        presenter.handle(TerminalsIntent.PinProject("other", project.id, true))
+        assertTrue(store.pins.isEmpty())
+        presenter.handle(TerminalsIntent.PinProject(null, project.id, true))
+        assertEquals(setOf<Pair<String?, String>>(null to project.id), store.pins)
+        assertTrue(store.saved.startNew)
+        val reopened = TerminalsPresenter(host, settings = store)
+        val job = launch { reopened.run() }
+        withTimeout(3000) { reopened.state.first { it.projectPins == store.pins } }
+        reopened.handle(TerminalsIntent.Project(null, ProjectRequest(ProjectOp.LIST)))
+        store.failing = true
+        reopened.handle(TerminalsIntent.PinProject(null, project.id, false))
+        assertNotNull(reopened.state.value.error)
+        assertEquals(1, reopened.state.value.projectPins.size)
+        store.failing = false
+        reopened.handle(TerminalsIntent.PinProject(null, project.id, false))
+        assertNull(reopened.state.value.error)
+        assertTrue(store.pins.isEmpty())
+        job.cancelAndJoin()
     }
 
     @Test

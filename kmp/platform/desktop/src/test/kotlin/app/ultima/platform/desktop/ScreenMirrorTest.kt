@@ -47,6 +47,33 @@ class ScreenMirrorTest {
     }
 
     @Test
+    fun clearedWrapContinuationDoesNotPullTheReplyUpOneRow() {
+        val prompt = "я".repeat(24)
+        val source = mirror(prompt + "аб$esc[2;1H$esc[2K$esc[3;1HОтвет", 24, 5)
+        assertContains(source.text(), "$prompt\r\n\r\nОтвет")
+        assertReproduces(source, 24, 5)
+    }
+
+    @Test
+    fun erasedMessageBackgroundIncludesEmptyRowsAndTheRightMargin() {
+        val colour = "$esc[48;2;56;59;70m"
+        val source = mirror(
+            "$colour$esc[2K\r\n› запрос$esc[K\r\n$esc[2K$esc[0m\r\n  Ответ\r\n" +
+                "старый текст\r$colour› новый$esc[K$esc[0m",
+            24, 5
+        )
+        fun shaded(text: String) = "$esc[0;48;2;56;59;70m" + text.padEnd(24) + "$esc[0m"
+        val rows = listOf(shaded(""), shaded("› запрос"), shaded(""), "  Ответ", shaded("› новый"))
+        assertContains(source.text(), rows.joinToString("\r\n"))
+        assertReproduces(source, 24, 5)
+
+        val partial = mirror("$colour› запрос$esc[0m\r\n  Ответ")
+        assertContains(partial.text(), "› запрос$esc[0m\r\n  Ответ")
+        val cells = mirror("› запрос$colour$esc[3X$esc[0m\r\n  Ответ")
+        assertContains(cells.text(), "› запрос$esc[0;48;2;56;59;70m   $esc[0m\r\n  Ответ")
+    }
+
+    @Test
     fun aSequenceOrCharacterSplitBetweenChunksGivesTheSameScreen() {
         val bytes = "ab$esc[1;32mgreen ü 日$esc[0m$esc[2;3Hmoved$esc]0;title${7.toChar()}end".toByteArray()
         val whole = ScreenMirror(40, 6).apply { feed(bytes) }
