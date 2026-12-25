@@ -327,12 +327,44 @@ struct ProjectResults {
     }
 }
 
+enum HostDesktopStatus: String {
+    case signedIn = "DESKTOP_SIGNED_IN", locked = "DESKTOP_LOCKED", greeter = "DESKTOP_GREETER", unknown = "DESKTOP_UNKNOWN"
+
+    init(capabilities: [String]) {
+        let markers = capabilities.filter { $0.hasPrefix("DESKTOP_") }
+        self = markers.count == 1 ? Self(rawValue: markers[0]) ?? .unknown : .unknown
+    }
+
+    static func rustDeskID(in capabilities: [String]) -> String? {
+        let entries = capabilities.filter { $0.hasPrefix("RUSTDESK_") }
+        guard entries.count == 1 else { return nil }
+        let id = String(entries[0].dropFirst("RUSTDESK_".count))
+        return id.wholeMatch(of: /[0-9]{6,12}/) != nil ? id : nil
+    }
+
+    var title: String {
+        switch self {
+        case .signedIn: "Signed in"
+        case .locked: "Locked"
+        case .greeter: "Sign-in screen"
+        case .unknown: "Unknown"
+        }
+    }
+}
+
 enum ComputerCommand: String, CaseIterable {
     case status = "STATUS", app = "RESTART_APP", server = "RESTART_SERVER", reboot = "REBOOT", powerOff = "POWER_OFF"
+    case lockDesktop = "LOCK_DESKTOP"
+
+    func available(in capabilities: [String]) -> Bool {
+        self != .status && capabilities.contains(rawValue) &&
+            (self != .lockDesktop || HostDesktopStatus(capabilities: capabilities) == .signedIn)
+    }
 
     var title: String {
         switch self {
         case .status: "Refresh"
+        case .lockDesktop: "Lock desktop"
         case .app: "Restart Ultima"
         case .server: "Restart server"
         case .reboot: "Restart computer"

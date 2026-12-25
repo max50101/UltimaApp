@@ -5,6 +5,8 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.graphics.asSkiaBitmap
 import androidx.compose.ui.input.key.*
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalUriHandler
+import androidx.compose.ui.platform.UriHandler
 import androidx.compose.ui.unit.Density
 import java.io.File
 import org.jetbrains.skia.Image
@@ -15,6 +17,64 @@ import kotlin.test.*
 
 @OptIn(ExperimentalTestApi::class)
 class TerminalsScreenTest {
+    @org.junit.Test(timeout = 30000)
+    fun computerSignInOnlyOpensAnExplicitNumericRustDeskLinkOnClick() = runDesktopComposeUiTest(width = 820, height = 750) {
+        val links = mutableListOf<String>()
+        val handler = object : UriHandler {
+            override fun openUri(uri: String) {
+                links.add(uri)
+                throw IllegalArgumentException("No handler")
+            }
+        }
+        val events = mutableListOf<TerminalsIntent>()
+        val host = RemoteStarter("host", "Office", password = true, remembered = true)
+        var state by mutableStateOf(TerminalsState(sharing = TerminalSharingStatus(
+            linked = true, relay = RelayState.ONLINE, starters = listOf(host))))
+        setContent {
+            CompositionLocalProvider(LocalUriHandler provides handler) {
+                TerminalTheme { TerminalSidebar(state, events::add, {}, {}, {}) }
+            }
+        }
+        onNodeWithText("Computer status · Office").performClick()
+        val status = assertIs<TerminalsIntent.Computer>(events.single())
+        val token = "12345678-0000-0000-0000-123456789abc"
+        state = state.copy(computer = ComputerResult(status.request, ComputerReport.parse(
+            "$token|3600|2|10|20|4000|ok|ok|ok|ok|ok|DESKTOP_GREETER,RUSTDESK_123456789")))
+        onNodeWithText("Sign-in screen").assertExists()
+        assertTrue(links.isEmpty())
+        onNodeWithText("Open RustDesk · 123456789").performClick()
+        assertEquals(listOf("rustdesk://connection/new/123456789"), links)
+        onNodeWithText("Open RustDesk manually", substring = true).assertExists()
+        assertEquals(1, events.size)
+    }
+
+    @org.junit.Test(timeout = 30000)
+    fun computerLockRequiresConfirmationAndDoesNotAssumeSuccess() = runDesktopComposeUiTest(width = 820, height = 750) {
+        val events = mutableListOf<TerminalsIntent>()
+        val host = RemoteStarter("host", "Office", password = true, remembered = true)
+        var state by mutableStateOf(TerminalsState(sharing = TerminalSharingStatus(
+            linked = true, relay = RelayState.ONLINE, starters = listOf(host))))
+        setContent { TerminalTheme { TerminalSidebar(state, events::add, {}, {}, {}) } }
+        onNodeWithText("Computer status · Office").performClick()
+        val status = assertIs<TerminalsIntent.Computer>(events.single())
+        val token = "12345678-0000-0000-0000-123456789abc"
+        state = state.copy(computer = ComputerResult(status.request, ComputerReport.parse(
+            "$token|3600|2|10|20|4000|ok|ok|ok|ok|ok|DESKTOP_SIGNED_IN,LOCK_DESKTOP")))
+        onNodeWithText("Lock desktop…").performClick()
+        onNodeWithText("Lock desktop").assertIsNotEnabled()
+        onNode(hasSetTextAction()).performTextInput("test phrase")
+        onNodeWithText("Lock desktop").performClick()
+        val lock = assertIs<TerminalsIntent.Computer>(events.last())
+        assertEquals(ComputerCommand.LOCK_DESKTOP, lock.command)
+        assertEquals(token, lock.token)
+        state = state.copy(computer = ComputerResult(lock.request, null))
+        onNodeWithText("Lock requested.", substring = true).assertExists()
+        onNodeWithText("Locked").assertDoesNotExist()
+        state = state.copy(sharing = TerminalSharingStatus(linked = true, relay = RelayState.OFFLINE))
+        onNodeWithText("Offline").assertExists()
+        onNodeWithText("Lock desktop…").assertDoesNotExist()
+    }
+
     @org.junit.Test(timeout = 30000)
     fun computerControlNeedsNewPasswordAndExplicitConfirmation() = runDesktopComposeUiTest(width = 820, height = 750) {
         val events = mutableListOf<TerminalsIntent>()
@@ -28,7 +88,9 @@ class TerminalsScreenTest {
         assertEquals(ComputerCommand.STATUS, request.command)
         val token = "12345678-0000-0000-0000-123456789abc"
         state = state.copy(computer = ComputerResult(request.request, ComputerReport.parse(
-            "$token|3600|2|10|20|4000|ok|ok|ok|ok|ok|RESTART_APP")))
+            "$token|3600|2|10|20|4000|ok|ok|ok|ok|ok|DESKTOP_SIGNED_IN,LOCK_DESKTOP,RESTART_APP")))
+        onNodeWithText("Signed in").assertExists()
+        onNodeWithText("Lock desktop…").assertExists()
         onNodeWithText("Shut down…").assertDoesNotExist()
         onNodeWithText("Restart Ultima…").performClick()
         onNodeWithText("Restart Ultima").assertIsNotEnabled()

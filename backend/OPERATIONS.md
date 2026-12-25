@@ -297,7 +297,18 @@ python3 -I ~/.local/lib/ultima/vpn-watchdog.py --host-report
   over password-protected Remote Start. Samples older than 75 seconds are stale.
   The terminal host is reachable if it can answer the encrypted request. The
   report includes uptime, a short CPU sample, memory, home disk space and service
-  checks. The PC must be reachable through the relay.
+  checks. The PC must be reachable through the relay. The desktop row shows the
+  local LightDM seat at the time of the request. Signed in and Locked are based
+  on the user's logind session and its LockedHint. Sign-in screen means the
+  greeter is active without a confirmed locked session. Unknown includes older
+  hosts, another active user, missing logind and session transitions. Offline
+  indicates lost connectivity, which does not establish whether the PC is on.
+- Add `desktop-lock` to allow a lock request for the user's active local
+  graphical LightDM session. This is separate from restart and power controls.
+  The host checks the active session again and immediately asks logind to lock
+  that session. Refresh to see the reported state. The desktop must handle the
+  lock signal. Locking does not revoke Ultima access or close shared apps.
+  There is no unlock or password submission command in this channel.
 - Add `recovery` for automatic local recovery. After 90 seconds of API failures
   a running registered backend can be restarted if PostgreSQL is healthy and
   the failure is confirmed again. TLS errors and missing LAN addresses are excluded.
@@ -316,9 +327,72 @@ Open **Terminals → Computer status** on a confirmed Mac or iPhone, with Remote
 Start and its password enabled on the PC. A status response grants a one-use
 token for at most 60 seconds on the same connection. For each action the client
 requires confirmation and another password entry. Refresh if the grant expires.
-The reply confirms scheduling, not completion. The user manager attempts the
-action after five seconds. Verify recovery by reconnecting. A host whose relay
+The reply acknowledges the request. The user manager attempts restart and power
+actions after five seconds. Verify recovery by reconnecting. A host whose relay
 or terminal service is already down requires local recovery or another access path.
+
+#### Update or roll back desktop status and locking
+
+On an existing monitored PC, build the desktop packages first. The boot host
+uses the local distributable through its existing symlink. Start the new desktop
+build when you can close your current terminals. Upgrade the helper as the
+desktop user from the repository root. Keep a backup for rollback.
+
+```sh
+(
+  set -eu
+  umask 077
+  helper="$HOME/.local/lib/ultima/vpn-watchdog.py"
+  access="$HOME/.config/ultima/host-access"
+  grep -qx monitor "$access"
+  test ! -e "$helper.before-desktop"
+  install -m 700 "$helper" "$helper.before-desktop"
+  install -m 700 backend/scripts/vpn-watchdog.py "$helper.new"
+  python3 -I "$helper.new" --host-report
+  mv -T "$helper.new" "$helper"
+)
+```
+
+For status alone stop here. To enable locking, add a separate line
+`desktop-lock` to `~/.config/ultima/host-access`. Remove that line to revoke it.
+No elevated permissions or display manager restart are needed. To restore
+the previous helper after revoking the option, run the following.
+
+```sh
+helper="$HOME/.local/lib/ultima/vpn-watchdog.py"
+install -m 700 "$helper.before-desktop" "$helper.new" && mv -T "$helper.new" "$helper"
+```
+
+#### Optional physical sign-in through RustDesk
+
+This option gives RustDesk independent access to the whole computer, including
+the login screen. Its default network can work outside the Ultima VPN. Ultima
+device revocation, Disconnect all, lock and app permissions do not revoke this
+access. Skip it if the PC must only be accessible through the VPN.
+
+1. With the owner present and consenting, use the [official Linux package](https://rustdesk.com/docs/en/client/linux/)
+   and enable the system service. The Debian installer can start it immediately.
+   Configure unattended access locally in RustDesk with a separate strong
+   password. Disable unneeded permissions, including file transfer and clipboard
+   sharing. Keep automatic login off. Do not put passwords in links or host files.
+2. Verify RustDesk access from the intended client while still at the PC.
+   Check its numeric ID against the PC. Add one line of the form
+   `rustdesk-id=123456789` to the PC's private `~/.config/ultima/host-access`,
+   replacing the example with the actual ID (6 to 12 ASCII digits without spaces).
+   Keep `monitor` enabled. The updated helper must be installed as described above.
+3. On a confirmed Mac or iPhone with RustDesk installed open **Terminals →
+   Computer status → Open RustDesk**. Check the ID before connecting. Only the ID
+   is passed to the OS URL handler. Authenticate in RustDesk, then sign in at
+   the physical Linux login screen. Choose Pantheon Classic (X11) for Apps.
+   The monitor is visible locally. The login may close boot terminals.
+4. Disconnect the console, return to Ultima and wait for desktop startup and
+   reconnection. Refresh the status and test Apps. Validate locking and a cold
+   boot separately while still at the PC. Wayland login screens may require
+   DRM support and compatible graphics drivers per the Linux guide.
+
+Remove the ID line and refresh to hide the shortcut. To revoke remote access,
+end sessions in RustDesk and disable unattended access and its system service
+on the PC, or uninstall it. Removing the shortcut alone leaves RustDesk running.
 
 #### Opt in to recovery of a stalled AmneziaVPN desktop client
 
@@ -340,7 +414,12 @@ line first. Removing that line alone returns to monitoring on the next sample.
 The client service only starts on demand. Leave it disabled at login.
 
 After 90 seconds of failed VPN samples and no incoming bytes, the watchdog
-rechecks the probe, selected profile, client process and journal. It skips
+rechecks the probe, selected profile, client process and journal. If the VPN
+was healthy immediately before suspend and its address is missing on wake,
+the first attempt requires 30 seconds of failed samples and no incoming bytes.
+Sleep time never counts towards this delay. An idle interface without an IPv4
+address, or a down interface with the expected address, can be recovered.
+A different IPv4 address on that interface blocks the restart. It skips
 recovery if the desktop is unavailable, the LAN address is missing, the client
 is closed, or the latest relevant event indicates disconnect or unknown intent.
 It queues a launch 12 seconds ahead, then signals the client's main thread to

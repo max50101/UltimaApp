@@ -100,7 +100,7 @@ struct LiveTerminals: View {
         NavigationStack {
             Group {
                 if workspace.route.offline {
-                    ContentUnavailableView("Waiting for a network", systemImage: "wifi.slash",
+                    ContentUnavailableView("Offline", systemImage: "wifi.slash",
                         description: Text("Ultima will reconnect when Wi-Fi or cellular data returns."))
                 } else if let failure {
                     ContentUnavailableView {
@@ -1367,6 +1367,7 @@ private struct ComputerPanel: View {
     let needsPassword: Bool
     let send: @MainActor (StartAction, String) async throws -> [String]
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.openURL) private var openURL
     @State private var password = ""
     @State private var report: [String] = []
     @State private var pending: ComputerCommand?
@@ -1374,11 +1375,28 @@ private struct ComputerPanel: View {
     @State private var message = ""
     @State private var lastRequest: ContinuousClock.Instant?
 
+    private var capabilities: [String] {
+        report.count == 12 ? report[11].components(separatedBy: ",") : []
+    }
+
     var body: some View {
         NavigationStack {
             Form {
                 Section(name) {
                     if report.count == 12 {
+                        LabeledContent("Desktop", value: HostDesktopStatus(capabilities: capabilities).title)
+                        if let id = HostDesktopStatus.rustDeskID(in: capabilities),
+                           let url = URL(string: "rustdesk://connection/new/\(id)") {
+                            Button("Open RustDesk · \(id)", systemImage: "arrow.up.forward.app") {
+                                password = ""
+                                message = ""
+                                openURL(url) { opened in
+                                    if !opened { message = "Open RustDesk manually and enter ID \(id)." }
+                                }
+                            }.disabled(operation != nil)
+                            Text("Verify the ID before signing in. The physical screen will be visible.")
+                                .font(.footnote).foregroundStyle(.secondary)
+                        }
                         let minutes = (UInt64(report[1]) ?? 0) / 60
                         LabeledContent("Uptime", value: "\(minutes / 60)h \(minutes % 60)m")
                         LabeledContent("CPU", value: "\(report[2])%")
@@ -1401,7 +1419,7 @@ private struct ComputerPanel: View {
                 }
                 if report.count == 12 {
                     ForEach(ComputerCommand.allCases, id: \.rawValue) { command in
-                        if command != .status && report[11].components(separatedBy: ",").contains(command.rawValue) {
+                        if command.available(in: capabilities) {
                             Button(command.title, role: .destructive) { password = ""; pending = command }
                                 .disabled(operation != nil)
                         }
@@ -1416,8 +1434,12 @@ private struct ComputerPanel: View {
                     SecureField("Remote Start password", text: $password)
                     Button(command.title, role: .destructive) { request(command) }.disabled(password.isEmpty)
                     Button("Cancel", role: .cancel) { password = "" }
-                } message: { _ in
-                    Text("This may interrupt sessions and lose unsaved work. Enter the password again to confirm.")
+                } message: { command in
+                    if command == .lockDesktop {
+                        Text("Lock the physical screen and keep apps running. Enter the Remote Start password again to confirm.")
+                    } else {
+                        Text("This may interrupt sessions and lose unsaved work. Enter the password again to confirm.")
+                    }
                 }
             .onAppear { if !needsPassword && report.isEmpty { request(.status) } }
             .onDisappear { operation?.cancel(); password = "" }
@@ -1425,7 +1447,7 @@ private struct ComputerPanel: View {
     }
 
     private func request(_ command: ComputerCommand) {
-        guard operation == nil, command == .status || (!password.isEmpty && report.count == 12) else { return }
+        guard operation == nil, command == .status || (!password.isEmpty && command.available(in: capabilities)) else { return }
         let token = command == .status ? ProjectQuery.root : report[0]
         message = ""
         operation = Task { @MainActor [password] in
@@ -1436,8 +1458,10 @@ private struct ComputerPanel: View {
                 let result = try await send(.computer(command, token), password)
                 lastRequest = .now
                 report = command == .status ? result : []
-                if command != .status { message = "Command scheduled. The computer may disconnect." }
+                if command == .lockDesktop { message = "Lock requested. Refresh to check the desktop." }
+                else if command != .status { message = "Command scheduled. The computer may disconnect." }
             } catch StartError.denied {
+                report = []
                 message = "Check your Remote Start password and permissions."
             } catch {
                 report = []

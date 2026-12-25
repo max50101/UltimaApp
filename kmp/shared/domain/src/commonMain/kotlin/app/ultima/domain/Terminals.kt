@@ -243,14 +243,20 @@ data class TerminalSharingStatus(
 )
 
 enum class ComputerCommand(val label: String) {
-    STATUS("Refresh"), RESTART_APP("Restart Ultima"), RESTART_SERVER("Restart server"),
+    STATUS("Refresh"), LOCK_DESKTOP("Lock desktop"), RESTART_APP("Restart Ultima"), RESTART_SERVER("Restart server"),
     REBOOT("Restart computer"), POWER_OFF("Shut down")
+}
+
+enum class DesktopStatus(val label: String) {
+    SIGNED_IN("Signed in"), LOCKED("Locked"), GREETER("Sign-in screen"), UNKNOWN("Unknown")
 }
 
 class ComputerReport private constructor(
     val token: String,
     val metrics: List<String>,
     val actions: List<ComputerCommand>,
+    val desktop: DesktopStatus,
+    val rustDeskId: String?,
 ) {
     companion object {
         fun parse(wire: String): ComputerReport? {
@@ -261,9 +267,14 @@ class ComputerReport private constructor(
             if (metrics.take(5).any { (it.toLongOrNull() ?: -1) < 0 } || metrics[1].toLong() > 100 ||
                 metrics.drop(5).any { !Regex("[a-z-]{1,30}").matches(it) }) return null
             val actions = fields.last().split(',')
+            val marker = actions.filter { it.startsWith("DESKTOP_") }.singleOrNull()
+            val desktop = DesktopStatus.entries.find { "DESKTOP_${it.name}" == marker } ?: DesktopStatus.UNKNOWN
+            val console = actions.filter { it.startsWith("RUSTDESK_") }.singleOrNull()
+                ?.removePrefix("RUSTDESK_")?.takeIf { Regex("[0-9]{6,12}").matches(it) }
             return ComputerReport(fields.first(), metrics, ComputerCommand.entries.filter {
-                it != ComputerCommand.STATUS && it.name in actions
-            })
+                it != ComputerCommand.STATUS && it.name in actions &&
+                    (it != ComputerCommand.LOCK_DESKTOP || desktop == DesktopStatus.SIGNED_IN)
+            }, desktop, console)
         }
     }
 }

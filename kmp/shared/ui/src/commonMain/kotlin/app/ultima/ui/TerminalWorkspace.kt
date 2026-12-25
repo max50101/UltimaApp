@@ -12,6 +12,7 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.*
@@ -197,7 +198,11 @@ internal fun TerminalSidebar(
             if (!state.pane.tiled) TextButton(onClick = { onIntent(TerminalsIntent.New) }, enabled = !state.busy && state.canStart) {
                 Text("New terminal")
             }
-            if (state.sharing.remote.isNotEmpty() || state.sharing.starters.isNotEmpty()) Section("Remote devices")
+            val offline = state.sharing.linked && state.sharing.relay == RelayState.OFFLINE
+            if (state.sharing.remote.isNotEmpty() || state.sharing.starters.isNotEmpty() || offline) {
+                Section("Remote devices")
+                if (offline) Text("Offline", color = ShellMuted)
+            }
             state.sharing.remote.groupBy { it.sourceDeviceId }.forEach { (id, sessions) ->
                 val activeHost = state.pane.tiles.any { it.key.startsWith("remote:$id:") }
                 Row(Modifier.fillMaxWidth().background(if (activeHost) selection else Color.Transparent, RoundedCornerShape(9.dp))
@@ -244,12 +249,14 @@ private fun ComputerStatus(target: RemoteStarter, state: TerminalsState, send: (
     var request by remember { mutableStateOf<Long?>(null) }
     var password by remember { mutableStateOf("") }
     var pending by remember { mutableStateOf<ComputerCommand?>(null) }
+    var submitted by remember { mutableStateOf(ComputerCommand.STATUS) }
     val result = state.computer?.takeIf { it.request == request }
     val report = result?.report
     val enabled = !state.busy && state.sharing.relay == RelayState.ONLINE
     fun submit(command: ComputerCommand) {
         val id = kotlin.random.Random.nextLong()
         request = id
+        submitted = command
         send(TerminalsIntent.Computer(id, target.deviceId, password, command, report?.token
             ?.takeUnless { command == ComputerCommand.STATUS } ?: ProjectRequest.ROOT))
         password = ""
@@ -262,16 +269,40 @@ private fun ComputerStatus(target: RemoteStarter, state: TerminalsState, send: (
     if (request == null) return
     val action = pending
     val prompt = action != null || target.needsPassword
+    val launcher = LocalUriHandler.current
     AlertDialog(
         onDismissRequest = ::close,
         title = { Text(action?.let { "${it.label} on ${target.name}?" } ?: target.name) },
         text = {
             Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                if (action != null) {
+                if (state.sharing.relay != RelayState.ONLINE) {
+                    Text("Offline · Reconnect to check the desktop.")
+                } else if (action == ComputerCommand.LOCK_DESKTOP) {
+                    Text("Lock the physical screen and keep apps running. Enter the Remote Start password again to confirm.")
+                } else if (action != null) {
                     Text("This may interrupt sessions and lose unsaved work. Enter the Remote Start password again to confirm.")
                 } else if (report != null) {
                     val m = report.metrics
                     val minutes = m[0].toLong() / 60
+                    Row {
+                        Text("Desktop", Modifier.weight(1f))
+                        Text(report.desktop.label, color = MaterialTheme.colorScheme.primary)
+                    }
+                    report.rustDeskId?.let { id ->
+                        var failed by remember(report.token) { mutableStateOf(false) }
+                        TextButton(onClick = {
+                            password = ""
+                            try {
+                                launcher.openUri("rustdesk://connection/new/$id")
+                                failed = false
+                            } catch (_: Exception) {
+                                failed = true
+                            }
+                        }, enabled = enabled) { Text("Open RustDesk · $id") }
+                        Text(if (failed) "Open RustDesk manually and enter ID $id."
+                             else "Verify the ID before signing in. The physical screen will be visible.",
+                            style = MaterialTheme.typography.bodySmall)
+                    }
                     Text("Up ${minutes / 60}h ${minutes % 60}m  ·  CPU ${m[1]}%")
                     Text("RAM ${m[2]} / ${m[3]} MiB  ·  ${m[4].toLong() / 1024} GiB free")
                     HorizontalDivider()
@@ -285,7 +316,10 @@ private fun ComputerStatus(target: RemoteStarter, state: TerminalsState, send: (
                     report.actions.forEach { item ->
                         TextButton({ pending = item }, enabled = enabled) { Text(item.label + "…") }
                     }
-                } else if (result != null) Text("Command scheduled. The computer may disconnect.")
+                } else if (result != null) {
+                    Text(if (submitted == ComputerCommand.LOCK_DESKTOP) "Lock requested. Refresh to check the desktop."
+                         else "Command scheduled. The computer may disconnect.")
+                }
                 if (state.busy) LinearProgressIndicator()
                 else state.error?.let { Text(it, color = MaterialTheme.colorScheme.error) }
                 if (prompt) OutlinedTextField(password, { if (it.length <= 256) password = it },

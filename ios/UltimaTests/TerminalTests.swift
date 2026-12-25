@@ -3,6 +3,24 @@ import CryptoKit
 import XCTest
 
 final class TerminalTests: XCTestCase {
+    func testDesktopLockNeedsAnUnambiguousSignedInReport() throws {
+        XCTAssertEqual(HostDesktopStatus.rustDeskID(in: ["DESKTOP_GREETER", "RUSTDESK_123456789"]), "123456789")
+        XCTAssertNil(HostDesktopStatus.rustDeskID(in: ["RUSTDESK_123456?password=x"]))
+        XCTAssertNil(HostDesktopStatus.rustDeskID(in: ["RUSTDESK_123456", "RUSTDESK_654321"]))
+        XCTAssertNil(HostDesktopStatus.rustDeskID(in: ["RUSTDESK_１２３４５６"]))
+        let flags = ["DESKTOP_SIGNED_IN", "LOCK_DESKTOP"]
+        XCTAssertEqual(HostDesktopStatus(capabilities: ["none"]), .unknown)
+        XCTAssertEqual(HostDesktopStatus(capabilities: ["DESKTOP_GREETER"]), .greeter)
+        XCTAssertEqual(HostDesktopStatus(capabilities: ["DESKTOP_LOCKED"]), .locked)
+        XCTAssertTrue(ComputerCommand.lockDesktop.available(in: flags))
+        XCTAssertFalse(ComputerCommand.lockDesktop.available(in: flags + ["DESKTOP_LOCKED"]))
+        XCTAssertFalse(ComputerCommand.lockDesktop.available(in: ["LOCK_DESKTOP"]))
+        let token = UUID().wireID
+        let command = StartAction.computer(.lockDesktop, token)
+        XCTAssertThrowsError(try command.request())
+        XCTAssertEqual(try command.request(password: "example"), "computer\n\(token)\nLOCK_DESKTOP\nexample")
+    }
+
     func testComputerCommandsRequirePasswordAndStatusToken() throws {
         let token = UUID().wireID
         let status = StartAction.computer(.status, ProjectQuery.root)

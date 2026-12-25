@@ -22,6 +22,28 @@ import org.flywaydb.core.Flyway
 /** Source side against the real relay; a second paired device plays the viewer on a raw stream. */
 class TerminalSharingTest {
     @Test
+    fun desktopLockRequiresAnUnambiguousSignedInReport() {
+        val token = UUID.randomUUID().toString()
+        fun report(flags: String) = assertNotNull(ComputerReport.parse("$token|1|0|1|2|3|ok|ok|ok|ok|ok|$flags"))
+        assertEquals(DesktopStatus.UNKNOWN, report("REBOOT").desktop)
+        assertEquals(DesktopStatus.GREETER, report("DESKTOP_GREETER").desktop)
+        assertEquals(DesktopStatus.LOCKED, report("DESKTOP_LOCKED").desktop)
+        assertEquals("123456789", report("DESKTOP_GREETER,RUSTDESK_123456789").rustDeskId)
+        for (marker in listOf("none", "RUSTDESK_123456?password=x", "RUSTDESK_123456,RUSTDESK_654321",
+            "RUSTDESK_１２３４５６", "RUSTDESK_10.0.0.1", "RUSTDESK_123456@host")) {
+            assertNull(report(marker).rustDeskId)
+        }
+        for (marker in listOf("DESKTOP_LOCKED", "DESKTOP_GREETER", "DESKTOP_SIGNED_IN,DESKTOP_LOCKED", "none")) {
+            assertEquals(listOf(ComputerCommand.REBOOT), report("$marker,LOCK_DESKTOP,REBOOT").actions)
+        }
+        val active = report("DESKTOP_SIGNED_IN,LOCK_DESKTOP")
+        assertEquals(DesktopStatus.SIGNED_IN, active.desktop)
+        assertEquals(listOf(ComputerCommand.LOCK_DESKTOP), active.actions)
+        val wire = SessionEdit(token, null, computer = active.actions.single()).encode("test")
+        assertEquals(ComputerCommand.LOCK_DESKTOP, SessionEdit.decode(wire)?.first?.computer)
+    }
+
+    @Test
     fun computerRequestsUseExplicitCommandsAndSingleUseTokenShape() {
         val token = UUID.randomUUID().toString()
         val password = "test\nphrase"
@@ -741,7 +763,7 @@ class TerminalSharingTest {
                         val sender = DesktopTerminalSharing(host, boot, line, audit, startAccess = access,
                             hostControl = { _, command ->
                                 requests.add(command)
-                                "1|5|100|1000|100|ok|ok|ok|ok|ok|RESTART_SERVER"
+                                "1|5|100|1000|100|ok|ok|ok|ok|ok|DESKTOP_SIGNED_IN,LOCK_DESKTOP,RESTART_SERVER"
                             })
                         val viewer = DesktopTerminalSharing(Host(), second.sync, transport)
                         val jobs = listOf(launch { sender.run() }, launch { viewer.run() })
@@ -791,12 +813,13 @@ class TerminalSharingTest {
                             delay(5_200)
                             val status = viewer.computer(source.deviceId, "", ComputerCommand.STATUS, ProjectRequest.ROOT)
                             val report = assertNotNull(ComputerReport.parse(status))
-                            assertEquals(listOf(ComputerCommand.RESTART_SERVER), report.actions)
+                            assertEquals(DesktopStatus.SIGNED_IN, report.desktop)
+                            assertEquals(listOf(ComputerCommand.LOCK_DESKTOP, ComputerCommand.RESTART_SERVER), report.actions)
                             assertFailsWith<SyncFailure> { viewer.computer(source.deviceId, "", ComputerCommand.RESTART_SERVER, report.token) }
                             delay(5_200)
                             assertEquals("scheduled", viewer.computer(source.deviceId, secret, ComputerCommand.RESTART_SERVER, report.token))
                             delay(5_200)
-                            assertFailsWith<SyncFailure> { viewer.computer(source.deviceId, secret, ComputerCommand.RESTART_SERVER, report.token) }
+                            assertFailsWith<SyncFailure> { viewer.computer(source.deviceId, secret, ComputerCommand.LOCK_DESKTOP, report.token) }
                             assertEquals(listOf(ComputerCommand.STATUS, ComputerCommand.RESTART_SERVER), requests)
                             delay(5_200)
                             val opened = viewer.startProject(source.deviceId, "", ProjectRequest(ProjectOp.SHELL, project.id))

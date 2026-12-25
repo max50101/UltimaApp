@@ -88,6 +88,20 @@ def update(previous, checks, now):
     return {"sample": now, "checks": checks, "since": since, "down": down}, changed
 
 
+def prepare_sample(previous, checks, now, suspended):
+    # CLOCK_BOOTTIME includes suspend. A timer delay alone is not a wake event.
+    woke = suspended - previous.get("suspended", suspended) >= 2
+    was_connected = previous.get("checks", {}).get("vpn") == "ok"
+    if woke or not 0 <= now - previous.get("sample", -100) <= 65:
+        # Keep ownership across suspend so a user-closed client stays closed.
+        previous = {"startup": "desktop"} if previous.get("startup") == "desktop" else {}
+    state, _ = update(previous, checks, now)
+    state["suspended"] = suspended
+    if checks["vpn"] == "missing-address" and ((woke and was_connected) or previous.get("wake_missing")):
+        state["wake_missing"] = True
+    return previous, state
+
+
 CLIENT = Path("/opt/AmneziaVPN/bin/AmneziaVPN")
 PROFILE = Path.home() / ".config/AmneziaVPN.ORG/AmneziaVPN.conf"
 BACKOFF = (120, 300, 600, 1800)
@@ -263,6 +277,31 @@ def uplink_available():
     return result.returncode == 0 and result.stdout.strip() in ("full", "limited")
 
 
+def interface_conflict():
+    # A tunnel can survive suspend without an address. RX statistics only
+    # establish that the device exists. Check even administratively down links.
+    interface, expected = os.environ["VPN_INTERFACE"], os.environ["VPN_IP"]
+    result = run("/usr/bin/ip", "-j", "address", "show")
+    if result.returncode:
+        return "interface-unknown"
+    links = json.loads(result.stdout)
+    target = next((link for link in links if link["ifname"] == interface), None)
+    if not target or "flags" not in target or "addr_info" not in target:
+        return "interface-unknown"
+    for link in links:
+        for info in link["addr_info"]:
+            if info["family"] != "inet":
+                continue
+            if link["ifname"] == interface:
+                if info["local"] != expected:
+                    return "different-interface-address"
+                if "UP" in link["flags"]:
+                    return "recheck-changed"
+            elif info["local"] == expected:
+                return "different-interface-address"
+    return None
+
+
 def recover(previous, state):
     now = state["sample"]
     incoming = received()
@@ -279,7 +318,8 @@ def recover(previous, state):
     state["next_try"] = previous.get("next_try", 0)
     if state["checks"]["vpn"] not in ("missing-address", "no-reply"):
         return "probe-error"
-    if "vpn" not in state["down"] or now - state["quiet_since"] < 90:
+    wait = 30 if state.get("wake_missing") and not state["attempts"] else 90
+    if now - state["since"].get("vpn", now) < wait or now - state["quiet_since"] < wait:
         return "waiting"
     if now < state["next_try"]:
         return "cooldown"
@@ -287,8 +327,6 @@ def recover(previous, state):
         return "no-lan"
     if not uplink_available():
         return "waiting-for-network"
-    if incoming is not None and state["checks"]["vpn"] == "missing-address":
-        return "different-interface-address"
     if profile() != os.environ["AMNEZIA_PROFILE"]:
         return "different-profile"
     pid = client_pid()
@@ -298,6 +336,10 @@ def recover(previous, state):
     if observe()["vpn"] != state["checks"]["vpn"] or received() != incoming:
         state["quiet_since"] = now
         return "recheck-changed"
+    if incoming is not None and state["checks"]["vpn"] == "missing-address":
+        conflict = interface_conflict()
+        if conflict:
+            return conflict
     delay = BACKOFF[min(state["attempts"], len(BACKOFF) - 1)]
     state["attempts"] += 1
     state["next_try"] = now + delay
@@ -444,6 +486,56 @@ def cpu_sample():
     return sum(fields), sum(fields[3:5])
 
 
+def desktop_session():
+    """Report only the local LightDM seat. Never select another user's session."""
+    unknown = ("DESKTOP_UNKNOWN", None)
+    try:
+        seat = run("/usr/bin/loginctl", "show-seat", "seat0", "-p", "Sessions", "-p", "ActiveSession")
+        if seat.returncode:
+            return unknown
+        props = dict(line.split("=", 1) for line in seat.stdout.splitlines())
+        ids = props.get("Sessions", "").split()
+        active = props.get("ActiveSession")
+        if active not in ids or len(ids) > 16 or not all(re.fullmatch(r"[a-zA-Z0-9]{1,32}", s) for s in ids):
+            return unknown
+        sessions = run("/usr/bin/loginctl", "show-session", *ids, "-p", "Id", "-p", "Seat", "-p", "User",
+                       "-p", "Class", "-p", "Type", "-p", "Active", "-p", "LockedHint", "-p", "Remote",
+                       "-p", "Service", "-p", "State")
+        if sessions.returncode:
+            return unknown
+        rows = [dict(line.split("=", 1) for line in block.splitlines())
+                for block in sessions.stdout.strip().split("\n\n")]
+        if {s.get("Id") for s in rows} != set(ids):
+            return unknown
+        current = next(s for s in rows if s["Id"] == active)
+        if (current.get("Seat") != "seat0" or current.get("Remote") != "no" or
+                current.get("Active") != "yes" or current.get("State") != "active"):
+            return unknown
+        own = [s for s in rows if s.get("Class") == "user" and s.get("User") == str(os.getuid())
+               and s.get("Seat") == "seat0" and s.get("Remote") == "no" and s.get("Service") == "lightdm"
+               and s.get("Type") in ("x11", "wayland") and s.get("State") in ("active", "online")]
+        if current.get("Class") == "greeter" and current.get("Service") == "lightdm-greeter":
+            if any(s.get("LockedHint") == "yes" for s in own):
+                return "DESKTOP_LOCKED", None
+            return "DESKTOP_GREETER", None
+        if current in own:
+            if current.get("LockedHint") == "yes":
+                return "DESKTOP_LOCKED", None
+            if current.get("LockedHint") == "no":
+                return "DESKTOP_SIGNED_IN", active
+    except (OSError, ValueError, subprocess.TimeoutExpired):
+        pass
+    return unknown
+
+
+def desktop_console(options):
+    # Opt in once on the PC. Never forward a URI, server override or password.
+    entries = [line.removeprefix("rustdesk-id=") for line in options if line.startswith("rustdesk-id=")]
+    if "monitor" in options and len(entries) == 1 and re.fullmatch(r"[0-9]{6,12}", entries[0]):
+        return "RUSTDESK_" + entries[0]
+    return None
+
+
 def host_report():
     # Send only bounded metrics and capability names. Never return command output.
     state = {}
@@ -460,7 +552,14 @@ def host_report():
     end, idle_end = cpu_sample()
     cpu = max(0, min(100, round(100 * (1 - (idle_end - idle) / max(1, end - first)))))
     options = host_options()
-    allowed = []
+    # Keep the existing report width. Older clients ignore unknown capability names.
+    desktop, session = desktop_session()
+    allowed = [desktop]
+    console = desktop_console(options)
+    if console:
+        allowed.append(console)
+    if "desktop-lock" in options and session:
+        allowed.append("LOCK_DESKTOP")
     if "controls" in options:
         if unit_state("ultima.service") == "active":
             allowed.append("RESTART_APP")
@@ -477,7 +576,7 @@ def host_report():
                              (memory["MemTotal"] - memory["MemAvailable"]) // 1024,
                              memory["MemTotal"] // 1024, disk.f_bavail * disk.f_frsize // 1048576,
                              status("api"), status("database"), status("vpn"), status("bridge"),
-                             "ok" if fresh else "stale", ",".join(allowed) or "none"])))
+                             "ok" if fresh else "stale", ",".join(allowed)])))
 
 
 def power_allowed(action):
@@ -491,6 +590,9 @@ def host_action(action):
     options = host_options()
     if "monitor" not in options:
         return False
+    if action == "LOCK_DESKTOP" and "desktop-lock" in options:
+        _, session = desktop_session()
+        return bool(session) and run("/usr/bin/loginctl", "--no-ask-password", "lock-session", session).returncode == 0
     if action == "RESTART_SERVER" and "controls" in options:
         stack = containers()
         if not stack["backend"][1] or stack["database"][1:] != (True, "healthy"):
@@ -516,10 +618,8 @@ def main():
     except (FileNotFoundError, ValueError):
         previous = {}
     checks = observe()
-    now = int(time.clock_gettime(time.CLOCK_BOOTTIME))
-    if not 0 <= now - previous.get("sample", -100) <= 65:
-        previous = {}
-    state, changed = update(previous, checks, now)
+    now = time.clock_gettime(time.CLOCK_BOOTTIME)
+    previous, state = prepare_sample(previous, checks, int(now), round(now - time.monotonic()))
     changed = previous.get("down") != state["down"]
     if os.environ.get("AMNEZIA_PROFILE"):
         try:

@@ -1,4 +1,5 @@
 """Offline VPN watchdog tests. No network changes or probes."""
+import json
 import os
 from pathlib import Path
 import runpy
@@ -110,6 +111,62 @@ class RecoveryTest(unittest.TestCase):
                 result = self.sample(second)
         self.assertEqual(result, "waiting-for-network")
         self.assertFalse(self.attempted)
+
+    @patch.dict(os.environ, VPN_INTERFACE="amn0", VPN_IP="10.0.0.2")
+    def test_connected_client_with_idle_interface_and_no_ipv4_can_recover(self):
+        self.checks = dict(ok, vpn="missing-address", bridge="no-listener")
+        self.rx = 200
+        links = [{"ifname": "amn0", "flags": ["UP"], "addr_info": [{"family": "inet6", "local": "fe80::1"}]}]
+        def run(*cmd):
+            self.assertEqual(cmd, ("/usr/bin/ip", "-j", "address", "show"))
+            return subprocess.CompletedProcess(cmd, 0, json.dumps(links))
+        with patch.dict(self.recover.__globals__, run=run):
+            for second in range(0, 121, 30):
+                self.sample(second)
+        self.assertEqual(self.attempted, [42])
+
+    @patch.dict(os.environ, VPN_INTERFACE="amn0", VPN_IP="10.0.0.2")
+    def test_suspend_then_connected_client_without_address_recovers_once_after_lan(self):
+        prepare = watchdog["prepare_sample"]
+        self.checks = dict(ok, vpn="missing-address", bridge="no-listener")
+        previous = dict(sample=100, suspended=0, checks=ok, startup="desktop", rx=200)
+        self.rx = 200
+        # A long sleep, then LAN is missing on the first sample. The expected
+        # IPv4 is still attached to a down link, which "ip address show up" omits.
+        links = [{"ifname": "amn0", "flags": [], "addr_info": [{"family": "inet", "local": "10.0.0.2"}]}]
+        result = subprocess.CompletedProcess([], 0, json.dumps(links))
+        with patch.dict(self.recover.__globals__, run=lambda *_: result):
+            for offset, expected in [(0, "waiting"), (31, "scheduled"), (61, "waiting"), (122, "cooldown")]:
+                checks = self.checks if offset else dict(self.checks, api="missing-lan-address")
+                prior, state = prepare(previous, checks, 27100 + offset, 27000)
+                self.assertEqual(self.recover(prior, state), expected)
+                self.assertEqual(prior.get("startup"), "desktop")
+                previous = dict(state, startup="desktop")
+        self.assertEqual(self.attempted, [42])
+        _, restored = prepare(previous, ok, 27250, 27000)
+        self.assertNotIn("wake_missing", restored)
+
+    @patch.dict(os.environ, VPN_INTERFACE="amn0", VPN_IP="10.0.0.2")
+    def test_recheck_respects_another_address_and_spontaneous_recovery(self):
+        self.checks = dict(ok, vpn="missing-address")
+        self.rx = 200
+        for second in (0, 30, 60):
+            self.sample(second)
+        for address, expected in [("10.0.0.3", "different-interface-address"), ("10.0.0.2", "recheck-changed")]:
+            links = [{"ifname": "amn0", "flags": ["UP"], "addr_info": [{"family": "inet", "local": address}]}]
+            result = subprocess.CompletedProcess([], 0, json.dumps(links))
+            with patch.dict(self.recover.__globals__, run=lambda *_: result):
+                self.assertEqual(self.sample(self.state["sample"] + 30), expected)
+        self.assertFalse(self.attempted)
+
+    def test_timer_delay_or_unhealthy_pre_sleep_tunnel_do_not_shorten_wait(self):
+        prepare = watchdog["prepare_sample"]
+        for checks, suspended in [(ok, 0), (lost, 300)]:
+            previous = dict(sample=100, suspended=0, checks=checks, startup="desktop")
+            prior, state = prepare(previous, dict(ok, vpn="missing-address"), 450, suspended)
+            self.assertNotIn("wake_missing", state)
+            self.assertEqual(prior, {"startup": "desktop"})
+            self.assertEqual(state["down"], [])
 
     def test_wait_then_backoff_and_recovery(self):
         retries = []
@@ -303,6 +360,66 @@ class BootTest(unittest.TestCase):
             with self.assertRaises(SystemExit):
                 watchdog["launch"](boot=True)
             launch.assert_not_called()
+
+
+class DesktopSessionTest(unittest.TestCase):
+    def test_console_only_allows_an_explicit_numeric_id(self):
+        console = watchdog["desktop_console"]
+        self.assertIsNone(console({"rustdesk-id=123456789"}))
+        self.assertEqual(console({"monitor", "rustdesk-id=123456789"}), "RUSTDESK_123456789")
+        for value in ("", "123", "123456789?password=x", "123456,REBOOT", "10.0.0.5", "１２３４５６"):
+            self.assertIsNone(console({"monitor", "rustdesk-id=" + value}))
+        self.assertIsNone(console({"monitor", "rustdesk-id=123456789", "rustdesk-id=234567890"}))
+
+    def setUp(self):
+        self.active = "c2"
+        self.session = dict(Id="c2", User=str(os.getuid()), Seat="seat0", Class="user", Type="x11",
+                            Active="yes", State="active", Remote="no", Service="lightdm", LockedHint="no")
+        self.rows = [self.session]
+        self.options = {"monitor"}
+        self.commands = []
+        self.probe = watchdog["desktop_session"]
+        overrides = patch.dict(self.probe.__globals__, run=self.run_command, host_options=lambda: self.options)
+        overrides.start()
+        self.addCleanup(overrides.stop)
+
+    def run_command(self, *args):
+        self.assertEqual(args[0], "/usr/bin/loginctl")
+        if args[1] == "show-seat":
+            output = f"ActiveSession={self.active}\nSessions=" + " ".join(s["Id"] for s in self.rows)
+        elif args[1] == "show-session":
+            output = "\n\n".join("\n".join(f"{k}={v}" for k, v in row.items()) for row in self.rows)
+        else:
+            self.commands.append(args[1:])
+            output = ""
+        return subprocess.CompletedProcess(args, 0, stdout=output)
+
+    def test_only_active_local_user_can_be_locked_with_opt_in(self):
+        action = watchdog["host_action"]
+        self.assertEqual(self.probe(), ("DESKTOP_SIGNED_IN", "c2"))
+        self.assertFalse(action("LOCK_DESKTOP"))
+        self.options.add("desktop-lock")
+        for field, value in (("User", "65534"), ("Type", "tty"), ("Seat", "seat1"), ("Remote", "yes"),
+                             ("Active", "no"), ("State", "closing"), ("LockedHint", "yes"), ("Service", "ssh")):
+            with self.subTest(field=field), patch.dict(self.session, {field: value}):
+                self.assertFalse(action("LOCK_DESKTOP"))
+        self.assertFalse(action("UNLOCK_DESKTOP"))
+        self.assertFalse(self.commands)
+        self.assertTrue(action("LOCK_DESKTOP"))
+        self.assertEqual(self.commands, [("--no-ask-password", "lock-session", "c2")])
+
+    def test_greeter_and_locked_session_are_distinct(self):
+        self.active = "c3"
+        self.rows = [dict(self.session, Id="c3", Class="greeter", Service="lightdm-greeter", User="111")]
+        self.assertEqual(self.probe(), ("DESKTOP_GREETER", None))
+        self.rows.append(dict(self.session, State="online", Active="no", LockedHint="yes"))
+        self.assertEqual(self.probe(), ("DESKTOP_LOCKED", None))
+        self.active = "c4"
+        self.assertEqual(self.probe(), ("DESKTOP_UNKNOWN", None))
+
+    def test_unknown_when_logind_unavailable(self):
+        with patch.dict(self.probe.__globals__, run=lambda *_: subprocess.CompletedProcess([], 1)):
+            self.assertEqual(self.probe(), ("DESKTOP_UNKNOWN", None))
 
 
 class HostTest(unittest.TestCase):
