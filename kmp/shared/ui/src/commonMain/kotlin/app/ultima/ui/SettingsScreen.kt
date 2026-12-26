@@ -2,6 +2,8 @@ package app.ultima.ui
 
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
+import androidx.compose.foundation.selection.selectable
+import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -10,6 +12,7 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.*
@@ -60,6 +63,7 @@ internal fun WorkspaceSettingsScreen(
             val q = query.trim()
             q.isEmpty() ||
                 candidate.label.contains(q, ignoreCase = true) ||
+                (candidate == SettingsPane.APPEARANCE && "theme light dark system terminal".contains(q, ignoreCase = true)) ||
                 (candidate == SettingsPane.FEATURES &&
                     featureNotes.keys.any { it.label().contains(q, ignoreCase = true) })
         }
@@ -151,7 +155,7 @@ private fun SettingsSections(
                         SettingsTile(pane.icon, pane.tint)
                         Text(
                             pane.label,
-                            color = if (active) Color.White else WorkspaceStyle.ink,
+                            color = if (active) MaterialTheme.colorScheme.onPrimary else WorkspaceStyle.ink,
                             style = MaterialTheme.typography.bodyMedium,
                         )
                     }
@@ -243,12 +247,12 @@ private fun SettingsRow(
 
 @Composable
 private fun SettingsTag(text: String) {
-    Surface(color = Color(0xFFEDEEF3), shape = RoundedCornerShape(7.dp)) {
+    Surface(color = MaterialTheme.colorScheme.surfaceVariant, shape = RoundedCornerShape(7.dp)) {
         Text(
             text,
             Modifier.padding(horizontal = 9.dp, vertical = 4.dp),
             style = MaterialTheme.typography.labelSmall,
-            color = Color(0xFF44516D),
+            color = WorkspaceStyle.muted,
         )
     }
 }
@@ -601,13 +605,69 @@ private fun NotificationsPane(activity: ActivityState, onActivity: (ActivityInte
 }
 
 @Composable
+private fun ThemeChoices(title: String, detail: String, selected: ThemeMode, change: (ThemeMode) -> Unit) {
+    val colors = MaterialTheme.colorScheme
+    Column(Modifier.fillMaxWidth().padding(16.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+        Text(title, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
+        Text(detail, style = MaterialTheme.typography.bodyMedium, color = colors.onSurfaceVariant)
+        Row(Modifier.padding(top = 6.dp).widthIn(max = 430.dp).fillMaxWidth().selectableGroup(),
+            horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+            ThemeMode.entries.forEach { mode ->
+                val active = mode == selected
+                val shape = RoundedCornerShape(12.dp)
+                Surface(
+                    modifier = Modifier.weight(1f).testTag("appearance-$title-${mode.label}")
+                        .semantics { contentDescription = "$title theme, ${mode.label}" }
+                        .selectable(active, role = Role.RadioButton, onClick = { change(mode) }),
+                    shape = shape,
+                    color = if (active) colors.primaryContainer else colors.surface,
+                    border = BorderStroke(if (active) 2.dp else 1.dp, if (active) colors.primary else colors.outlineVariant),
+                ) {
+                    Column(Modifier.padding(9.dp), horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.spacedBy(7.dp)) {
+                        Row(Modifier.fillMaxWidth().height(46.dp).background(Color(0xFF8496AD), RoundedCornerShape(6.dp))
+                            .padding(1.dp).clip(RoundedCornerShape(5.dp))) {
+                            if (mode != ThemeMode.DARK) ThemeSample(false, Modifier.weight(1f))
+                            if (mode != ThemeMode.LIGHT) ThemeSample(true, Modifier.weight(1f))
+                        }
+                        Text(mode.label, style = MaterialTheme.typography.labelLarge,
+                            color = if (active) colors.onPrimaryContainer else colors.onSurface)
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun ThemeSample(dark: Boolean, modifier: Modifier) {
+    val ink = if (dark) Color(0xFFE2EDFF) else Color(0xFF334764)
+    Column(modifier.fillMaxHeight().background(if (dark) Color(0xFF1E2634) else Color.White)
+        .padding(7.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+        Box(Modifier.fillMaxWidth(.42f).height(5.dp).background(if (dark) Color(0xFF92BBFF) else Color(0xFF0068DC)))
+        Box(Modifier.fillMaxWidth(.86f).height(3.dp).background(ink.copy(alpha = .7f)))
+        Box(Modifier.fillMaxWidth(.65f).height(3.dp).background(ink.copy(alpha = .45f)))
+    }
+}
+
+@Composable
 private fun AppearancePane() {
-    PaneHeading("Appearance", "A calm workspace, adapted to the way you work.")
+    val appearance = LocalAppearance.current
+    val change = LocalChangeAppearance.current
+    PaneHeading("Appearance", "Choose how Ultima looks on this computer.")
+    if (LocalAppearanceError.current) {
+        Text("Couldn’t save your theme. Select it again to retry.", color = MaterialTheme.colorScheme.error)
+    }
     SettingsGroup(
         listOf(
             {
-                SettingsRow("Theme", "A dark theme is not part of this version.") {
-                    SettingsTag("Light")
+                ThemeChoices("Workspace", "Includes Projects, Codex chats and Files.", appearance.workspace) {
+                    change?.invoke(appearance.copy(workspace = it))
+                }
+            },
+            {
+                ThemeChoices("Terminal", "Applies to local and remote terminals on this computer.", appearance.terminal) {
+                    change?.invoke(appearance.copy(terminal = it))
                 }
             },
             {

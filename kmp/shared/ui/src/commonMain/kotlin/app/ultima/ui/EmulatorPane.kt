@@ -206,7 +206,7 @@ fun EmulatorWindowContent(
     onStop: () -> Unit,
     stopError: String? = null,
 ) {
-    TerminalTheme {
+    WorkspaceTheme {
         var confirmStop by remember(screen.key, screen.title) { mutableStateOf(false) }
         if (confirmStop && screen.control) StopEmulatorDialog(screen, { confirmStop = false }, onStop)
         Surface(Modifier.fillMaxSize().testTag("emulator-window"), color = MaterialTheme.colorScheme.surface) {
@@ -288,9 +288,10 @@ fun DeviceNavigation(screen: PaneScreen, input: (ScreenInput) -> Unit) {
 
 @Composable
 internal fun DeviceGlyph() {
+    val accent = ShellAccent
     Canvas(Modifier.padding(horizontal = 10.dp).size(12.dp, 20.dp)) {
-        drawRoundRect(ShellAccent, cornerRadius = CornerRadius(3.dp.toPx()), style = Stroke(1.5.dp.toPx()))
-        drawCircle(ShellAccent, 1.dp.toPx(), center.copy(y = size.height - 3.dp.toPx()))
+        drawRoundRect(accent, cornerRadius = CornerRadius(3.dp.toPx()), style = Stroke(1.5.dp.toPx()))
+        drawCircle(accent, 1.dp.toPx(), center.copy(y = size.height - 3.dp.toPx()))
     }
 }
 

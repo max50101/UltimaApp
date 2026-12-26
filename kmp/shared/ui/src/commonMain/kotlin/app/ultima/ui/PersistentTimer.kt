@@ -28,7 +28,7 @@ internal fun PersistentTimer(
             .softShadow(RoundedCornerShape(17.dp), 18),
         color = MaterialTheme.colorScheme.surface,
         shape = RoundedCornerShape(17.dp),
-        border = BorderStroke(1.dp, Color.White),
+        border = BorderStroke(1.dp, if (darkSurface) WorkspaceStyle.line else Color.White),
     ) {
         Column(
             Modifier.padding(horizontal = 18.dp, vertical = 12.dp),

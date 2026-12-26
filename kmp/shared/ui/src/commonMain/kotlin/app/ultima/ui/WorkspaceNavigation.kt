@@ -94,7 +94,12 @@ internal fun WorkspaceSidebar(
     Column(
         Modifier.width(232.dp)
             .fillMaxHeight()
-            .background(Brush.verticalGradient(listOf(Color(0xFFF1F1FA), Color(0xFFEEF3F7))))
+            .background(
+                Brush.verticalGradient(
+                    if (darkSurface) listOf(Color(0xFF202A3A), Color(0xFF1A2330))
+                    else listOf(Color(0xFFF1F1FA), Color(0xFFEEF3F7))
+                )
+            )
             .padding(horizontal = 16.dp, vertical = 28.dp)
     ) {
         Row(
@@ -161,9 +166,9 @@ internal fun WorkspaceSidebar(
             }
         }
         Surface(
-            color = Color.White.copy(alpha = .55f),
+            color = if (darkSurface) MaterialTheme.colorScheme.surfaceVariant else Color.White.copy(alpha = .55f),
             shape = RoundedCornerShape(12.dp),
-            border = BorderStroke(1.dp, Color.White.copy(alpha = .8f)),
+            border = BorderStroke(1.dp, if (darkSurface) WorkspaceStyle.line else Color.White.copy(alpha = .8f)),
         ) {
             Column(
                 Modifier.fillMaxWidth().padding(12.dp),
@@ -202,8 +207,8 @@ internal fun WorkspaceSidebar(
         ) {
             Surface(
                 shape = CircleShape,
-                color = Color(0xFFE6DFEB),
-                border = BorderStroke(2.dp, Color.White),
+                color = if (darkSurface) Color(0xFF413855) else Color(0xFFE6DFEB),
+                border = BorderStroke(2.dp, MaterialTheme.colorScheme.surface),
             ) {
                 Box(Modifier.size(34.dp), contentAlignment = Alignment.Center) {
                     Text(name.take(2).uppercase(), style = MaterialTheme.typography.labelMedium)
@@ -273,8 +278,12 @@ private fun SidebarRow(
                 .testTag(tag)
                 .semantics { this.selected = selected },
         shape = RoundedCornerShape(10.dp),
-        color = if (selected) Color.White.copy(alpha = .9f) else Color.Transparent,
-        border = if (selected) BorderStroke(1.dp, Color.White) else null,
+        color = when {
+            !selected -> Color.Transparent
+            darkSurface -> WorkspaceStyle.soft
+            else -> Color.White.copy(alpha = .9f)
+        },
+        border = if (selected) BorderStroke(1.dp, if (darkSurface) WorkspaceStyle.line else Color.White) else null,
     ) {
         Row(
             Modifier.heightIn(min = 48.dp).padding(horizontal = 12.dp, vertical = 8.dp),
@@ -285,17 +294,21 @@ private fun SidebarRow(
             Text(
                 label,
                 modifier = Modifier.weight(1f),
-                color = if (selected) Color(0xFF15478D) else Color(0xFF505260),
+                color = when {
+                    selected -> MaterialTheme.colorScheme.onPrimaryContainer
+                    darkSurface -> WorkspaceStyle.muted
+                    else -> Color(0xFF505260)
+                },
                 fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
                 style = MaterialTheme.typography.bodyMedium,
             )
             count?.let {
-                Surface(color = Color(0xFFE6EAF4), shape = RoundedCornerShape(6.dp)) {
+                Surface(color = if (darkSurface) MaterialTheme.colorScheme.surface else Color(0xFFE6EAF4), shape = RoundedCornerShape(6.dp)) {
                     Text(
                         it.toString(),
                         Modifier.padding(horizontal = 6.dp, vertical = 1.dp),
                         style = MaterialTheme.typography.labelSmall,
-                        color = Color(0xFF44516D),
+                        color = if (darkSurface) WorkspaceStyle.muted else Color(0xFF44516D),
                     )
                 }
             }

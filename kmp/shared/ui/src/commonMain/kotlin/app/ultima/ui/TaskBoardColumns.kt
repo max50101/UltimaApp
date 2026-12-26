@@ -292,13 +292,13 @@ internal fun BoardColumns(
                         Modifier.weight(1f)
                             .fillMaxHeight()
                             .background(
-                                if (preview?.status == status) Color(0xFFE0E7FF)
-                                else Color(0x80ECEEF4),
+                                if (preview?.status == status) WorkspaceStyle.soft
+                                else WorkspaceStyle.canvas,
                                 RoundedCornerShape(16.dp),
                             )
                             .border(
                                 1.dp,
-                                if (preview?.status == status) Indigo else Color(0xFFE7E8EE),
+                                if (preview?.status == status) Indigo else WorkspaceStyle.line,
                                 RoundedCornerShape(16.dp),
                             )
                             .padding(10.dp)
@@ -333,14 +333,14 @@ internal fun BoardColumns(
                                     fontWeight = androidx.compose.ui.text.font.FontWeight.SemiBold,
                                 )
                                 Surface(
-                                    color = Color(0xFFE1E4ED),
+                                    color = MaterialTheme.colorScheme.surfaceVariant,
                                     shape = RoundedCornerShape(6.dp),
                                 ) {
                                     Text(
                                         tasks.size.toString(),
                                         Modifier.padding(horizontal = 6.dp, vertical = 1.dp),
                                         style = MaterialTheme.typography.labelSmall,
-                                        color = Color(0xFF5E6475),
+                                        color = WorkspaceStyle.muted,
                                     )
                                 }
                             }
@@ -353,7 +353,7 @@ internal fun BoardColumns(
                                 enabled = !state.busy,
                                 contentPadding = PaddingValues(0.dp),
                                 colors =
-                                    ButtonDefaults.textButtonColors(contentColor = Color(0xFF5E6475)),
+                                    ButtonDefaults.textButtonColors(contentColor = WorkspaceStyle.muted),
                             ) {
                                 Text("+", style = MaterialTheme.typography.titleLarge)
                             }
@@ -425,7 +425,7 @@ internal fun BoardColumns(
                                     contentPadding = PaddingValues(horizontal = 6.dp),
                                     colors =
                                         ButtonDefaults.textButtonColors(
-                                            contentColor = Color(0xFF68768A)
+                                            contentColor = WorkspaceStyle.muted
                                         ),
                                 ) {
                                     Text(

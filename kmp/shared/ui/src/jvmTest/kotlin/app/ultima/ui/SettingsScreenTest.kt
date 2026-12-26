@@ -156,7 +156,8 @@ class SettingsScreenTest {
             onNodeWithText("View only").assertDoesNotExist()
             onNodeWithTag("terminals-share-new").assertIsOff()
             onNodeWithTag("settings-APPEARANCE").performClick()
-            onNodeWithText("Light").assertExists()
+            onNodeWithTag("appearance-Workspace-Light").assertIsSelected()
+            onNodeWithTag("appearance-Terminal-Dark").assertIsSelected()
         }
 
     @org.junit.Test(timeout = 30000)

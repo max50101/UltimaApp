@@ -223,7 +223,7 @@ private fun FocusRuleSummary(draft: FocusPolicy) {
         )
     Surface(
         Modifier.fillMaxWidth(),
-        color = Color(0xFFF6F6F9),
+        color = MaterialTheme.colorScheme.surfaceVariant,
         shape = RoundedCornerShape(12.dp),
     ) {
         Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -247,7 +247,7 @@ private fun FocusRuleSummary(draft: FocusPolicy) {
                 Text(
                     condition,
                     style = MaterialTheme.typography.labelLarge,
-                    color = Color(0xFF555C6C),
+                    color = WorkspaceStyle.muted,
                 )
             }
         }

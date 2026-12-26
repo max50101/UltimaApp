@@ -1,7 +1,6 @@
 package app.ultima.ui
 
 import androidx.compose.foundation.BorderStroke
-import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.clickable
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.foundation.Canvas
@@ -108,8 +107,9 @@ fun TerminalsScreen(
             LocalResults.current?.invoke(device, scope) { onIntent(TerminalsIntent.CloseResults) }
         }
         // Remove the native terminal surface while browsing, but keep the shell itself alive.
-        if (isSystemInDarkTheme()) TerminalTheme { ProjectsWorkspace(state, onIntent) }
-        else WorkspaceTheme { ProjectsWorkspace(state, onIntent) }
+        WorkspaceTheme {
+            Surface(Modifier.fillMaxSize()) { ProjectsWorkspace(state, onIntent) }
+        }
         return
     }
     TerminalTheme {
@@ -247,7 +247,7 @@ fun TerminalsScreen(
                                 if (tiled && sharedApps.isNotEmpty()) {
                                     Text(sharedApps.size.toString(), Modifier.padding(start = 4.dp)
                                         .background(MaterialTheme.colorScheme.primaryContainer, RoundedCornerShape(8.dp))
-                                        .padding(horizontal = 5.dp), color = Color.White, fontSize = 12.sp)
+                                        .padding(horizontal = 5.dp), color = MaterialTheme.colorScheme.onPrimaryContainer, fontSize = 12.sp)
                                 }
                             }
                         }
@@ -260,7 +260,7 @@ fun TerminalsScreen(
                             shape = RoundedCornerShape(9.dp),
                             colors = ButtonDefaults.textButtonColors(
                                 containerColor = if (tiled) MaterialTheme.colorScheme.primaryContainer else Color.Transparent,
-                                contentColor = if (tiled) Color.White else ShellAccent,
+                                contentColor = if (tiled) MaterialTheme.colorScheme.onPrimaryContainer else ShellAccent,
                             ),
                         ) {
                             if (!compact) DeviceGlyph()
@@ -373,7 +373,7 @@ fun TerminalsScreen(
                         TextButton(onClick = { onIntent(TerminalsIntent.StopWindow) }) {
                             Text(if (state.sharedWindow == null) "Cancel picker" else "Stop sharing ${state.sharedWindow}")
                         }
-                    if (!tiled || !sidebar) Row(Modifier.fillMaxWidth().background(Color(0xFF1B202C)).padding(horizontal = 8.dp),
+                    if (!tiled || !sidebar) Row(Modifier.fillMaxWidth().background(MaterialTheme.colorScheme.surfaceContainerLow).padding(horizontal = 8.dp),
                         verticalAlignment = Alignment.CenterVertically) {
                         Row(Modifier.weight(1f).horizontalScroll(rememberScrollState()),
                             verticalAlignment = Alignment.CenterVertically) {
@@ -454,8 +454,8 @@ fun TerminalsScreen(
                         }
                         if (access != null) {
                             val tint = when (access) {
-                                "You can type", "Shared" -> Color(0xFF73DCB5)
-                                "View only", "Typing allowed", "Disconnected" -> Color(0xFFFFCE8D)
+                                "You can type", "Shared" -> WorkspaceStyle.green
+                                "View only", "Typing allowed", "Disconnected" -> if (darkSurface) Color(0xFFFFCE8D) else Color(0xFF895009)
                                 else -> ShellMuted
                             }
                             Text(access, Modifier.padding(horizontal = 6.dp)
@@ -548,7 +548,7 @@ fun TerminalsScreen(
                                 Text(
                                     "Close settings to return to the terminal.",
                                     Modifier.padding(16.dp),
-                                    color = Color(0xFFE6E8F0),
+                                    color = MaterialTheme.colorScheme.onBackground,
                                 )
                             }
                         else if (viewing != null)
@@ -758,7 +758,7 @@ private fun TerminalSettingsMenu(
                     Modifier.fillMaxWidth().height(64.dp).background(ShellSurface, RoundedCornerShape(8.dp)),
                     contentAlignment = Alignment.Center,
                 ) {
-                    Text("Aa 0O 1l >_", fontFamily = FontFamily.Monospace, fontSize = size.sp, color = Color(0xFFE6E8F0))
+                    Text("Aa 0O 1l >_", fontFamily = FontFamily.Monospace, fontSize = size.sp, color = MaterialTheme.colorScheme.onBackground)
                 }
                 Text(
                     if (remote) "Remote text fits the window automatically. Adjust zoom on this device only."
@@ -938,7 +938,7 @@ private fun SessionTab(selected: Boolean, onClick: () -> Unit, label: @Composabl
     Column(modifier.clickable(onClick = onClick).semantics { this.selected = selected }
         .width(IntrinsicSize.Max)) {
         Box(Modifier.padding(horizontal = 14.dp, vertical = 13.dp)) {
-            androidx.compose.runtime.CompositionLocalProvider(LocalContentColor provides if (selected) Color.White else ShellMuted) {
+            androidx.compose.runtime.CompositionLocalProvider(LocalContentColor provides if (selected) MaterialTheme.colorScheme.onBackground else ShellMuted) {
                 ProvideTextStyle(MaterialTheme.typography.labelLarge, label)
             }
         }

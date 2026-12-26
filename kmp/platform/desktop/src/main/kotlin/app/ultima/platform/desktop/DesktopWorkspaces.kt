@@ -33,19 +33,34 @@ class DesktopWorkspaces(
     override fun select(directory: Path): Boolean {
         if (override != null)
             return true // Explicit ULTIMA_DATA_DIR is authoritative across launches.
+        return writePreference(preference, directory.toAbsolutePath().normalize().toString())
+    }
+
+    // Appearance follows this installation across workspace switches, including isolated test runs.
+    private val appearance = (override ?: preference.parent).resolve("appearance")
+
+    fun readAppearance(): List<String> = try {
+        Files.newInputStream(appearance).use { it.readNBytes(64).decodeToString().trim().split(' ') }
+    } catch (_: java.io.IOException) {
+        emptyList()
+    }
+
+    fun saveAppearance(workspace: String, terminal: String): Boolean =
+        writePreference(appearance, "$workspace $terminal")
+
+    private fun writePreference(path: Path, text: String): Boolean {
         return try {
-            Files.createDirectories(preference.parent)
-            val temporary = Files.createTempFile(preference.parent, "workspace-", ".tmp")
-            Files.writeString(temporary, directory.toAbsolutePath().normalize().toString())
+            Files.createDirectories(path.parent)
+            val temporary = Files.createTempFile(path.parent, "workspace-", ".tmp")
             try {
-                Files.move(
-                    temporary,
-                    preference,
-                    StandardCopyOption.ATOMIC_MOVE,
-                    StandardCopyOption.REPLACE_EXISTING,
-                )
-            } catch (_: AtomicMoveNotSupportedException) {
-                Files.move(temporary, preference, StandardCopyOption.REPLACE_EXISTING)
+                Files.writeString(temporary, text)
+                try {
+                    Files.move(temporary, path, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)
+                } catch (_: AtomicMoveNotSupportedException) {
+                    Files.move(temporary, path, StandardCopyOption.REPLACE_EXISTING)
+                }
+            } finally {
+                Files.deleteIfExists(temporary)
             }
             true
         } catch (_: java.io.IOException) {

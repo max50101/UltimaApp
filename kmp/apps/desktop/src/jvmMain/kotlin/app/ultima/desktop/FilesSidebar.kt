@@ -1,5 +1,6 @@
 package app.ultima.desktop
 
+import androidx.compose.ui.graphics.luminance
 import androidx.compose.foundation.*
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.selection.selectable
@@ -170,7 +171,11 @@ private fun SidebarRow(
                 color = if (active) colors.onPrimaryContainer else colors.onSurface,
                 fontWeight = if (active) FontWeight.SemiBold else FontWeight.Normal)
             if (detail != null) Text(detail, style = MaterialTheme.typography.bodySmall,
-                color = if (symbol == Symbol.DEVICE && detail == "Online") Color(0xFF23724D) else colors.onSurfaceVariant,
+                color = when {
+                    symbol != Symbol.DEVICE || detail != "Online" -> colors.onSurfaceVariant
+                    colors.surface.luminance() < .5f -> Color(0xFF70D3A6)
+                    else -> Color(0xFF23724D)
+                },
                 maxLines = 1, overflow = TextOverflow.StartEllipsis)
         }
         if (badge != null) Text(badge, Modifier.background(colors.onSurface.copy(alpha = .06f),

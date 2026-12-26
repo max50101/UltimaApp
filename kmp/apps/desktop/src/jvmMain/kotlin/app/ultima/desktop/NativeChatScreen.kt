@@ -34,6 +34,9 @@ import java.awt.Toolkit
 import java.awt.datatransfer.Clipboard
 import java.awt.datatransfer.DataFlavor
 import app.ultima.presentation.*
+import app.ultima.ui.LocalAppearance
+import app.ultima.ui.LocalChangeAppearance
+import app.ultima.ui.ThemeMode
 import java.util.Base64
 import java.util.UUID
 import kotlinx.coroutines.*
@@ -64,9 +67,11 @@ internal suspend fun sendChatAction(action: JsonObject, fetch: suspend (String) 
 @Composable
 internal fun NativeChatScreen(
     state: TerminalsState, target: NativeChatTarget, send: (TerminalsIntent) -> Unit,
-    theme: MutableState<Boolean> = remember { mutableStateOf(false) }, exchange: suspend (String, String) -> String,
+    exchange: suspend (String, String) -> String,
 ) {
-    var dark by theme
+    val appearance = LocalAppearance.current
+    val change = LocalChangeAppearance.current
+    val dark = appearance.workspace.isDark()
     val palette = if (dark) darkColorScheme(
         primary = Color(0xFF92BBFF), onPrimary = Color(0xFF10284B), background = Color(0xFF171D28),
         surface = Color(0xFF171D28), surfaceVariant = Color(0xFF232D3D), onSurface = Color(0xFFF3F6FC),
@@ -86,7 +91,9 @@ internal fun NativeChatScreen(
                 // Before a project grant is requested, a clicked link can only
                 // resolve against publications of this exact chat session.
                 exchange(if (isGalleryQuery(query) && resultsScope != null) resultsScope else target.scope, query)
-            }, dark) { dark = !dark }
+            }, dark) {
+                change?.invoke(appearance.copy(workspace = if (dark) ThemeMode.LIGHT else ThemeMode.DARK))
+            }
         }
     }
 }

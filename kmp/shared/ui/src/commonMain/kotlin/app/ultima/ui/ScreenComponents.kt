@@ -170,15 +170,15 @@ internal fun ScreenNote(text: String, modifier: Modifier = Modifier) {
 internal fun ScreenCallout(text: String) {
     Surface(
         Modifier.fillMaxWidth(),
-        color = Color(0xFFFFF9EC),
+        color = if (darkSurface) Color(0xFF382F20) else Color(0xFFFFF9EC),
         shape = RoundedCornerShape(9.dp),
-        border = BorderStroke(1.dp, Color(0xFFEBD8AB)),
+        border = BorderStroke(1.dp, if (darkSurface) Color(0xFF66512D) else Color(0xFFEBD8AB)),
     ) {
         Text(
             text,
             Modifier.padding(horizontal = 16.dp, vertical = 14.dp),
             style = MaterialTheme.typography.labelLarge,
-            color = Color(0xFF795B21),
+            color = if (darkSurface) Color(0xFFFFDA98) else Color(0xFF795B21),
         )
     }
 }
@@ -186,12 +186,18 @@ internal fun ScreenCallout(text: String) {
 /** The small rounded label of the design (`.badge`): a state in one or two words. */
 @Composable
 internal fun ScreenBadge(text: String, tone: BadgeTone = BadgeTone.GRAY) {
-    Surface(color = tone.background, shape = RoundedCornerShape(6.dp)) {
+    val ink = if (darkSurface) when (tone) {
+        BadgeTone.GRAY -> WorkspaceStyle.muted
+        BadgeTone.GREEN -> WorkspaceStyle.green
+        BadgeTone.BLUE -> WorkspaceStyle.accent
+        BadgeTone.AMBER -> Color(0xFFFFCE8D)
+    } else tone.text
+    Surface(color = if (darkSurface) ink.copy(alpha = .12f) else tone.background, shape = RoundedCornerShape(6.dp)) {
         Text(
             text,
             Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
             style = MaterialTheme.typography.labelSmall,
-            color = tone.text,
+            color = ink,
             maxLines = 1,
         )
     }

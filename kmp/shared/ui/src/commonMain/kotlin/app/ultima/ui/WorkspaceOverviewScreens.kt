@@ -183,10 +183,11 @@ private fun CurrentSession(activity: ActivityState, onActivity: (ActivityIntent)
             .clip(shape)
             .background(
                 Brush.linearGradient(
-                    listOf(Color(0xFFEAF1FF), Color(0xFFF3EEFB), Color(0xFFF7F4FC))
+                    if (darkSurface) listOf(Color(0xFF203450), Color(0xFF2C2B46), Color(0xFF25293C))
+                    else listOf(Color(0xFFEAF1FF), Color(0xFFF3EEFB), Color(0xFFF7F4FC))
                 )
             )
-            .border(1.dp, Color(0xFFE2E5F2), shape)
+            .border(1.dp, if (darkSurface) WorkspaceStyle.line else Color(0xFFE2E5F2), shape)
             .padding(30.dp)
     ) {
         val about: @Composable () -> Unit = {
@@ -200,7 +201,7 @@ private fun CurrentSession(activity: ActivityState, onActivity: (ActivityIntent)
                     "One task, a little less noise. Your timer follows you across the workspace.",
                     Modifier.widthIn(max = 450.dp),
                     style = MaterialTheme.typography.labelLarge,
-                    color = Color(0xFF52627E),
+                    color = if (darkSurface) WorkspaceStyle.muted else Color(0xFF52627E),
                 )
             }
         }

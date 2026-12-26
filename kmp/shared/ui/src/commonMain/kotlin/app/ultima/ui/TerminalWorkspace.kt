@@ -23,22 +23,27 @@ import androidx.compose.ui.unit.sp
 import app.ultima.domain.*
 import app.ultima.presentation.*
 
-internal val ShellSurface = Color(0xFF151A24)
-internal val ShellBar = Color(0xFF212631)
-internal val ShellMuted = Color(0xFFB0BCD1)
-internal val ShellAccent = Color(0xFF87BCFF)
-private val selection = Color(0xFF354E72)
+internal val ShellSurface @Composable get() = MaterialTheme.colorScheme.background
+internal val ShellBar @Composable get() = MaterialTheme.colorScheme.surface
+internal val ShellMuted @Composable get() = MaterialTheme.colorScheme.onSurfaceVariant
+internal val ShellAccent @Composable get() = MaterialTheme.colorScheme.primary
+private val selection @Composable get() = MaterialTheme.colorScheme.primaryContainer
+
+private val terminalDark = darkColorScheme(
+    background = Color(0xFF151A24), surface = Color(0xFF212631), surfaceContainer = Color(0xFF303744),
+    surfaceVariant = Color(0xFF242C3D), surfaceContainerLow = Color(0xFF1B202C),
+    onSurface = Color(0xFFF4F6FC), onBackground = Color(0xFFF4F6FC),
+    onSurfaceVariant = Color(0xFFB0BCD1), outlineVariant = Color(0xFF414C60),
+    primary = Color(0xFF87BCFF), onPrimary = Color(0xFF151A24), primaryContainer = Color(0xFF354E72),
+    secondaryContainer = Color(0xFF354E72), onSecondaryContainer = Color.White,
+)
+private val terminalLight = lightWorkspaceColors.copy(background = Color.White, surface = Color(0xFFF7F8FB),
+    primaryContainer = Color(0xFFDCEAFF), surfaceContainerLow = Color(0xFFEEF2F8))
 
 @Composable
 internal fun TerminalTheme(content: @Composable () -> Unit) {
     MaterialTheme(
-        colorScheme = darkColorScheme(
-            background = ShellSurface, surface = ShellBar, surfaceContainer = Color(0xFF303744),
-            onSurface = Color(0xFFF4F6FC), onBackground = Color(0xFFF4F6FC),
-            onSurfaceVariant = ShellMuted, outlineVariant = Color(0xFF414C60),
-            primary = ShellAccent, onPrimary = ShellSurface, primaryContainer = selection,
-            secondaryContainer = selection, onSecondaryContainer = Color.White,
-        ),
+        colorScheme = if (LocalAppearance.current.terminal.isDark()) terminalDark else terminalLight,
         typography = WorkspaceStyle.typography,
     ) { Surface(Modifier.fillMaxSize(), color = ShellSurface, content = content) }
 }
@@ -164,15 +169,16 @@ internal fun TerminalSidebar(
     state: TerminalsState, onIntent: (TerminalsIntent) -> Unit, start: (RemoteStarter) -> Unit,
     raise: (String) -> Unit, collapse: () -> Unit,
 ) {
-    Column(Modifier.width(if (state.pane.tiled) 264.dp else 242.dp).fillMaxHeight().background(Color(0xFF242C3D))
+    Column(Modifier.width(if (state.pane.tiled) 264.dp else 242.dp).fillMaxHeight().background(MaterialTheme.colorScheme.surfaceVariant)
         .padding(12.dp).testTag("terminal-sidebar")) {
         Row(verticalAlignment = Alignment.CenterVertically) {
             Spacer(Modifier.weight(1f))
             IconButton(onClick = collapse, modifier = Modifier.semantics { contentDescription = "Hide sidebar" }) {
+                val ink = ShellMuted
                 Canvas(Modifier.size(21.dp, 15.dp)) {
-                    drawRoundRect(ShellMuted, cornerRadius = androidx.compose.ui.geometry.CornerRadius(3.dp.toPx()),
+                    drawRoundRect(ink, cornerRadius = androidx.compose.ui.geometry.CornerRadius(3.dp.toPx()),
                         style = androidx.compose.ui.graphics.drawscope.Stroke(1.5.dp.toPx()))
-                    drawLine(ShellMuted, center.copy(x = size.width / 3, y = 0f),
+                    drawLine(ink, center.copy(x = size.width / 3, y = 0f),
                         center.copy(x = size.width / 3, y = size.height), 1.5.dp.toPx())
                 }
             }

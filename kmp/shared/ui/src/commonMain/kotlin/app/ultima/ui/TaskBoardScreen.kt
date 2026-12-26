@@ -25,10 +25,10 @@ import androidx.compose.ui.unit.dp
 import app.ultima.domain.*
 import app.ultima.presentation.*
 
-internal val Canvas = WorkspaceStyle.canvas
-internal val Ink = WorkspaceStyle.ink
-internal val Indigo = WorkspaceStyle.accent
-internal val Sidebar = WorkspaceStyle.sidebar
+internal val Canvas @Composable get() = WorkspaceStyle.canvas
+internal val Ink @Composable get() = WorkspaceStyle.ink
+internal val Indigo @Composable get() = WorkspaceStyle.accent
+internal val Sidebar @Composable get() = WorkspaceStyle.sidebar
 
 data class TaskBoardActions(
     val startTimer: (Task) -> Unit,
@@ -197,25 +197,26 @@ private fun BoardFilters(state: TaskBoardState, onIntent: (BoardIntent) -> Unit)
         // The compact search field of the design: a tinted box with a magnifier, no floating label.
         Surface(
             Modifier.weight(1f, fill = false).widthIn(max = 240.dp).heightIn(min = 38.dp),
-            color = Color(0x80EDEDF2),
+            color = MaterialTheme.colorScheme.surfaceVariant,
             shape = RoundedCornerShape(9.dp),
-            border = BorderStroke(1.dp, Color(0xFFDEDFE7)),
+            border = BorderStroke(1.dp, WorkspaceStyle.line),
         ) {
             Row(
                 Modifier.padding(horizontal = 12.dp),
                 verticalAlignment = androidx.compose.ui.Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
+                val searchInk = WorkspaceStyle.muted
                 androidx.compose.foundation.Canvas(Modifier.size(15.dp).clearAndSetSemantics {}) {
                     val stroke = 1.6.dp.toPx()
                     drawCircle(
-                        WorkspaceStyle.muted,
+                        searchInk,
                         size.minDimension * .34f,
                         Offset(size.width * .42f, size.height * .42f),
                         style = Stroke(stroke),
                     )
                     drawLine(
-                        WorkspaceStyle.muted,
+                        searchInk,
                         Offset(size.width * .68f, size.height * .68f),
                         Offset(size.width * .95f, size.height * .95f),
                         stroke,
@@ -276,12 +277,12 @@ private fun BoardFilters(state: TaskBoardState, onIntent: (BoardIntent) -> Unit)
             }
         }
         Spacer(Modifier.weight(1f))
-        Surface(color = Color(0xFFEEEFF4), shape = RoundedCornerShape(6.dp)) {
+        Surface(color = MaterialTheme.colorScheme.surfaceVariant, shape = RoundedCornerShape(6.dp)) {
             Text(
                 "${state.visibleTasks.size} tasks",
                 Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
                 style = MaterialTheme.typography.labelSmall,
-                color = Color(0xFF5E6475),
+                color = WorkspaceStyle.muted,
                 maxLines = 1,
             )
         }
@@ -325,7 +326,7 @@ private fun TaskOverview(state: TaskBoardState) {
                         contentDescription = "Task completion"
                     },
                 color = WorkspaceStyle.green,
-                trackColor = Color(0xFFE2E6EE),
+                trackColor = WorkspaceStyle.line,
             )
             Text(
                 "$done of ${state.tasks.size} complete",

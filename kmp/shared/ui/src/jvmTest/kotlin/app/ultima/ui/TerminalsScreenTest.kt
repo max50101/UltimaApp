@@ -274,8 +274,17 @@ class TerminalsScreenTest {
     fun darkProjectsOfferFolderRegistrationSeparately() =
         runDesktopComposeUiTest(width = 1120, height = 790) {
             val events = mutableListOf<TerminalsIntent>()
-            setContent { TerminalTheme { ProjectsWorkspace(library(), events::add) } }
+            var theme by mutableStateOf(Appearance())
+            setContent {
+                CompositionLocalProvider(LocalAppearance provides theme) {
+                    TerminalsScreen(library(), events::add, { _, _ -> })
+                }
+            }
+            fun paper() = onRoot().captureToImage().asSkiaBitmap().getColor(1100, 770) and 255
+            assertTrue(paper() > 200)
+            theme = Appearance(ThemeMode.DARK, ThemeMode.LIGHT)
             onNodeWithText("Create or import…").assertIsDisplayed()
+            assertTrue(paper() < 100)
             saveProjects("dark")
             onNodeWithContentDescription("Add project").performClick()
             onNodeWithText("Path or folder name").performTextInput("NewApp")

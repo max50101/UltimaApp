@@ -136,15 +136,15 @@ internal fun LazyListScope.inboxMessages(
             // The design's blue note: what the inbox does with incoming text.
             Surface(
                 Modifier.fillMaxWidth(),
-                color = Color(0xFFF4F6FC),
+                color = WorkspaceStyle.canvas,
                 shape = RoundedCornerShape(9.dp),
-                border = BorderStroke(1.dp, Color(0xFFE1E6F2)),
+                border = BorderStroke(1.dp, WorkspaceStyle.line),
             ) {
                 Text(
                     "Your inbox is empty. Received text appears here; select it to copy. Nothing overwrites your clipboard.",
                     Modifier.padding(horizontal = 16.dp, vertical = 14.dp),
                     style = MaterialTheme.typography.labelLarge,
-                    color = Color(0xFF5C6D88),
+                    color = WorkspaceStyle.muted,
                 )
             }
         }
@@ -182,7 +182,7 @@ internal fun LazyListScope.inboxMessages(
             if (item.text.isNotBlank())
                 Surface(
                     Modifier.fillMaxWidth(),
-                    color = Color(0xFFF6F6F9),
+                    color = MaterialTheme.colorScheme.surfaceVariant,
                     shape = RoundedCornerShape(12.dp),
                 ) {
                     SelectionContainer { Text(item.text, Modifier.padding(14.dp)) }

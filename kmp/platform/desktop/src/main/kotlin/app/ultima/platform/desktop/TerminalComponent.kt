@@ -133,7 +133,7 @@ class TerminalComponent(
             if (component.isShowing && fixed != size) io.resize(size.columns, size.rows)
         }
     }.apply { isRepeats = false }
-    private val settings = DarkSettings()
+    private val settings = TerminalSettings()
     private val initial = TermSize(initialGrid.first, initialGrid.second)
     @Volatile private var fixed: TermSize? = initial.takeIf { grid != null }
     @Volatile private var base = BASE_FONT
@@ -150,6 +150,15 @@ class TerminalComponent(
                 )
             }
         }
+
+    /** Repaint the same buffer, without recreating a widget or resending its PTY grid. */
+    fun setDark(dark: Boolean) {
+        if (settings.dark == dark) return
+        settings.dark = dark
+        scroller?.viewport?.background = if (dark) java.awt.Color(0x151A24) else java.awt.Color.WHITE
+        widget.terminalPanel.repaint()
+        component.repaint()
+    }
 
     val component: JComponent
         get() = scroller ?: widget
@@ -530,35 +539,44 @@ class TerminalComponent(
         override fun close() = end()
     }
 
-    /** Dark surface from the approved design (prototype token `--nav`), light text. */
-    private class DarkSettings : DefaultSettingsProvider() {
+    private class TerminalSettings : DefaultSettingsProvider() {
+        @Volatile var dark = true
+        // Styles already in scrollback keep references to these colors. Use distinct types
+        // because JediTerm equality otherwise treats all supplier-backed colors as identical.
+        private val paper = object : TerminalColor({ Color(if (dark) 0x151A24 else 0xFFFFFF) }) {}
+        private val ink = object : TerminalColor({ Color(if (dark) 0xF4F6FC else 0x20212A) }) {}
+
         @Volatile var fontSize = BASE_FONT
 
         override fun getTerminalFontSize() = fontSize
 
-        override fun getTerminalColorPalette() = DarkPalette
+        override fun getTerminalColorPalette(): ColorPalette = if (dark) DarkPalette else LightPalette
 
         // JediTerm applies the composite style on RIS (including each remote snapshot).
         override fun getDefaultStyle() = TextStyle(defaultForeground, defaultBackground)
 
-        override fun getDefaultBackground() = TerminalColor.rgb(0x15, 0x1A, 0x24)
+        override fun getDefaultBackground(): TerminalColor = paper
 
-        override fun getDefaultForeground() = TerminalColor.rgb(0xF4, 0xF6, 0xFC)
+        override fun getDefaultForeground(): TerminalColor = ink
     }
 
-    /** Higher contrast for ANSI status lines and diffs on the dark surface. RGB and 256-colour
+    /** Theme-specific ANSI colors for status lines and diffs. RGB and 256-colour
      * escapes outside the basic sixteen are resolved directly by JediTerm. */
-    private object DarkPalette : ColorPalette() {
-        private val colors = listOf(
-            0x14151D, 0xFF828D, 0x80D5A1, 0xEAC779, 0x86B8FF, 0xD5A4FA, 0x77D4DA, 0xDFE2ED,
-            0xA1A7BB, 0xFFA8AE, 0xA3E9B8, 0xFFE19C, 0xAECFFF, 0xE6C3FF, 0xA0EBEE, 0xFFFFFF,
-        ).map { Color(it) }
-
+    private class AnsiPalette(vararg values: Int) : ColorPalette() {
+        private val colors = values.map { Color(it) }
         override fun getForegroundByColorIndex(colorIndex: Int) = colors[colorIndex]
         override fun getBackgroundByColorIndex(colorIndex: Int) = colors[colorIndex]
     }
 
     private companion object {
+        val LightPalette = AnsiPalette(
+            0x14151D, 0xAD2133, 0x176636, 0x80550A, 0x164FAD, 0x7735A4, 0x086970, 0xCED2DA,
+            0x616C80, 0xC63445, 0x187842, 0x905E00, 0x1561D2, 0x903CAD, 0x057880, 0xFFFFFF,
+        )
+        val DarkPalette = AnsiPalette(
+            0x14151D, 0xFF828D, 0x80D5A1, 0xEAC779, 0x86B8FF, 0xD5A4FA, 0x77D4DA, 0xDFE2ED,
+            0xA1A7BB, 0xFFA8AE, 0xA3E9B8, 0xFFE19C, 0xAECFFF, 0xE6C3FF, 0xA0EBEE, 0xFFFFFF,
+        )
         val END = ByteArray(0)
         const val BASE_FONT = TERMINAL_FONT_DEFAULT * 1f
         const val MAX_FIT_FONT = 22

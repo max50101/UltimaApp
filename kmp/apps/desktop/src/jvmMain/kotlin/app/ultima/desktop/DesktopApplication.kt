@@ -284,7 +284,6 @@ internal fun DesktopApplication(controller: DesktopController, exit: () -> Unit)
                             }
                         }
                         val pasteAvailable = !state.locked && WorkspaceDestination.INBOX !in activityState.hidden
-                        val chatDark = remember(session) { mutableStateOf(false) }
                         var previewFile by remember(session, pasteAvailable) {
                             mutableStateOf<app.ultima.domain.FileTransferItem?>(null)
                         }
@@ -317,7 +316,7 @@ internal fun DesktopApplication(controller: DesktopController, exit: () -> Unit)
                                 },
                                 app.ultima.ui.LocalCodex provides { state, target, send ->
                                     key(session, target) {
-                                        NativeChatScreen(state, target, send, chatDark) { scope, query ->
+                                        NativeChatScreen(state, target, send) { scope, query ->
                                             session.results(target.device, scope, query)
                                         }
                                     }

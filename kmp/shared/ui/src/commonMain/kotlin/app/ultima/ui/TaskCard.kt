@@ -63,8 +63,8 @@ internal fun TaskCard(
                 .scale(rise)
                 .softShadow(shape, 5),
         shape = shape,
-        border = BorderStroke(1.dp, Color(0xFFE5E6ED)),
-        color = Color.White,
+        border = BorderStroke(1.dp, WorkspaceStyle.line),
+        color = MaterialTheme.colorScheme.surface,
     ) {
         Column(Modifier.padding(15.dp)) {
             val area = task.draft.area.ifBlank { "Task" }
@@ -80,11 +80,11 @@ internal fun TaskCard(
                     Modifier.fillMaxWidth().padding(bottom = 8.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    Surface(color = tagBack, shape = RoundedCornerShape(5.dp)) {
+                    Surface(color = if (darkSurface) tagText.copy(alpha = .32f) else tagBack, shape = RoundedCornerShape(5.dp)) {
                         Text(
                             area,
                             Modifier.padding(horizontal = 7.dp, vertical = 3.dp),
-                            color = tagText,
+                            color = if (darkSurface) tagBack else tagText,
                             style = MaterialTheme.typography.labelSmall,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
@@ -201,7 +201,7 @@ internal fun TaskCard(
                     )
                 HorizontalDivider(
                     Modifier.padding(top = 14.dp, bottom = 6.dp),
-                    color = Color(0xFFF0F0F5),
+                    color = MaterialTheme.colorScheme.surfaceVariant,
                 )
                 Row(
                     Modifier.fillMaxWidth(),
@@ -248,14 +248,14 @@ internal fun TaskCard(
             if (actions?.runningTaskId == task.id) {
                 Surface(
                     Modifier.padding(top = 8.dp),
-                    color = Color(0xFFEDF4FF),
+                    color = WorkspaceStyle.soft,
                     shape = RoundedCornerShape(6.dp),
                 ) {
                     Text(
                         "Timer running on this device",
                         Modifier.fillMaxWidth().padding(7.dp),
                         style = MaterialTheme.typography.labelSmall,
-                        color = Color(0xFF245FBA),
+                        color = WorkspaceStyle.accent,
                     )
                 }
             }

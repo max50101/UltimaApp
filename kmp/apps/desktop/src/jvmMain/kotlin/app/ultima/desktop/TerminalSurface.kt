@@ -68,6 +68,8 @@ internal fun TerminalSurface(
     onCommand: (TerminalCommand) -> Unit,
 ) {
     if (terminal == null) return
+    val dark = app.ultima.ui.LocalAppearance.current.terminal.isDark()
+    androidx.compose.runtime.SideEffect { terminal.setDark(dark) }
     val currentCommand = rememberUpdatedState(onCommand)
     LaunchedEffect(terminal) { terminal.commands.collect { currentCommand.value(it) } }
     val preview = terminal.preview.collectAsState().value

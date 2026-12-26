@@ -146,7 +146,7 @@ internal fun FileTransferCard(
                     if (item.size == 0L) 1f
                     else (item.progress.toDouble() / item.size).toFloat().coerceIn(0f, 1f)
                 },
-                trackColor = Color(0xFFE6EAF2),
+                trackColor = WorkspaceStyle.line,
                 modifier =
                     Modifier.fillMaxWidth().semantics {
                         contentDescription = "Transfer progress for ${item.name}"
@@ -231,11 +231,11 @@ internal fun TransferHead(
     ) {
         Box(
             Modifier.size(40.dp, 44.dp)
-                .background(Color(0xFFF1F4FA), RoundedCornerShape(8.dp))
-                .border(1.dp, Color(0xFFDEE5F0), RoundedCornerShape(8.dp)),
+                .background(MaterialTheme.colorScheme.surfaceVariant, RoundedCornerShape(8.dp))
+                .border(1.dp, WorkspaceStyle.line, RoundedCornerShape(8.dp)),
             contentAlignment = Alignment.Center,
         ) {
-            val ink = Color(0xFF677D9E)
+            val ink = WorkspaceStyle.muted
             Canvas(Modifier.size(18.dp).clearAndSetSemantics {}) {
                 val stroke = Stroke(width = 1.6.dp.toPx(), cap = StrokeCap.Round)
                 val w = size.width

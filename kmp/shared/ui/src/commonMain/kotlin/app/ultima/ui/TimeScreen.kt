@@ -174,7 +174,7 @@ private fun SessionHistory(state: ActivityState, onIntent: (ActivityIntent) -> U
                     if (table)
                         Row(
                             Modifier.fillMaxWidth()
-                                .background(Color(0xFFF7F8FA))
+                                .background(WorkspaceStyle.canvas)
                                 .padding(horizontal = 12.dp, vertical = 11.dp),
                             horizontalArrangement = Arrangement.spacedBy(12.dp),
                         ) {
@@ -323,7 +323,7 @@ private fun RecentSessionChart(state: ActivityState) {
                                 )
                                 .background(
                                     if (index == rows.lastIndex) WorkspaceStyle.accent
-                                    else Color(0xFFDDE8FA),
+                                    else WorkspaceStyle.soft,
                                     RoundedCornerShape(topStart = 7.dp, topEnd = 7.dp),
                                 )
                         )

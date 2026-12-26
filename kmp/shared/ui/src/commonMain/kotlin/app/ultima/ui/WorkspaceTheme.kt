@@ -5,7 +5,10 @@ import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.RowScope
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.*
+import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.compositionLocalOf
+import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.graphics.Color
@@ -16,17 +19,32 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 
-/** Native tokens translated from docs/design/prototype.html; no sample content or web runtime. */
+enum class ThemeMode(val label: String) {
+    LIGHT("Light"), DARK("Dark"), SYSTEM("System");
+
+    fun dark(systemDark: Boolean) = if (this == SYSTEM) systemDark else this == DARK
+
+    @Composable
+    fun isDark() = dark(systemDark = this == SYSTEM && isSystemInDarkTheme())
+}
+
+data class Appearance(val workspace: ThemeMode = ThemeMode.LIGHT, val terminal: ThemeMode = ThemeMode.DARK)
+
+val LocalAppearance = compositionLocalOf { Appearance() }
+val LocalChangeAppearance = compositionLocalOf<((Appearance) -> Unit)?> { null }
+val LocalAppearanceError = compositionLocalOf { false }
+
+internal val darkSurface @Composable get() = MaterialTheme.colorScheme.surface.luminance() < .5f
+
 internal object WorkspaceStyle {
-    val canvas = Color(0xFFF7F8FB)
-    val ink = Color(0xFF20212A)
-    val muted = Color(0xFF656773)
-    val line = Color(0xFFE5E6EC)
-    val accent = Color(0xFF0068DC)
-    val soft = Color(0xFFEAF2FF)
-    val green = Color(0xFF23724D)
-    val column = Color(0xFFF0F2F7)
-    val sidebar = Color(0xFFF0F2F8)
+    val canvas @Composable get() = MaterialTheme.colorScheme.background
+    val ink @Composable get() = MaterialTheme.colorScheme.onSurface
+    val muted @Composable get() = MaterialTheme.colorScheme.onSurfaceVariant
+    val line @Composable get() = MaterialTheme.colorScheme.outlineVariant
+    val accent @Composable get() = MaterialTheme.colorScheme.primary
+    val soft @Composable get() = MaterialTheme.colorScheme.primaryContainer
+    val green @Composable get() = if (darkSurface) Color(0xFF70D3A6) else Color(0xFF23724D)
+    val sidebar @Composable get() = if (darkSurface) MaterialTheme.colorScheme.surfaceVariant else Color(0xFFF0F2F8)
     val typography =
         Typography(
             headlineLarge =
@@ -78,27 +96,42 @@ internal object WorkspaceStyle {
 internal fun Modifier.softShadow(shape: Shape, lift: Int = 8): Modifier =
     shadow(lift.dp, shape, clip = false, ambientColor = Color(0x14242532), spotColor = Color(0x1F242532))
 
+internal val lightWorkspaceColors = lightColorScheme(
+    primary = Color(0xFF0068DC),
+    onPrimary = Color.White,
+    primaryContainer = Color(0xFFEAF2FF),
+    onPrimaryContainer = Color(0xFF15478D),
+    background = Color(0xFFF7F8FB),
+    surface = Color.White,
+    onSurface = Color(0xFF20212A),
+    onBackground = Color(0xFF20212A),
+    onSurfaceVariant = Color(0xFF656773),
+    surfaceVariant = Color(0xFFF0F2F7),
+    surfaceContainerLowest = Color.White,
+    surfaceContainerLow = Color(0xFFF8F9FC),
+    surfaceContainer = Color(0xFFF0F2F7),
+    outline = Color(0xFF838692),
+    outlineVariant = Color(0xFFE5E6EC),
+)
+
+private val darkWorkspaceColors = darkColorScheme(
+    primary = Color(0xFF92BBFF), onPrimary = Color(0xFF10284B),
+    primaryContainer = Color(0xFF294771), onPrimaryContainer = Color(0xFFE2EDFF),
+    background = Color(0xFF151B25), onBackground = Color(0xFFF3F6FC),
+    surface = Color(0xFF1E2634), onSurface = Color(0xFFF3F6FC),
+    surfaceVariant = Color(0xFF273244), onSurfaceVariant = Color(0xFFB5C4DA),
+    surfaceContainerLowest = Color(0xFF121722), surfaceContainerLow = Color(0xFF1A222F),
+    surfaceContainer = Color(0xFF232D3D), surfaceContainerHigh = Color(0xFF2A3649),
+    surfaceContainerHighest = Color(0xFF34425A), surfaceTint = Color(0xFF92BBFF),
+    outline = Color(0xFF8496AD), outlineVariant = Color(0xFF394860),
+    secondaryContainer = Color(0xFF334764), onSecondaryContainer = Color(0xFFE2EDFF),
+)
+
 @Composable
 fun WorkspaceTheme(content: @Composable () -> Unit) {
     MaterialTheme(
         colorScheme =
-            lightColorScheme(
-                primary = WorkspaceStyle.accent,
-                onPrimary = Color.White,
-                primaryContainer = WorkspaceStyle.soft,
-                onPrimaryContainer = Color(0xFF15478D),
-                background = WorkspaceStyle.canvas,
-                surface = Color.White,
-                onSurface = WorkspaceStyle.ink,
-                onBackground = WorkspaceStyle.ink,
-                onSurfaceVariant = WorkspaceStyle.muted,
-                surfaceVariant = WorkspaceStyle.column,
-                surfaceContainerLowest = Color.White,
-                surfaceContainerLow = Color(0xFFF8F9FC),
-                surfaceContainer = WorkspaceStyle.column,
-                outline = Color(0xFF838692),
-                outlineVariant = WorkspaceStyle.line,
-            ),
+            if (LocalAppearance.current.workspace.isDark()) darkWorkspaceColors else lightWorkspaceColors,
         typography = WorkspaceStyle.typography,
         shapes =
             Shapes(

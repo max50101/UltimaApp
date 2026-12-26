@@ -4,7 +4,6 @@ import androidx.compose.foundation.layout.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.unit.dp
 import app.ultima.domain.*
 import app.ultima.presentation.*
@@ -297,7 +296,7 @@ private fun WorkspaceTopbar(
 ) {
     BoxWithConstraints {
         val showStatus = maxWidth >= 650.dp
-        Surface(color = Color.White.copy(alpha = .8f)) {
+        Surface(color = MaterialTheme.colorScheme.surface.copy(alpha = .8f)) {
             Column {
                 Row(
                     Modifier.fillMaxWidth()

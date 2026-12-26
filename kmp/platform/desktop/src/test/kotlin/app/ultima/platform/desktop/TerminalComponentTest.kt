@@ -53,8 +53,8 @@ class TerminalComponentTest {
                         val line = buffer.getLine(0)
                         if (line.text.startsWith("MacBook %") && buffer.getLine(2).text.startsWith("Ответ")) {
                             val style = checkNotNull(line.getStyleAt(0))
-                            assertEquals(com.jediterm.terminal.TerminalColor.rgb(21, 26, 36), style.background)
-                            assertEquals(com.jediterm.terminal.TerminalColor.rgb(244, 246, 252), style.foreground)
+                            assertEquals(com.jediterm.core.Color(0x151A24), style.background?.toColor())
+                            assertEquals(com.jediterm.core.Color(0xF4F6FC), style.foreground?.toColor())
                             val edge = buffer.getLine(1).getStyleAt(buffer.width - 1)
                             assertEquals(com.jediterm.terminal.TerminalColor.rgb(56, 59, 70), edge?.background)
                             break
@@ -62,6 +62,16 @@ class TerminalComponentTest {
                     } finally { buffer.unlock() }
                     delay(20)
                 }
+            }
+            SwingUtilities.invokeAndWait {
+                terminal.setDark(false)
+                val style = checkNotNull(buffer.getLine(0).getStyleAt(0))
+                assertEquals(com.jediterm.core.Color(0xFFFFFF), style.background?.toColor())
+                assertEquals(com.jediterm.core.Color(0x20212A), style.foreground?.toColor())
+                assertEquals(com.jediterm.core.Color(0x383B46), buffer.getLine(1).getStyleAt(0)?.background?.toColor())
+                terminal.setDark(true)
+                assertEquals(com.jediterm.core.Color(0x151A24), style.background?.toColor())
+                assertTrue(buffer.getLine(0).text.startsWith("MacBook %"))
             }
         } finally {
             SwingUtilities.invokeAndWait { terminal.dispose() }

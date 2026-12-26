@@ -12,6 +12,10 @@ import app.ultima.domain.SyncFailure
 import app.ultima.domain.TerminalSharingStatus
 import app.ultima.platform.desktop.WorkspaceSelection
 import app.ultima.platform.desktop.pasteTransferImage
+import app.ultima.platform.desktop.DesktopWorkspaces
+import app.ultima.ui.Appearance
+import app.ultima.ui.ThemeMode
+import app.ultima.ui.DesktopWorkspaceScreen
 import app.ultima.ui.WorkspaceTheme
 import java.awt.datatransfer.*
 import java.awt.image.BufferedImage
@@ -31,6 +35,52 @@ import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonPrimitive
 
 class DesktopControllerTest {
+    @get:org.junit.Rule val preferencesFolder = org.junit.rules.TemporaryFolder()
+
+    @OptIn(ExperimentalTestApi::class)
+    @org.junit.Test(timeout = 30000)
+    fun appearancePersistsAcrossWorkspacesAndKeepsTerminalIndependent() =
+        runDesktopComposeUiTest(width = 1320, height = 910) {
+            val root = preferencesFolder.root.toPath()
+            fun open() = DesktopWorkspaces(root.resolve("selected-workspace"), root)
+            val store = open()
+            val initial = store.appearanceSettings()
+            assertEquals(Appearance(ThemeMode.LIGHT, ThemeMode.DARK), initial)
+            assertFalse(initial.workspace.dark(true))
+            assertTrue(initial.terminal.dark(false))
+            assertTrue(ThemeMode.SYSTEM.dark(true))
+            assertFalse(ThemeMode.SYSTEM.dark(false))
+            setContent {
+                DesktopAppearance(store, initial) {
+                    DesktopWorkspaceScreen(TaskBoardState(loading = false),
+                        ActivityState(loading = false, destination = WorkspaceDestination.SETTINGS), {}, {})
+                }
+            }
+            onNodeWithTag("settings-APPEARANCE").performClick()
+            onNodeWithTag("appearance-Workspace-Light").assertIsSelected()
+            onNodeWithTag("appearance-Terminal-Dark").assertIsSelected()
+            fun capture(name: String) {
+                java.io.File("build/reports/appearance-$name.png").apply {
+                    parentFile.mkdirs()
+                    writeBytes(org.jetbrains.skia.Image.makeFromBitmap(onRoot().captureToImage().asSkiaBitmap()).encodeToData()!!.bytes)
+                }
+            }
+            capture("light")
+            onNodeWithTag("appearance-Workspace-Dark").performClick()
+            onNodeWithTag("appearance-Terminal-Light").performClick()
+            onNodeWithTag("appearance-Workspace-Dark").assertIsSelected()
+            onNodeWithTag("appearance-Terminal-Light").assertIsSelected()
+            capture("dark")
+            waitUntil(timeoutMillis = 3000) { open().appearanceSettings() == Appearance(ThemeMode.DARK, ThemeMode.LIGHT) }
+            assertTrue(store.select(root.resolve("other")))
+            onNodeWithTag("appearance-Workspace-System").performClick()
+            waitUntil(timeoutMillis = 3000) { open().appearanceSettings() == Appearance(ThemeMode.SYSTEM, ThemeMode.LIGHT) }
+            assertEquals(root.resolve("other"), open().initial())
+            assertTrue(store.saveAppearance("UNKNOWN", "BAD"))
+            assertEquals(Appearance(), open().appearanceSettings())
+        }
+
+
     @OptIn(ExperimentalTestApi::class)
     @org.junit.Test(timeout = 30000)
     fun androidPanelTargetsOnlyThisComputerAndAttachesWithoutSending() =
@@ -445,8 +495,10 @@ class DesktopControllerTest {
             {"role":"ASSISTANT","at":$now,"text":"**Home screen** captured on `Pixel 9`.",
              "edits":[{"file":"Player.kt","added":20,"removed":10},{"file":"Home.kt","added":8,"removed":2}],
              "pictures":["$picture","$second"]}]}"""
+        val root = preferencesFolder.root.toPath()
+        val preferences = DesktopWorkspaces(root.resolve("selected-workspace"), root)
         setContent {
-            WorkspaceTheme {
+            DesktopAppearance(preferences, Appearance()) {
                 NativeChatScreen(state, target, { actions.add(it) }) { scope, query ->
                     assertEquals(if (query == "list") "P:app" else target.scope, scope)
                     when (query) {
@@ -486,6 +538,7 @@ class DesktopControllerTest {
         onNodeWithText("Player.kt").assertIsDisplayed()
         onNodeWithText("Dark theme").performClick()
         onNodeWithText("Light theme").assertExists()
+        waitUntil(timeoutMillis = 3000) { preferences.appearanceSettings().workspace == ThemeMode.DARK }
     }
 
     @Test
