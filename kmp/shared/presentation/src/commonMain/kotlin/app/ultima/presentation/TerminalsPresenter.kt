@@ -184,6 +184,9 @@ data class TerminalsState(
     val chatResultsScope: String? = null,
     val projectResults: Pair<String?, String>? = null,
     val projectResultsFor: String? = null,
+    val androidScopes: Map<Pair<String?, String>, String> = emptyMap(),
+    val androidPanel: Boolean = false,
+    val androidScreen: String? = null,
     val projectSessions: Map<Pair<String?, String>, ProjectPage> = emptyMap(),
     val gitLinks: Map<Pair<String?, String>, ProjectLink> = emptyMap(),
     val gitReports: Map<Pair<String?, String>, ProjectGitReport> = emptyMap(),
@@ -304,9 +307,10 @@ sealed interface TerminalsIntent {
      */
     data class AttachScreen(val key: String, val show: Boolean = true) : TerminalsIntent
 
+    data class AndroidPanel(val open: Boolean, val screen: String? = null) : TerminalsIntent
     /**
      * A touch, key or text for an emulator: the one shown in the pane when [key] is null, else
-     * the one with that key, which must be in a window or a visible tile.
+     * the one with that key, which must be visible in a window, tile or project Android panel.
      */
     data class ScreenEvent(val event: ScreenInput, val key: String? = null) : TerminalsIntent
 }
@@ -646,7 +650,7 @@ class TerminalsPresenter(
      */
     private suspend fun followScreens(host: DeviceScreenHost) = coroutineScope {
         mutable
-            .map { it.pane.open || it.pane.windows.any { key -> !key.startsWith("remote:") } }
+            .map { it.androidPanel || it.pane.open || it.pane.windows.any { key -> !key.startsWith("remote:") } }
             .distinctUntilChanged()
             .collectLatest { needed ->
                 if (!needed) {
@@ -941,6 +945,12 @@ class TerminalsPresenter(
                 }
                 return
             }
+            if (request.op == ProjectOp.ANDROID) {
+                val row = checkNotNull(relay).projects(checkNotNull(device), intent.password, request).rows.single()
+                require(row.name == "Android" && ProjectRequest.uuid.matches(row.id))
+                mutable.update { it.copy(androidScopes = it.androidScopes + (key to "D:" + row.id)) }
+                return
+            }
             if (request.op == ProjectOp.RESULTS) {
                 val token = if (device == null) request.id
                     else checkNotNull(relay).projects(device, intent.password, request).rows.single().id
@@ -1216,11 +1226,19 @@ class TerminalsPresenter(
                 }
                 return
             }
+            is TerminalsIntent.AndroidPanel -> {
+                mutable.update {
+                    it.copy(androidPanel = intent.open, androidScreen = intent.screen.takeIf { _ -> intent.open })
+                }
+                return
+            }
             is TerminalsIntent.ScreenEvent -> {
                 // Recheck the visible targets when handling queued input.
                 val pane = mutable.value.pane
                 val tiles = pane.tiles
                 val shown = when {
+                    intent.key != null && intent.key == mutable.value.androidScreen ->
+                        pane.inPane.find { !it.application && it.key == intent.key }
                     intent.key in pane.windows -> pane.items.find { it.key == intent.key }
                     tiles.isNotEmpty() -> tiles.find { it.key == intent.key }
                     intent.key == null && pane.open -> pane.shown
@@ -1306,7 +1324,7 @@ class TerminalsPresenter(
             mutable.update { it.copy(busy = true, error = null, projectsOpen = it.projectsOpen || intent is TerminalsIntent.Project) }
             try {
                 when (intent) {
-                    TerminalsIntent.CloseProjects -> mutable.update { it.copy(projectsOpen = false, nativeChat = null, chatResultsScope = null, projectResults = null, projectResultsFor = null, chats = emptyMap(), gitReports = emptyMap(), projectSessions = emptyMap()) }
+                    TerminalsIntent.CloseProjects -> mutable.update { it.copy(projectsOpen = false, androidScopes = emptyMap(), androidPanel = false, androidScreen = null, nativeChat = null, chatResultsScope = null, projectResults = null, projectResultsFor = null, chats = emptyMap(), gitReports = emptyMap(), projectSessions = emptyMap()) }
                     is TerminalsIntent.Project -> project(intent)
                     TerminalsIntent.DisconnectAll -> disconnectAll()
                     is TerminalsIntent.Computer -> {

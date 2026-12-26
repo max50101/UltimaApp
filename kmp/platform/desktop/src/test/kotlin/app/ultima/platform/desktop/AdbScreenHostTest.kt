@@ -87,6 +87,9 @@ class AdbScreenHostTest {
                          exit 1
                        fi
                        cat "${'$'}dir/devices" ;;
+              "-s emulator-5554 shell getprop sys.boot_completed") echo "1" ;;
+              "-s emulator-5554 install -r "*) echo "Success" ;;
+              "-s emulator-5554 shell monkey -p org.example.debug -c android.intent.category.LAUNCHER 1") echo "Events injected: 1" ;;
               "-s "*" shell wm size") echo "Physical size: 1080x2400" ;;
               "-s "*" shell getprop ro.build.version.sdk") cat "${'$'}dir/sdk" 2>/dev/null || exit 1 ;;
               "-s "*" shell dumpsys window displays") cat "${'$'}dir/displays" 2>/dev/null || exit 1 ;;
@@ -111,6 +114,84 @@ class AdbScreenHostTest {
                 "emulator-5554\tdevice\nemulator-5558\tunauthorized\n192.168.0.7:5555\tdevice\n\n"
         )
         picture(Color.BLUE)
+    }
+
+    @Test fun androidProjectActionsUseOnlyTheSelectedEmulatorAndPublishToItsProject() = runBlocking<Unit> {
+        val root = Files.createDirectory(directory.resolve("Demo project")).toRealPath()
+        val module = Files.createDirectories(root.resolve("app"))
+        Files.createDirectories(module.resolve("src/main")).resolve("AndroidManifest.xml").writeText("<manifest/>")
+        module.resolve("build.gradle.kts").writeText("""plugins { id("com.android.application") }""")
+        val dir = Files.createDirectories(module.resolve("build/outputs/apk/debug"))
+        dir.resolve("debug.apk").writeText("fixture")
+        val metadata = dir.resolve("output-metadata.json")
+        metadata.writeText("""{"applicationId":"org.example.debug","elements":[{"outputFile":"debug.apk"}]}""")
+        root.resolve("gradlew").writeText("""echo "$*" >> tasks
+sleep 0.2
+echo "> Task :app:compileDebugKotlin"
+""")
+        val cli = directory.resolve("android")
+        cli.writeText("""#!/bin/sh
+case "$*" in
+  "emulator list --long") echo "Pixel_Test Pixel Test android-36 Offline";;
+  "emulator start Pixel_Test") echo "$*" > "$directory/launch";;
+  *) exit 1;;
+esac
+""")
+        Files.setPosixFilePermissions(cli, PosixFilePermissions.fromString("rwx------"))
+        AdbScreenHost(adb, cli).use { host ->
+            val projects = DesktopProjects(directory, androidHost = host)
+            val id = projects.page(ProjectRequest(ProjectOp.IMPORT, argument = root.toString()), false).rows.single().id
+            suspend fun request(query: String) = projects.android.request(id, query) { _, _ -> true }
+            suspend fun done() = withTimeout(7000) {
+                var state = request("status")
+                while ("\"busy\":true" in state) { delay(25); state = request("status") }
+                state
+            }
+            try {
+                assertEquals("""[":app"]""", request("info"))
+                assertEquals("Pixel_Test", request("profiles"))
+                val args = ":app Pixel_Test emulator-5554"
+                assertFails { request("run :app Pixel_Test $phone") }
+                assertFails { request("run :app:other Pixel_Test emulator-5554") }
+                assertFails { request("shell $args") }
+                assertFails { request("attach :app Other emulator-5554") }
+                assertFails { projects.android.request(id, "run $args") { serial, _ -> serial == null } }
+                assertFalse(root.resolve("tasks").exists())
+                var checks = 0
+                assertEquals("ok", projects.android.request(id, "start :app Pixel_Test -") { _, name ->
+                    name == null || ++checks < 3
+                })
+                assertContains(done(), "access changed")
+                assertFalse(directory.resolve("launch").exists())
+                assertEquals("ok", request("run :app Pixel_Test -"))
+                assertEquals("busy", request("run $args"))
+                assertContains(done(), "App launched on Pixel_Test")
+                assertContains(directory.resolve("launch").readText(), "emulator start Pixel_Test")
+                assertContains(calls.readText(), "-s emulator-5554 install -r $dir/debug.apk")
+                assertFalse(calls.readText().contains(phone))
+                assertEquals("ok", request("test $args"))
+                assertContains(done(), "Debug tests passed")
+                assertEquals("ok", request("release $args"))
+                assertContains(done(), "Release build complete")
+                assertEquals(listOf("assembleDebug", "testDebugUnitTest", "assembleRelease"),
+                    Files.readAllLines(root.resolve("tasks")).map { it.substringAfter("--project-dir $module ") })
+                assertEquals("", projects.results.read(id, null, "list"))
+                val encoded = request("attach $args")
+                assertTrue(encoded.length <= 245760)
+                assertTrue(ChatImages.dataUrl(encoded).startsWith("data:image/"))
+                assertEquals("", projects.results.read(id, null, "list"))
+                assertEquals("ok", request("save $args"))
+                assertContains(projects.results.read(id, null, "list"), "Pixel_Test-")
+                assertContains(DesktopProjects(directory).android.request(id, "status") { _, _ -> true }, "Pixel_Test")
+                metadata.writeText(metadata.readText().replace("debug.apk", "../other.apk"))
+                assertFails { projects.android.apk(module) }
+                root.resolve("gradlew").writeText("echo 'private build log'; exit 1")
+                request("build $args")
+                val failed = done()
+                assertContains(failed, "\"failed\":true")
+                assertFalse("private build log" in failed)
+            } finally { projects.close() }
+        }
     }
 
     @AfterTest fun remove() {

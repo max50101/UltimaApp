@@ -309,6 +309,12 @@ internal fun DesktopApplication(controller: DesktopController, exit: () -> Unit)
                                             onCount = count) { query -> session.results(device, scope, query) }
                                     }
                                 },
+                                LocalAndroidClient provides remember(session) {
+                                    AndroidClient(session::results, session::emulatorSource)
+                                },
+                                app.ultima.ui.LocalAndroidProject provides { current, device, row, send ->
+                                    AndroidLauncher(current, device, row, send)
+                                },
                                 app.ultima.ui.LocalCodex provides { state, target, send ->
                                     key(session, target) {
                                         NativeChatScreen(state, target, send, chatDark) { scope, query ->

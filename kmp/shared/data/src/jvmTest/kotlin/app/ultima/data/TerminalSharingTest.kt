@@ -641,6 +641,14 @@ class TerminalSharingTest {
         sender: DesktopTerminalSharing, viewer: DesktopTerminalSharing, source: String, laptop: String,
         sessionId: String, projectId: String, chunk: String,
     ) {
+        assertEquals("yes", viewer.results(source, "D:$projectId", "detect"))
+        assertFailsWith<SyncFailure> { viewer.results(source, "D:$projectId", "status") }
+        val android = viewer.projects(source, "", ProjectRequest(ProjectOp.ANDROID, projectId)).rows.single()
+        assertEquals("Android", android.name)
+        assertEquals("ready", viewer.results(source, "D:" + android.id, "status"))
+        assertFailsWith<SyncFailure> { viewer.results(source, "D:" + android.id, "attach :app Pixel_9 emulator-5554") }
+        assertFailsWith<SyncFailure> { viewer.results(source, "C:" + android.id, "state") }
+        delay(5_200)
         val chat = viewer.projects(source, "", ProjectRequest(ProjectOp.CODEX, projectId)).rows.single()
         val attachment = "part $projectId 0 " + chunk.take(240_000)
         assertFailsWith<SyncFailure> { viewer.results(source, "C:$sessionId", attachment) }
@@ -757,6 +765,16 @@ class TerminalSharingTest {
                                     return ""
                                 }
                                 return if (query == "list") "private.png" else chunk
+                            }
+                            override suspend fun android(id: String, query: String, allowed: suspend (String?, String?) -> Boolean): String {
+                                check(id == project.id && allowed(null, null))
+                                return when (query) {
+                                    "info" -> """[":app"]"""
+                                    "status" -> "ready"
+                                    else -> {
+                                        if (allowed("emulator-5554", "Pixel_9")) "wrong" else error("Denied")
+                                    }
+                                }
                             }
                             override fun projectActivity() = listOf(activity, activity.copy(project = hiddenId))
                             override suspend fun codex(thread: String, grant: String, query: String, allowed: suspend () -> Boolean): String {

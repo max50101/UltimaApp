@@ -26,7 +26,8 @@ object ChatImages {
         prepare(Files.newInputStream(path).use { it.readNBytes(MAX_FILE + 1) })
     }
 
-    suspend fun prepare(bytes: ByteArray): ByteArray = withContext(Dispatchers.Default) {
+    suspend fun prepare(bytes: ByteArray, maxBytes: Int = MAX_BYTES): ByteArray = withContext(Dispatchers.Default) {
+        require(maxBytes in 1..MAX_BYTES)
         val original = read(bytes, 16384, 16_000_000)
         val initial = minOf(2048, maxOf(original.width, original.height))
         var edge = initial
@@ -51,10 +52,10 @@ object ChatImages {
             }
             if (edge == initial) {
                 val png = encode(true)
-                if (png.size <= MAX_BYTES) return@withContext png
+                if (png.size <= maxBytes) return@withContext png
             }
             val jpeg = encode(false)
-            if (jpeg.size <= MAX_BYTES) return@withContext jpeg
+            if (jpeg.size <= maxBytes) return@withContext jpeg
             edge = edge * 3 / 4
         }
         throw SyncFailure("Image too large. Try a smaller screenshot.")

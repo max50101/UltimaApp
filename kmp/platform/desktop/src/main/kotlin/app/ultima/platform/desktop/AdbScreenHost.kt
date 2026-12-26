@@ -671,6 +671,32 @@ class AdbScreenHost(
         }
     }
 
+    internal suspend fun projectTarget(avd: String): String? {
+        require(AVD_ID.matches(avd))
+        val devices = run("devices") ?: return null
+        return emulatorSerials(devices.decodeToString()).filter { name(it) == avd }.singleOrNull()
+    }
+
+    internal suspend fun projectDevice(
+        serial: String, avd: String, command: String, argument: String = "", checkAccess: suspend () -> Unit,
+    ): ByteArray {
+        require(EMULATOR_SERIAL.matches(serial) && AVD_ID.matches(avd))
+        if (name(serial) != avd) throw SyncFailure("The selected emulator changed. Select it again.")
+        checkAccess()
+        val result = when (command) {
+            "boot" -> run("-s", serial, "shell", "getprop", "sys.boot_completed")
+            "capture" -> run("-s", serial, "exec-out", "screencap", "-p", limit = CAPTURE_BYTES)
+            "install" -> run("-s", serial, "install", "-r", argument, timeout = 120_000)
+            "launch" -> {
+                require(Regex("[A-Za-z][A-Za-z0-9_]*(\\.[A-Za-z][A-Za-z0-9_]*)+").matches(argument))
+                run("-s", serial, "shell", "monkey", "-p", argument, "-c", "android.intent.category.LAUNCHER", "1")
+            }
+            else -> error("Unknown Android operation")
+        } ?: throw SyncFailure("Could not $command on $avd. Check adb and the emulator.")
+        if (command == "capture" && name(serial) != avd) throw SyncFailure("The emulator changed during capture.")
+        return result
+    }
+
     private val launchGate = Mutex()
 
     private fun androidCli(): Path {
@@ -705,7 +731,10 @@ class AdbScreenHost(
         }
     }
 
-    override suspend fun startAvd(id: String, headless: Boolean, allowed: () -> Boolean) {
+    override suspend fun startAvd(id: String, headless: Boolean, allowed: () -> Boolean) =
+        startProjectAvd(id, headless) { allowed() }
+
+    internal suspend fun startProjectAvd(id: String, headless: Boolean, allowed: suspend () -> Boolean) {
         if (!launchGate.tryLock()) throw SyncFailure("An emulator is already starting.")
         try {
             val current = profiles()

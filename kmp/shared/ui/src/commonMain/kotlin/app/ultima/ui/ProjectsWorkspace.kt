@@ -43,6 +43,7 @@ private val live @Composable get() = if (dark) Color(0xFF70D3A6) else WorkspaceS
 val LocalProjectCount = staticCompositionLocalOf<(suspend (String) -> Int)?> { null }
 val LocalProjectGallery = staticCompositionLocalOf<(@Composable (String?, String, (Int?) -> Unit) -> Unit)?> { null }
 val LocalProjectDate = staticCompositionLocalOf<(String) -> Pair<String, String>?> { { null } }
+val LocalAndroidProject = staticCompositionLocalOf<(@Composable (TerminalsState, String?, ProjectRow, (TerminalsIntent) -> Unit) -> Unit)?> { null }
 val LocalCodex = staticCompositionLocalOf<(@Composable (TerminalsState, NativeChatTarget, (TerminalsIntent) -> Unit) -> Unit)?> { null }
 
 @Composable
@@ -504,6 +505,7 @@ private fun ProjectDetail(
                     if (wide) launch()
                 }
                 if (!wide) launch()
+                LocalAndroidProject.current?.invoke(state, device, project, send)
                 Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                     Row(Modifier.weight(1f).horizontalScroll(rememberScrollState()),
                         horizontalArrangement = Arrangement.spacedBy(if (wide) 19.dp else 8.dp)) {

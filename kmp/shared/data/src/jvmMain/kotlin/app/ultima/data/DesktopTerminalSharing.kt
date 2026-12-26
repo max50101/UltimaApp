@@ -208,7 +208,9 @@ class DesktopTerminalSharing(
     // A native chat capability is bound to the authenticated device, policy, and one live chat.
     // It never authorizes project galleries, terminal input or a different chat.
     private val chatGrants = mutableMapOf<String, MutableMap<String, HistoryGrant>>()
-    // A successful catalog request allows only status for the projects returned to this viewer.
+    // A separate project capability is required for builds, even if a chat is open.
+    private val androidGrants = mutableMapOf<String, MutableMap<String, HistoryGrant>>()
+    // A catalog grants only activity and Android detection, never execution.
     private val activityGrants = mutableMapOf<String, MutableMap<String, HistoryGrant>>()
     private val historyGrants = mutableMapOf<String, MutableMap<String, HistoryGrant>>()
 
@@ -252,6 +254,30 @@ class DesktopTerminalSharing(
                 if (command.endsWith(" activity") && it.phase == ChatPhase.FAILED)
                     it.copy(phase = ChatPhase.OPEN).encode() else it.encode()
             }
+        }
+        if (scope.startsWith("D:") && ProjectRequest.uuid.matches(id)) {
+            val query = command.substringAfter(' ', "")
+            val detection = query == "detect"
+            val starts = avdPolicy
+            suspend fun granted() = gate.withLock {
+                if (streamIdentity !== identity || !identity.active() || viewer !in identity.peers ||
+                    devices.none { it.id == viewer && !it.revoked }) null
+                else (if (detection) activityGrants else androidGrants)[viewer]?.get(id)?.takeIf { it.active() }
+            }
+            val access = granted() ?: return "denied"
+            val screens = parts.filterIsInstance<DesktopScreenSharing>().singleOrNull()
+            return try {
+                val value = host.android(access.project, if (detection) "info" else query) { serial, name ->
+                    granted() === access && when {
+                        name == null -> true
+                        serial == null -> starts != null && avdPolicy === starts
+                        else -> screens?.canStopEmulator(viewer, serial, name) == true
+                    }
+                }
+                if (granted() !== access) "denied"
+                else if (detection) "ok/" + if (value == "[]") "no" else "yes"
+                else "ok/$value"
+            } catch (e: CancellationException) { throw e } catch (_: Exception) { "unavailable" }
         }
         if (scope.startsWith("C:") && ProjectRequest.uuid.matches(id)) {
             suspend fun granted() = gate.withLock {
@@ -418,6 +444,7 @@ class DesktopTerminalSharing(
                     starts?.reset()
                     historyGrants.clear()
                     chatGrants.clear()
+                    androidGrants.clear()
                     activityGrants.clear()
                     outbound?.control(StartOffer(access.enabled, access.enabled && access.passwordRequired))
                     announce()
@@ -654,6 +681,18 @@ class DesktopTerminalSharing(
                                     }
                                     ProjectPage(listOf(ProjectRow(token, chat.name, "")))
                                 }
+                                ProjectOp.ANDROID -> {
+                                    val modules = host.android(project.id, "info") { _, _ -> permitted() }
+                                    if (modules == "[]" || !permitted()) return@receiveTerminal "project_error"
+                                    val token = java.util.UUID.randomUUID().toString()
+                                    gate.withLock {
+                                        val grants = androidGrants.getOrPut(viewer) { linkedMapOf() }
+                                        grants.values.removeAll { !it.active() || it.project == project.id }
+                                        if (grants.size >= TERMINAL_SESSION_LIMIT) grants.remove(grants.keys.first())
+                                        grants[token] = HistoryGrant(project.id, token, policy, System.nanoTime())
+                                    }
+                                    ProjectPage(listOf(ProjectRow(token, "Android", "")))
+                                }
                                 ProjectOp.RESULTS -> {
                                     val token = java.util.UUID.randomUUID().toString()
                                     gate.withLock {
@@ -791,6 +830,7 @@ class DesktopTerminalSharing(
                 folders.entries.removeAll { it.value.viewer !in active }
                 historyGrants.keys.retainAll(active.toSet())
                 chatGrants.keys.retainAll(active.toSet())
+                androidGrants.keys.retainAll(active.toSet())
                 activityGrants.keys.retainAll(active.toSet())
                 forgetPasswordsIf { id, _ -> id !in active }
                 val running = host.sessions.value.associateBy { it.id }
@@ -1363,6 +1403,7 @@ class DesktopTerminalSharing(
                     resultChannel = null
                     historyGrants.clear()
                     chatGrants.clear()
+                    androidGrants.clear()
                     activityGrants.clear()
                     folders.clear()
                     results?.interrupted()

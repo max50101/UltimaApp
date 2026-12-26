@@ -14,9 +14,11 @@ class DesktopProjects(
     workspace: Path,
     private val home: Path = Path.of(System.getProperty("user.home")),
     private val codex: CodexChats = CodexChats(),
+    androidHost: AdbScreenHost? = null,
 ) {
     internal val results = DesktopResults(workspace)
     internal val git = ProjectGit()
+    internal val android = AndroidProjects(workspace, androidHost, results, ::resolve)
     private val index = workspace.resolve("projects.json")
     private val entries by lazy {
         if (Files.notExists(index)) linkedMapOf() else
@@ -99,7 +101,10 @@ class DesktopProjects(
         return entry.first.takeIf { entry.second.toRealPath() == entry.second }
     }
 
-    internal suspend fun close() = codex.close()
+    internal suspend fun close() {
+        android.close()
+        codex.close()
+    }
 
     internal suspend fun codexLimits() = codex.limits()
     internal suspend fun codexModels() = codex.models()

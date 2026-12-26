@@ -170,6 +170,9 @@ internal class DesktopSession(
     override suspend fun results(device: String?, scope: String, query: String): String =
         when {
             device != null -> terminalSharing.results(device, scope, query)
+            scope.startsWith("D:") && query == "detect" ->
+                if (terminalHost.android(scope.drop(2), "info") { _, _ -> true } == "[]") "no" else "yes"
+            scope.startsWith("D:") -> terminalHost.android(scope.drop(2), query) { _, _ -> true }
             scope.startsWith("C:") -> terminalHost.codex(scope.drop(2), scope, query) { true }
             scope.startsWith("S:") && query == "activity" ->
                 terminalHost.activity(scope.drop(2)).let { "${it.first} ${it.second}" }

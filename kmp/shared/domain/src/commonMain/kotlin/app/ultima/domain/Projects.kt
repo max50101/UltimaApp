@@ -28,7 +28,7 @@ data class ProjectSession(val id: String, val reused: Boolean = false)
 
 enum class ProjectOp {
     LIST, IMPORT, CREATE, CHATS, RESULTS, OVERVIEW, SESSIONS, SHELL, NEW, LATEST, RESUME, GIT_SESSION, GIT_STATUS, GIT_FETCH, GIT_PULL,
-    GIT_CHANGES, GIT_DIFF, GIT_STAGE, GIT_UNSTAGE, GIT_COMMIT, GIT_BRANCHES, GIT_CREATE, GIT_SWITCH, GIT_SYNC, GIT_PUSH, CODEX;
+    GIT_CHANGES, GIT_DIFF, GIT_STAGE, GIT_UNSTAGE, GIT_COMMIT, GIT_BRANCHES, GIT_CREATE, GIT_SWITCH, GIT_SYNC, GIT_PUSH, CODEX, ANDROID;
 
     val git get() = name.startsWith("GIT_")
     val needsText get() = this == GIT_COMMIT || this == GIT_CREATE
@@ -47,7 +47,7 @@ data class ProjectRequest(val op: ProjectOp, val id: String = ROOT, val argument
                 session != ROOT && uuid.matches(session) && (':' !in argument ||
                     (argument.substringAfter(':').toIntOrNull() ?: -1) in 1..10000)
             }
-            ProjectOp.RESULTS, ProjectOp.OVERVIEW, ProjectOp.SESSIONS, ProjectOp.SHELL, ProjectOp.NEW, ProjectOp.LATEST, ProjectOp.GIT_STATUS, ProjectOp.GIT_FETCH, ProjectOp.GIT_SYNC -> argument.isEmpty()
+            ProjectOp.ANDROID, ProjectOp.RESULTS, ProjectOp.OVERVIEW, ProjectOp.SESSIONS, ProjectOp.SHELL, ProjectOp.NEW, ProjectOp.LATEST, ProjectOp.GIT_STATUS, ProjectOp.GIT_FETCH, ProjectOp.GIT_SYNC -> argument.isEmpty()
             ProjectOp.GIT_PULL, ProjectOp.GIT_DIFF, ProjectOp.GIT_STAGE, ProjectOp.GIT_UNSTAGE,
             ProjectOp.GIT_SWITCH, ProjectOp.GIT_PUSH -> argument != ROOT && uuid.matches(argument)
             ProjectOp.GIT_CREATE, ProjectOp.GIT_COMMIT -> {

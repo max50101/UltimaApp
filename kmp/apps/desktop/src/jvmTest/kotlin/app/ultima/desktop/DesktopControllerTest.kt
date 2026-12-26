@@ -31,6 +31,74 @@ import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonPrimitive
 
 class DesktopControllerTest {
+    @OptIn(ExperimentalTestApi::class)
+    @org.junit.Test(timeout = 30000)
+    fun androidPanelTargetsOnlyThisComputerAndAttachesWithoutSending() =
+        runDesktopComposeUiTest(width = 1380, height = 870) {
+            val target = NativeChatTarget(null, "app", "C:test", "1")
+            val state = TerminalsState(nativeChat = target,
+                projects = mapOf(null to ProjectPage(listOf(ProjectRow("app", "AiMusic", "main")))),
+                pane = EmulatorPaneState(screens = listOf(app.ultima.domain.DeviceScreen("emulator-5554", "Pixel_9", 1080, 2400, true)),
+                    remote = listOf(app.ultima.domain.RemoteScreen("mac", "Other", "emulator-5554", "Pixel_9", 1080, 2400, true))))
+            assertEquals("remote:mac:emulator-5554", androidScreens(state, "mac").single().key)
+            assertTrue(androidScreens(state, "elsewhere").isEmpty())
+            val image = checkNotNull(javaClass.getResourceAsStream("/ultima.png")).use { it.readBytes() }
+            val requests = mutableListOf<String>()
+            val events = mutableListOf<TerminalsIntent>()
+            val client = AndroidClient({ host, scope, query ->
+                assertNull(host)
+                assertEquals("D:app", scope)
+                requests.add(query)
+                when (query) {
+                    "detect" -> "yes"
+                    "info" -> """[":app"]"""
+                    "profiles" -> "Pixel_8"
+                    "status" -> """{"module":":app","avd":"Pixel_9","busy":false,"failed":false,"step":"App launched on Pixel_9"}"""
+                    "attach :app Pixel_9 emulator-5554" -> java.util.Base64.getEncoder().encodeToString(image)
+                    "run :app Pixel_9 emulator-5554", "save :app Pixel_9 emulator-5554" -> "ok"
+                    else -> error(query)
+                }
+            }, { key ->
+                assertEquals("emulator-5554", key)
+                EmulatorSource(kotlinx.coroutines.flow.flow { awaitCancellation() }, kotlinx.coroutines.flow.emptyFlow()) {}
+            })
+            setContent {
+                WorkspaceTheme {
+                    androidx.compose.runtime.CompositionLocalProvider(LocalAndroidClient provides client) {
+                        NativeChatScreen(state, target, { events.add(it) }) { _, query ->
+                            when (query) {
+                                "state" -> """{"status":"IDLE","revision":"r","connected":true,"imageInput":true,
+                                    "earlier":false,"approvals":[],"messages":[{"role":"ASSISTANT","text":"Ready to test."}]}"""
+                                "state r" -> "same"
+                                "models" -> "[]"
+                                "list" -> ""
+                                else -> error("Unexpected automatic action")
+                            }
+                        }
+                    }
+                }
+            }
+            onNodeWithText("Android").performClick()
+            onNodeWithText("Run App", substring = true).performClick()
+            assertTrue("run :app Pixel_9 emulator-5554" in requests)
+            onNodeWithText("Home").performClick()
+            assertTrue(events.filterIsInstance<TerminalsIntent.ScreenEvent>().any { it.key == "emulator-5554" })
+            onNodeWithText("Save to Results").performClick()
+            onNodeWithText("Screenshot saved in project Results").assertIsDisplayed()
+            onNodeWithText("Attach screen").performClick()
+            waitUntil(timeoutMillis = 5000) {
+                onAllNodesWithContentDescription("Attached image 1").fetchSemanticsNodes().isNotEmpty()
+            }
+            onNodeWithText("Couldn't read this image", substring = true).assertDoesNotExist()
+            java.io.File("build/reports/android-chat.png").apply {
+                parentFile.mkdirs()
+                writeBytes(org.jetbrains.skia.Image.makeFromBitmap(onRoot().captureToImage().asSkiaBitmap()).encodeToData()!!.bytes)
+            }
+            onNodeWithText("Hide device").performClick()
+            onNodeWithContentDescription("Attached image 1").assertIsDisplayed()
+            assertTrue(events.contains(TerminalsIntent.AndroidPanel(false)))
+        }
+
     @Test
     fun syntaxHighlightingPreservesLongStringLiteralsAndComments() {
         val code = "val data = \"" + "x".repeat(50000) + "\" // test"

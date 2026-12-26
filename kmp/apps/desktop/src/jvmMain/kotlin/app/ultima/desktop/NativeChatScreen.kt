@@ -108,6 +108,9 @@ private fun ChatWorkspace(
     var paused by remember { mutableStateOf(false) }
     var gallery by remember { mutableStateOf(false) }
     var inspector by remember { mutableStateOf(false) }
+    val android = androidAvailable(target.device, target.project)
+    var emulator by remember { mutableStateOf(false) }
+    var screenshot by remember { mutableStateOf<ByteArray?>(null) }
     var ending by remember { mutableStateOf(false) }
     var collapsed by remember { mutableStateOf(false) }
     var files by remember { mutableStateOf<List<PublishedFile>?>(null) }
@@ -237,9 +240,12 @@ private fun ChatWorkspace(
     }
     BoxWithConstraints(Modifier.fillMaxSize().background(colors.background)) {
         val spacious = maxWidth >= 820.dp
-        val wide = spacious && !collapsed
+        val inline = emulator && maxWidth >= 875.dp
+        val wide = spacious && !collapsed && (!inline || maxWidth >= 1260.dp)
         val canInspect = maxWidth >= 960.dp
-        val panel = inspector && canInspect
+        val panel = inspector && canInspect && !emulator
+        if (emulator && !inline) AndroidDialog(state, target.device, target.project, send,
+            { screenshot = it; emulator = false }) { emulator = false }
         Row(Modifier.fillMaxSize()) {
             if (wide) {
                 ChatSidebar(state, target, heading, host, signal, busy || state.busy,
@@ -250,11 +256,11 @@ private fun ChatWorkspace(
             Column(Modifier.weight(1f).fillMaxHeight()) {
                 Row(Modifier.fillMaxWidth().padding(horizontal = 18.dp, vertical = 10.dp),
                     verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    if (!wide && spacious) IconButton({ collapsed = false },
+                    if (!wide && spacious && !inline) IconButton({ collapsed = false },
                         Modifier.semantics { contentDescription = "Show sidebar" }) {
                         Glyph(ChatGlyph.PANEL, colors.onSurfaceVariant, 21)
                     }
-                    if (!spacious) TextButton(::back, enabled = !busy && !state.busy) { Text("‹ Projects") }
+                    if (!spacious || (inline && !wide)) TextButton(::back, enabled = !busy && !state.busy) { Text("‹ Projects") }
                     Column(Modifier.weight(1f)) {
                         Text(heading, fontSize = 17.sp, fontWeight = FontWeight.SemiBold,
                             maxLines = 1, overflow = TextOverflow.Ellipsis)
@@ -283,7 +289,11 @@ private fun ChatWorkspace(
                         }
                     }
                     if (spacious) VerticalDivider(Modifier.padding(horizontal = 6.dp).height(24.dp))
-                    TextButton({ if (panel) inspector = false else openResults(sidePanel = canInspect) },
+                    if (android) TextButton({
+                        inspector = false
+                        emulator = !emulator
+                    }) { Text(if (emulator) "Hide device" else "Android") }
+                    TextButton({ emulator = false; if (panel) inspector = false else openResults(sidePanel = canInspect) },
                         enabled = !state.busy || panel,
                         colors = ButtonDefaults.textButtonColors(contentColor = if (panel) colors.primary else colors.onSurface)) {
                         Glyph(ChatGlyph.IMAGES)
@@ -335,11 +345,13 @@ private fun ChatWorkspace(
                     }
                     Composer(models, view?.value("model"), view?.value("effort"), active,
                         enabled && (active != null || view?.value("status") == "IDLE"), ::act,
-                        imagesSupported = view?.value("imageInput") == "true")
+                        imagesSupported = view?.value("imageInput") == "true",
+                        screenshot = screenshot, consumed = { screenshot = null })
                     PermissionLine(view, project?.detail, enabled && active == null, target.device == null,
                         access, { access = it }, fetch)
                 }
             }
+            if (inline) AndroidSplit(state, target, send, this@BoxWithConstraints.maxWidth, { screenshot = it }) { emulator = false }
             if (panel) {
                 VerticalDivider()
                 Column(Modifier.width(276.dp).fillMaxHeight().padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
@@ -645,6 +657,7 @@ internal fun Composer(
     models: List<JsonObject>, currentModel: String?, currentEffort: String?,
     active: String?, enabled: Boolean, act: (JsonObject, () -> Unit) -> Unit,
     imagesSupported: Boolean, imageClipboard: Clipboard? = null,
+    screenshot: ByteArray? = null, consumed: () -> Unit = {},
     pickImage: suspend () -> java.nio.file.Path? = { chooseTransferFile(save = false, imagesOnly = true) },
 ) {
     var draft by remember { mutableStateOf("") }
@@ -660,7 +673,7 @@ internal fun Composer(
     val pictures = remember { mutableStateListOf<DraftPicture>() }
     var reading by remember { mutableStateOf(false) }
     var problem by remember { mutableStateOf<String?>(null) }
-    fun attach(paste: Boolean) {
+    fun attach(paste: Boolean, captured: ByteArray? = null) {
         if (reading) return
         if (!imagesSupported || pictures.size >= ChatImages.LIMIT) {
             problem = if (!imagesSupported) "Update Ultima on the host to send images." else "Up to 4 images per message."
@@ -670,16 +683,22 @@ internal fun Composer(
         problem = null
         jobs.launch {
             try {
-                val bytes = if (paste) ChatImages.prepare(pasteTransferImage(imageClipboard))
+                val bytes = captured ?: if (paste) ChatImages.prepare(pasteTransferImage(imageClipboard))
                     else ChatImages.fromFile(pickImage() ?: return@launch)
                 pictures.add(withContext(Dispatchers.Default) {
                     DraftPicture(bytes, decodePicture(bytes), Base64.getEncoder().encodeToString(bytes))
                 })
-                focus.requestFocus()
+                if (captured == null) focus.requestFocus()
             } catch (e: CancellationException) { throw e }
             catch (e: SyncFailure) { problem = e.message }
             catch (_: Exception) { problem = "Couldn't read this image. Try a PNG or JPEG." }
             finally { reading = false }
+        }
+    }
+    LaunchedEffect(screenshot, reading) {
+        if (screenshot != null && !reading) {
+            attach(false, screenshot)
+            consumed()
         }
     }
     val canSend = enabled && !reading && (draft.isNotBlank() || pictures.isNotEmpty()) &&

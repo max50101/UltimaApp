@@ -143,6 +143,10 @@ interface TerminalHost {
     /** Completed Codex turns and screenshot revisions only, never terminal output or filenames. */
     suspend fun activity(id: String): Pair<Long, Long> = error("Activity unavailable")
     suspend fun folderFiles(folder: SharedFolder, query: String): String = error("Files unavailable")
+    /** Null/null checks project access, null/name checks startup, serial/name checks this emulator. */
+    suspend fun android(id: String, query: String, allowed: suspend (String?, String?) -> Boolean): String =
+        throw SyncFailure("Android project actions unavailable.")
+
     /** Read explicitly published outputs. Never interprets a viewer-supplied path. */
     suspend fun results(project: Boolean, id: String, query: String): String = error("Results unavailable")
     suspend fun projects(request: ProjectRequest, remote: Boolean, allowed: suspend () -> Boolean = { true }): ProjectPage =

@@ -264,7 +264,7 @@ fun EmulatorWindowContent(
 }
 
 @Composable
-internal fun StopEmulatorDialog(screen: PaneScreen, dismiss: () -> Unit, stop: () -> Unit) {
+fun StopEmulatorDialog(screen: PaneScreen, dismiss: () -> Unit, stop: () -> Unit) {
     AlertDialog(
         onDismissRequest = dismiss,
         title = { Text("Stop ${screen.title}?") },
@@ -277,7 +277,7 @@ internal fun StopEmulatorDialog(screen: PaneScreen, dismiss: () -> Unit, stop: (
 }
 
 @Composable
-internal fun DeviceNavigation(screen: PaneScreen, input: (ScreenInput) -> Unit) {
+fun DeviceNavigation(screen: PaneScreen, input: (ScreenInput) -> Unit) {
     Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.Center) {
         listOf("Back" to ScreenKey.BACK, "Home" to ScreenKey.HOME, "Recents" to ScreenKey.RECENTS)
             .forEach { (title, button) ->
@@ -300,7 +300,7 @@ internal fun DeviceGlyph() {
  * in the wrong side of the split.
  */
 @Composable
-internal fun EmulatorScreen(
+fun EmulatorScreen(
     screen: PaneScreen,
     onEvent: (ScreenInput) -> Unit,
     picture: EmulatorPicture,
