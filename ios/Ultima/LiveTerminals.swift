@@ -32,6 +32,7 @@ struct LiveTerminals: View {
     @Environment(\.scenePhase) private var phase
     @State private var disconnected = false
     @State private var browsingFiles = false
+    @State private var nativeChat: NativeChatTarget?
     @State private var gallery: ResultScope?
     @State private var publishedCounts: [String: Int] = [:]
     @State private var editingTitle = false
@@ -235,6 +236,16 @@ struct LiveTerminals: View {
             .onChange(of: controls?.failed) { if controls?.failed == true { appTyping = false } }
             .onChange(of: inputEpoch) { keyboardOpen = false; browsingFiles = false }
             .sheet(isPresented: $showingAlerts) { NotificationPreferencesView() }
+            .sheet(item: $nativeChat) { target in
+                if let stream {
+                    NativeChatView(stream: stream, target: target) { operation in
+                        nativeChat = nil
+                        if let starter, !needsPassword {
+                            startTerminal(starter, action: .project(ProjectQuery(operation, target.project)))
+                        }
+                    }
+                }
+            }
             .sheet(item: $gallery) { target in
                 if let stream {
                     ResultsGallery(stream: stream, scope: target.id, prepareHistory: {
@@ -272,7 +283,10 @@ struct LiveTerminals: View {
                 }
             }
             .onChange(of: inputEpoch) { if gallery?.id.hasPrefix("S:") == true { gallery = nil } }
-            .onChange(of: starter?.id) { if gallery?.id.hasPrefix("P:") == true { gallery = nil } }
+            .onChange(of: starter?.id) {
+                nativeChat = nil
+                if gallery?.id.hasPrefix("P:") == true { gallery = nil }
+            }
             .sheet(isPresented: $browsingFiles) {
                 if let stream, let inputEpoch, let computer, case .connected(let directory) = workspace.status,
                    directory.verifiedIDs.contains(computer.id) {
@@ -572,7 +586,16 @@ struct LiveTerminals: View {
                 guard !Task.isCancelled, starter == grant else { return }
                 workspace.nextProjectRequest = ContinuousClock.now.advanced(by: .milliseconds(5200))
                 if case .project(let query) = action, !query.launch {
-                    if query.op == .results {
+                    if query.op == .codex {
+                        guard result.count == 2, result.first == "done", let computer else { throw StartError.invalid }
+                        let token = try ProjectItem(line: result[1])
+                        guard token.id != ProjectQuery.root, token.title != ProjectQuery.root,
+                              UUID(uuidString: token.title)?.wireID == token.title,
+                              query.argument.isEmpty || query.argument == token.title else { throw StartError.invalid }
+                        let title = chatPage.rows.first { $0.id == token.title }?.title ?? "New chat"
+                        nativeChat = NativeChatTarget(id: "C:" + token.id, project: query.id,
+                                                      host: computer.name, title: title)
+                    } else if query.op == .results {
                         guard result.count == 2, result.first == "done" else { throw StartError.invalid }
                         let token = try ProjectItem(line: result[1])
                         guard token.title == "Results" else { throw StartError.invalid }

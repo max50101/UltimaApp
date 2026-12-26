@@ -127,6 +127,9 @@ fun isGalleryQuery(query: String) = query == "list" || query.startsWith("thumb "
 
 /** Shell sessions started and owned by this application; nothing here uses the network. */
 interface TerminalHost {
+    suspend fun codex(thread: String, grant: String, query: String, allowed: suspend () -> Boolean): String =
+        throw SyncFailure("Native Codex is unavailable on this computer.")
+
     /** Only the local owner may bypass the per-project authorization check. */
     suspend fun localTerminalResults(session: String, query: String): String = terminalResults(session, query) { true }
 

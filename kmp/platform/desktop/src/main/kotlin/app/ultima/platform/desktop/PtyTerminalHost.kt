@@ -136,6 +136,9 @@ class PtyTerminalHost(
         registry.results.read(owner, if (project) null else id, query)
     }
 
+    override suspend fun codex(thread: String, grant: String, query: String, allowed: suspend () -> Boolean) =
+        checkNotNull(projects).exchange(thread, grant, query, allowed)
+
     override suspend fun projects(request: ProjectRequest, remote: Boolean, allowed: suspend () -> Boolean): ProjectPage {
         val registry = projects ?: throw SyncFailure("Projects unavailable.")
         require(request.valid())
@@ -250,7 +253,11 @@ class PtyTerminalHost(
                 open.values.toList().also { open.clear() }
             }
         announce()
-        withContext(Dispatchers.IO) { all.forEach { it.stop() } }
+        try {
+            withContext(Dispatchers.IO) { all.forEach { it.stop() } }
+        } finally {
+            projects?.close()
+        }
     }
 
     private class Session(

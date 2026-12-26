@@ -49,7 +49,7 @@ actor TerminalStream {
             guard resultHost != nil else { return false }
             if query == "activity", channel == nil { return activityScopes.contains(scope) }
             if scope.hasPrefix("F:") { return channel == nil }
-            if scope.hasPrefix("P:") { return channel == nil && grant != nil && starter?.grant.id == grant }
+            if scope.hasPrefix("P:") || scope.hasPrefix("C:") { return channel == nil && grant != nil && starter?.grant.id == grant }
             guard let channel, !channel.source.isVideo, epoch != nil, channel.inputEpoch == epoch else { return false }
             return scope == "S:" + channel.source.streamID
         }

@@ -4,7 +4,7 @@ data class ProjectSession(val id: String, val reused: Boolean = false)
 
 enum class ProjectOp {
     LIST, IMPORT, CREATE, CHATS, RESULTS, OVERVIEW, SESSIONS, SHELL, NEW, LATEST, RESUME, GIT_SESSION, GIT_STATUS, GIT_FETCH, GIT_PULL,
-    GIT_CHANGES, GIT_DIFF, GIT_STAGE, GIT_UNSTAGE, GIT_COMMIT, GIT_BRANCHES, GIT_CREATE, GIT_SWITCH, GIT_SYNC, GIT_PUSH;
+    GIT_CHANGES, GIT_DIFF, GIT_STAGE, GIT_UNSTAGE, GIT_COMMIT, GIT_BRANCHES, GIT_CREATE, GIT_SWITCH, GIT_SYNC, GIT_PUSH, CODEX;
 
     val git get() = name.startsWith("GIT_")
     val needsText get() = this == GIT_COMMIT || this == GIT_CREATE
@@ -33,6 +33,7 @@ data class ProjectRequest(val op: ProjectOp, val id: String = ROOT, val argument
                     value.none { it.isISOControl() || it.category == CharCategory.FORMAT } &&
                     (op != ProjectOp.GIT_CREATE || branch.matches(value))
             }
+            ProjectOp.CODEX -> argument.isEmpty() || (argument != ROOT && uuid.matches(argument))
             ProjectOp.RESUME -> uuid.matches(argument)
             ProjectOp.LIST, ProjectOp.CHATS, ProjectOp.GIT_BRANCHES, ProjectOp.GIT_CHANGES -> argument.isEmpty() || (argument.toIntOrNull() ?: -1) in 0..10000
             ProjectOp.IMPORT, ProjectOp.CREATE -> argument.isNotBlank() && argument.encodeToByteArray().size <= 384 &&

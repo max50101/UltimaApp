@@ -40,6 +40,8 @@ private val panel @Composable get() = if (dark) colors.surface else colors.surfa
 private val paper @Composable get() = if (dark) colors.background else colors.surface
 private val live @Composable get() = if (dark) Color(0xFF70D3A6) else WorkspaceStyle.green
 
+val LocalCodex = staticCompositionLocalOf<(@Composable (TerminalsState, NativeChatTarget, (TerminalsIntent) -> Unit) -> Unit)?> { null }
+
 @Composable
 internal fun ProjectsWorkspace(state: TerminalsState, send: (TerminalsIntent) -> Unit) {
     var device by remember { mutableStateOf<String?>(null) }
@@ -63,6 +65,12 @@ internal fun ProjectsWorkspace(state: TerminalsState, send: (TerminalsIntent) ->
         selected = null
         if (id == null || state.sharing.starters.any { it.deviceId == id && !it.needsPassword })
             send(TerminalsIntent.Project(id, ProjectRequest(ProjectOp.LIST)))
+    }
+    val chat = state.nativeChat
+    val native = LocalCodex.current
+    if (chat != null && native != null) {
+        native(state, chat, send)
+        return
     }
     if (adding && ready) {
         AddProjectDialog(name, device == null, { adding = false }) { op, folder ->
@@ -369,6 +377,7 @@ private fun ProjectDetail(
         val wide = maxWidth >= 710.dp * LocalDensity.current.fontScale.coerceAtLeast(1f)
         Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(inset),
             verticalArrangement = Arrangement.spacedBy(14.dp)) {
+            val native = LocalCodex.current != null
             val launch: @Composable () -> Unit = {
                 FlowRow(horizontalArrangement = Arrangement.spacedBy(10.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                     AppButton({ request(ProjectOp.SHELL, "") }, enabled = enabled) {
@@ -376,10 +385,13 @@ private fun ProjectDetail(
                         Spacer(Modifier.width(8.dp))
                         Text("Start in Terminal", style = type.titleSmall)
                     }
-                    AppOutlinedButton({ request(ProjectOp.NEW, "") }, enabled = enabled) {
+                    AppOutlinedButton({ request(if (native) ProjectOp.CODEX else ProjectOp.NEW, "") }, enabled = enabled) {
                         ProjectSymbol(Symbol.PLUS, LocalContentColor.current)
                         Spacer(Modifier.width(5.dp))
                         Text("New Codex chat", style = type.titleSmall)
+                    }
+                    if (native) TextButton({ request(ProjectOp.NEW, "") }, enabled = enabled) {
+                        Text("New in Terminal")
                     }
                     if (LocalResults.current != null) AppOutlinedButton({ request(ProjectOp.RESULTS, "") }, enabled = enabled) {
                         Text("Results", style = type.titleSmall)
@@ -482,12 +494,14 @@ private fun ProjectDetail(
                         style = type.bodyLarge, color = colors.onSurfaceVariant)
                     Column {
                         for (row in if (expanded) saved else saved.take(4)) {
-                            Row(Modifier.fillMaxWidth().clickable(enabled = enabled) { request(ProjectOp.RESUME, row.id) }
+                            Row(Modifier.fillMaxWidth().clickable(enabled = enabled) { request(if (native) ProjectOp.CODEX else ProjectOp.RESUME, row.id) }
                                 .padding(horizontal = 8.dp, vertical = 13.dp), verticalAlignment = Alignment.CenterVertically,
                                 horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                                 ProjectSymbol(Symbol.CHAT, colors.onSurfaceVariant)
                                 Text(row.name, Modifier.weight(1f), style = type.bodyLarge, maxLines = 2, overflow = TextOverflow.Ellipsis)
-                                Text("Resume", color = colors.primary, style = type.titleSmall)
+                                if (native) TextButton({ request(ProjectOp.RESUME, row.id) }, enabled = enabled) {
+                                    Text("Resume in Terminal")
+                                } else Text("Resume", color = colors.primary, style = type.titleSmall)
                             }
                             HorizontalDivider(color = colors.outlineVariant)
                         }

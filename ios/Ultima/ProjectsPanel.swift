@@ -104,6 +104,7 @@ struct ProjectsPanel: View {
             case .sessions: title = "Refresh active sessions"
             case .gitSession: title = "Changes since launch"
             case .shell: title = "Open terminal"
+            case .codex: title = "Open Codex chat"
             case .new: title = "Start a new chat"
             case .latest: title = "Continue latest chat"
             case .resume: title = "Resume chat"
@@ -151,10 +152,11 @@ struct ProjectsPanel: View {
                             adding = true
                         }.labelStyle(.iconOnly).frame(minWidth: 44, minHeight: 44).disabled(grant == nil)
                     } else if picker {
-                        Button("New chat", systemImage: "plus") { send(.new) }.disabled(!allowed)
+                        Button("New chat", systemImage: "plus") { send(.codex) }.disabled(!allowed)
                     } else {
                         Menu {
                             Button("Refresh overview", systemImage: "arrow.clockwise") { send(.overview) }
+                            Button("New in Terminal", systemImage: "terminal") { send(.new) }
                             Button("Continue latest", systemImage: "play") { send(.latest) }
                             Button("Refresh chats", systemImage: "arrow.clockwise") { send(.chats) }
                         } label: {
@@ -231,6 +233,7 @@ struct ProjectsPanel: View {
         .confirmationDialog("Resume this conversation?", isPresented: Binding(
             get: { resume != nil }, set: { if !$0 { resume = nil } }
         ), titleVisibility: .visible, presenting: resume) { item in
+            Button("Open chat") { send(.codex, item.id) }
             Button("Resume in Terminal") { send(.resume, item.id) }
             Button("Cancel", role: .cancel) {}
         } message: { item in Text("\(item.title) on \(host.name)") }
@@ -358,7 +361,7 @@ struct ProjectsPanel: View {
         return HStack {
             Button {
                 if quick, let active { openSession(active) }
-                else { send(quick ? .latest : .new, project: item) }
+                else { send(quick ? .latest : .codex, project: item) }
             } label: {
                 Label(quick ? "Continue" : "New chat", systemImage: quick ? "play" : "plus")
                     .frame(maxWidth: .infinity, minHeight: 34)

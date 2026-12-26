@@ -205,6 +205,9 @@ class DesktopTerminalSharing(
 
     private data class ResultTarget(val project: Boolean, val id: String, val history: Set<String> = emptySet())
     // Independent, expiring grants per viewer and project. Access is serialized by gate.
+    // A native chat capability is bound to the authenticated device, policy, and one live chat.
+    // It never authorizes project galleries, terminal input or a different chat.
+    private val chatGrants = mutableMapOf<String, MutableMap<String, HistoryGrant>>()
     private val historyGrants = mutableMapOf<String, MutableMap<String, HistoryGrant>>()
 
     override suspend fun results(source: String, scope: String, query: String): String = resultGate.withLock {
@@ -216,6 +219,18 @@ class DesktopTerminalSharing(
         val scope = command.substringBefore(' ')
         val project = scope.startsWith("P:")
         val id = scope.drop(2)
+        if (scope.startsWith("C:") && ProjectRequest.uuid.matches(id)) {
+            suspend fun granted() = gate.withLock {
+                if (streamIdentity !== identity || !identity.active() || viewer !in identity.peers ||
+                    devices.none { it.id == viewer && !it.revoked }) null
+                else chatGrants[viewer]?.get(id)?.takeIf { it.active() }
+            }
+            val access = granted() ?: return "denied"
+            return try {
+                val value = host.codex(access.project, id, command.substringAfter(' ')) { granted() === access }
+                if (granted() === access) "ok/$value" else "denied"
+            } catch (e: CancellationException) { throw e } catch (_: Exception) { "unavailable" }
+        }
         if (scope.startsWith("F:")) return folderReply(viewer, identity, id, command.substringAfter(' '))
         if ((!project && !scope.startsWith("S:")) || !ProjectRequest.uuid.matches(id)) return "denied"
         val query = command.substringAfter(' ')
@@ -355,6 +370,7 @@ class DesktopTerminalSharing(
                     startUnavailable = preferences.startNew && !access.enabled && !access.locked
                     starts?.reset()
                     historyGrants.clear()
+                    chatGrants.clear()
                     outbound?.control(StartOffer(access.enabled, access.enabled && access.passwordRequired))
                     announce()
                 }
@@ -578,6 +594,18 @@ class DesktopTerminalSharing(
                         else if (project.launch) startHere(viewer, identity, ::current, project)
                         else {
                             val result = when (project.op) {
+                                ProjectOp.CODEX -> {
+                                    val chat = host.projects(project, remote = true, allowed = ::permitted).rows.single()
+                                    if (!permitted()) return@receiveTerminal "not_allowed"
+                                    val token = java.util.UUID.randomUUID().toString()
+                                    gate.withLock {
+                                        val grants = chatGrants.getOrPut(viewer) { linkedMapOf() }
+                                        grants.values.removeAll { !it.active() || it.project == chat.id }
+                                        if (grants.size >= TERMINAL_SESSION_LIMIT) grants.remove(grants.keys.first())
+                                        grants[token] = HistoryGrant(chat.id, token, policy, System.nanoTime())
+                                    }
+                                    ProjectPage(listOf(ProjectRow(token, chat.name, "")))
+                                }
                                 ProjectOp.RESULTS -> {
                                     val token = java.util.UUID.randomUUID().toString()
                                     gate.withLock {
@@ -701,6 +729,7 @@ class DesktopTerminalSharing(
                 val active = now.filterNot { it.revoked }.map { it.id }
                 folders.entries.removeAll { it.value.viewer !in active }
                 historyGrants.keys.retainAll(active.toSet())
+                chatGrants.keys.retainAll(active.toSet())
                 forgetPasswordsIf { id, _ -> id !in active }
                 val running = host.sessions.value.associateBy { it.id }
                 if (active.isNotEmpty()) shares.entries.toList().forEach { (id, share) ->
@@ -1271,6 +1300,7 @@ class DesktopTerminalSharing(
                     starts = null
                     resultChannel = null
                     historyGrants.clear()
+                    chatGrants.clear()
                     folders.clear()
                     results?.interrupted()
                     fileRequests.close()

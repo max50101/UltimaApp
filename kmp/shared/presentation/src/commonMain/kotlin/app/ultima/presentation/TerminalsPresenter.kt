@@ -149,6 +149,8 @@ fun remoteKey(screen: RemoteScreen) = "remote:${screen.sourceDeviceId}:${screen.
 
 class ComputerResult(val request: Long, val report: ComputerReport?)
 
+data class NativeChatTarget(val device: String?, val project: String, val scope: String, val thread: String)
+
 data class TerminalsState(
     val sessions: List<TerminalSession> = emptyList(),
     val selected: String? = null,
@@ -174,6 +176,7 @@ data class TerminalsState(
     val connectionWarning: String? = null,
     val disconnectNotice: String? = null,
     val projectsOpen: Boolean = false,
+    val nativeChat: NativeChatTarget? = null,
     val projectResults: Pair<String?, String>? = null,
     val projectSessions: Map<Pair<String?, String>, ProjectPage> = emptyMap(),
     val gitLinks: Map<Pair<String?, String>, ProjectLink> = emptyMap(),
@@ -195,6 +198,7 @@ sealed interface TerminalsIntent {
     data object DisconnectAll : TerminalsIntent
     data object CloseProjects : TerminalsIntent
     data class PinProject(val device: String?, val id: String, val pinned: Boolean) : TerminalsIntent
+    data object CloseChat : TerminalsIntent
     data object CloseResults : TerminalsIntent
     class Project(val device: String?, val request: ProjectRequest, val password: String = "") : TerminalsIntent
     data class FileAccess(val folder: TerminalFolder) : TerminalsIntent
@@ -857,14 +861,28 @@ class TerminalsPresenter(
                     val opened = checkNotNull(relay).startProject(device, intent.password, request)
                     mutable.update {
                         it.rememberRemoteProject(device, request.id, listOf(opened.id)).copy(
-                            viewing = opened, pane = it.pane.copy(tiled = false), projectsOpen = false,
+                            viewing = opened, pane = it.pane.copy(tiled = false), projectsOpen = false, nativeChat = null,
                             chats = emptyMap(), gitReports = emptyMap(), projectSessions = emptyMap())
                     }
                 } else {
                     val opened = host.startProject(request)
                     mutable.update { it.copy(selected = opened.id, viewing = null, pane = it.pane.copy(tiled = false),
-                        projectsOpen = false, chats = emptyMap(), gitReports = emptyMap(), projectSessions = emptyMap()) }
+                        projectsOpen = false, nativeChat = null, chats = emptyMap(), gitReports = emptyMap(), projectSessions = emptyMap()) }
                     if (!opened.reused) shareNew(opened.id)
+                }
+                return
+            }
+            if (request.op == ProjectOp.CODEX) {
+                val row = (if (device == null) host.projects(request, false)
+                    else checkNotNull(relay).projects(device, intent.password, request)).rows.single()
+                require(ProjectRequest.uuid.matches(row.id) && ProjectRequest.uuid.matches(row.name))
+                require(request.argument.isEmpty() || row.name == request.argument)
+                mutable.update { state ->
+                    val saved = state.chats[key] ?: ProjectPage(emptyList())
+                    val rows = if (saved.rows.any { it.id == row.name }) saved.rows else
+                        listOf(app.ultima.domain.ProjectRow(row.name, "New chat", "")) + saved.rows
+                    state.copy(nativeChat = NativeChatTarget(device, request.id, "C:" + row.id, row.name),
+                        chats = state.chats + (key to saved.copy(rows = rows)))
                 }
                 return
             }
@@ -953,6 +971,7 @@ class TerminalsPresenter(
                 }
                 return
             }
+            TerminalsIntent.CloseChat -> return mutable.update { it.copy(nativeChat = null) }
             TerminalsIntent.CloseResults -> return mutable.update { it.copy(projectResults = null) }
             is TerminalsIntent.AllowEmulatorStarts -> {
                 paneGate.withLock {
@@ -1196,7 +1215,7 @@ class TerminalsPresenter(
             mutable.update { it.copy(busy = true, error = null, projectsOpen = it.projectsOpen || intent is TerminalsIntent.Project) }
             try {
                 when (intent) {
-                    TerminalsIntent.CloseProjects -> mutable.update { it.copy(projectsOpen = false, projectResults = null, chats = emptyMap(), gitReports = emptyMap(), projectSessions = emptyMap()) }
+                    TerminalsIntent.CloseProjects -> mutable.update { it.copy(projectsOpen = false, nativeChat = null, projectResults = null, chats = emptyMap(), gitReports = emptyMap(), projectSessions = emptyMap()) }
                     is TerminalsIntent.Project -> project(intent)
                     TerminalsIntent.DisconnectAll -> disconnectAll()
                     is TerminalsIntent.Computer -> {

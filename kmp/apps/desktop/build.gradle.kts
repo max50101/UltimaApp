@@ -16,6 +16,7 @@ kotlin {
         implementation(compose.desktop.currentOs)
         implementation(compose.material3)
         implementation(libs.coroutines)
+        implementation(libs.serialization)
         implementation(libs.sql.jvm)
     }
     sourceSets.jvmTest.dependencies {

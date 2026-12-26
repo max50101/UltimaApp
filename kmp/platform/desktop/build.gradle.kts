@@ -28,4 +28,12 @@ tasks.withType<org.gradle.api.tasks.testing.Test>().configureEach {
     outputs.upToDateWhen { emulatorCheck.get() != "true" }
     outputs.upToDateWhen { flatpakCheck.get() != "true" }
     outputs.upToDateWhen { nativeCheck.get() != "true" }
+    val codexCheck = providers.gradleProperty("codexCheck").orElse("false")
+    inputs.property("codexCheck", codexCheck)
+    systemProperty("ultima.codexCheck", codexCheck.get())
+    outputs.upToDateWhen { codexCheck.get() != "true" }
+    val liveCheck = providers.gradleProperty("codexLiveCheck").orElse("false")
+    inputs.property("codexLiveCheck", liveCheck)
+    systemProperty("ultima.codexLiveCheck", liveCheck.get())
+    outputs.upToDateWhen { liveCheck.get() != "true" }
 }

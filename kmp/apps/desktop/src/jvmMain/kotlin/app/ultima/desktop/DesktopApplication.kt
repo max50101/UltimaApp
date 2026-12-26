@@ -287,6 +287,13 @@ internal fun DesktopApplication(controller: DesktopController, exit: () -> Unit)
                         key(state.directory) {
                             androidx.compose.runtime.CompositionLocalProvider(
                                 app.ultima.ui.LocalResults provides resultButton,
+                                app.ultima.ui.LocalCodex provides { state, target, send ->
+                                    key(session, target) {
+                                        NativeChatScreen(state, target, send) { query ->
+                                            session.results(target.device, target.scope, query)
+                                        }
+                                    }
+                                },
                                 app.ultima.ui.LocalPasteImage provides if (pasteAvailable) key(owner) { rememberImagePaste(session, terminalState.sharing) } else null,
                             ) {
                             DesktopWorkspaceScreen(

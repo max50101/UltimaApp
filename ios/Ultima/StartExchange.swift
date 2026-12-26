@@ -101,6 +101,7 @@ struct ProjectQuery: Equatable {
     enum Operation: String {
         case list = "LIST", create = "CREATE", register = "IMPORT", chats = "CHATS"
         case results = "RESULTS", overview = "OVERVIEW", sessions = "SESSIONS", gitSession = "GIT_SESSION"
+        case codex = "CODEX"
         case shell = "SHELL", new = "NEW", latest = "LATEST", resume = "RESUME"
         case gitStatus = "GIT_STATUS", gitFetch = "GIT_FETCH", gitPull = "GIT_PULL"
         case gitChanges = "GIT_CHANGES", gitDiff = "GIT_DIFF", gitStage = "GIT_STAGE", gitUnstage = "GIT_UNSTAGE"
@@ -132,6 +133,9 @@ struct ProjectQuery: Equatable {
         switch op {
         case .register, .create:
             guard !argument.isEmpty, !argument.hasPrefix("."), !argument.contains("/") else { throw StartError.invalid }
+        case .codex:
+            guard argument.isEmpty || (argument != Self.root && UUID(uuidString: argument)?.wireID == argument)
+            else { throw StartError.invalid }
         case .resume, .gitPull, .gitDiff, .gitStage, .gitUnstage, .gitSwitch, .gitPush:
             guard (op == .resume || argument != Self.root), UUID(uuidString: argument)?.wireID == argument else { throw StartError.invalid }
         case .gitSession:

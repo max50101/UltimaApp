@@ -303,6 +303,9 @@ class SecureRelayTest {
             assertNull(SessionEdit.decode("project\n$id\nSHELL\trm\n"))
             assertNull(SessionEdit.decode("project\n$id\nGIT_FETCH\torigin\n"))
             assertNull(SessionEdit.decode("project\n$id\nGIT_PULL\tmain\n"))
+            val chat = app.ultima.domain.ProjectRequest(app.ultima.domain.ProjectOp.CODEX, id, UUID.randomUUID().toString())
+            assertEquals(chat, SessionEdit.decode(SessionEdit(id, null, chat).encode("test"))?.first?.project)
+            assertFalse(chat.copy(argument = "../other").valid())
             val pull = app.ultima.domain.ProjectRequest(app.ultima.domain.ProjectOp.GIT_PULL, id, UUID.randomUUID().toString())
             assertEquals(pull, SessionEdit.decode(SessionEdit(id, null, pull).encode("test"))?.first?.project)
         }

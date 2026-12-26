@@ -70,7 +70,8 @@ internal class SecureStarts(
         source: String, password: String, edit: SessionEdit? = null, onDenied: suspend () -> Unit = {},
     ): String {
         require(edit == null || !emulator)
-        if (password.length > 256) throw SyncFailure("The password is too long.")
+        if (results && password.startsWith("C:")) require(password.encodeToByteArray().size <= 1024)
+        else if (password.length > 256) throw SyncFailure("The password is too long.")
         val action = when {
             emulator -> "emulator request"
             edit?.computer != null -> "computer request"
@@ -170,7 +171,7 @@ internal class SecureStarts(
                     block.fill(0)
                 }
                 val (edit, password) = if (challenge.management) SessionEdit.decode(payload) ?: return else null to payload
-                if (!identity.active() || password.length > 256) return
+                if (!identity.active() || (password.length > 256 && !(results && password.startsWith("C:")))) return
                 val result = handle(viewer, password, challenge.created, edit)
                 transmit(self, viewer, id, "result", crypto.seal(session.toViewer, 0, RESULT, result.encodeToByteArray()))
             }

@@ -5,6 +5,8 @@ import java.nio.file.*
 import java.nio.file.attribute.PosixFilePermissions
 import java.util.UUID
 import kotlinx.coroutines.*
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.serialization.json.*
 
 /** Only this workspace knows the mapping from a project UUID to a canonical local path. */
@@ -97,6 +99,46 @@ class DesktopProjects(
         return entry.first.takeIf { entry.second.toRealPath() == entry.second }
     }
 
+    internal suspend fun close() = codex.close()
+
+    internal suspend fun codexModels() = codex.models()
+
+    internal suspend fun openNativeChat(projectId: String, threadId: String? = null) =
+        codex.openNative(projectId, threadId) { resolve(projectId) }
+
+    private val opening = Mutex()
+
+    internal suspend fun exchange(key: String, grant: String, query: String, allowed: suspend () -> Boolean) =
+        withContext(Dispatchers.IO) {
+            val chat = codex.find(key) ?: throw SyncFailure("Chat closed. Reopen it from Projects.")
+            chat.exchange.request(this@DesktopProjects, grant, query, allowed)
+        }
+
+    private suspend fun attach(request: ProjectRequest, allowed: suspend () -> Boolean) = opening.withLock {
+        val project = request.id
+        resolve(project)
+        if (!allowed()) throw SyncFailure("Access changed.")
+        val current = codex.active(project).find { it.state.value.threadId == request.argument }
+        val chat = current ?: codex.openNative(project, request.argument.ifEmpty { null },
+            results.create(project, UUID.randomUUID().toString())) { resolve(project) }
+        if (!allowed()) {
+            if (current == null) chat.close()
+            throw SyncFailure("Access changed.")
+        }
+        ProjectRow(chat.key, checkNotNull(chat.state.value.threadId), "")
+    }
+
+    internal fun activeNativeChats(projectId: String) = codex.active(projectId)
+
+    internal fun resumeNativeChat(projectId: String, threadId: String) =
+        codex.resumeNative(threadId) { resolve(projectId) }
+
+    internal suspend fun chatHistory(
+        projectId: String, threadId: String, cursor: String? = null, limit: Int = 10,
+    ): CodexHistoryPage = withContext(Dispatchers.IO) {
+        codex.history(resolve(projectId), threadId, cursor, limit)
+    }
+
     suspend fun page(request: ProjectRequest, remote: Boolean, allowed: suspend () -> Boolean = { true }): ProjectPage = withContext(Dispatchers.IO) {
         require(request.valid())
         if (request.op.git) return@withContext git.run(request, resolve(request.id), allowed)
@@ -110,7 +152,18 @@ class DesktopProjects(
                 moreFolders = remaining.size > 16
                 remaining.take(16).map { (id, path) -> row(id, path) }
             }
-            ProjectOp.CHATS -> codex.list(resolve(request.id), request.offset + 16).drop(request.offset)
+            ProjectOp.CODEX -> listOf(attach(request, allowed))
+            ProjectOp.CHATS -> {
+                val active = codex.active(request.id).mapNotNull { chat ->
+                    val view = chat.state.value
+                    val title = view.turns.flatMap { it.messages }.firstOrNull { it.role == CodexRole.USER }
+                        ?.text?.take(64)?.filterNot { it.isISOControl() || it.category == CharCategory.FORMAT }
+                    view.threadId?.let { ProjectRow(it, title?.takeIf(String::isNotBlank) ?: "New chat", "") }
+                }
+                val saved = try { codex.list(resolve(request.id), request.offset + 16) }
+                catch (e: SyncFailure) { if (active.isEmpty()) throw e else emptyList() }
+                (active + saved).distinctBy { it.id }.drop(request.offset)
+            }
             else -> throw SyncFailure("Invalid project operation.")
         }
         val page = mutableListOf<ProjectRow>()
