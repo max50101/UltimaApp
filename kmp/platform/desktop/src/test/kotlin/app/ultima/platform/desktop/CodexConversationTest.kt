@@ -78,6 +78,9 @@ class CodexConversationTest {
                             approval(rid, 'commandExecution', command='pwd', cwd=cwd)
                         reply(turn=dict(id='t', status='inProgress'))
                         event('turn/started', turn=dict(id='t', status='inProgress'))
+                        if mode == 'picture':
+                            path = (root/'link').read_text()
+                            event('item/agentMessage/delta',turnId='t',itemId='a',delta='![Home](sandbox:'+path+')')
                         if mode == 'permissions':
                             event('item/started',turnId='t',item=dict(type='fileChange', id='item',
                                   changes=[dict(path='notes.txt', diff='+hello', kind=dict(type='add'))]))
@@ -111,6 +114,53 @@ class CodexConversationTest {
     }
 
     private fun answers(work: Path) = Files.readAllLines(work.resolve("answers")).map { Json.parseToJsonElement(it).jsonObject }
+
+    @Test
+    fun assistantImageLinkProvidesThumbnailAndVerifiedOriginal() = fixture("picture") { projects, project, work ->
+        val row = projects.page(ProjectRequest(ProjectOp.CODEX, project), true).rows.single()
+        val chat = projects.activeNativeChats(project).single()
+        val path = checkNotNull(chat.output).resolve("Home.png")
+        javax.imageio.ImageIO.write(java.awt.image.BufferedImage(60, 80, 1), "png", path.toFile())
+        Files.writeString(work.resolve("link"), path.toString())
+        chat.send("Hello")
+        chat.state.first { it.turns.lastOrNull()?.messages?.lastOrNull()?.role == CodexRole.ASSISTANT }
+        suspend fun exchange(query: String) = projects.exchange(row.id, "viewer", query) { true }
+        val state = Json.parseToJsonElement(exchange("state")).jsonObject
+        val picture = state.getValue("messages").jsonArray.last().jsonObject.getValue("pictures").jsonArray.single()
+        val token = picture.jsonPrimitive.content.substringBefore('\t')
+        assertTrue(exchange("image-thumb $token 0").isNotEmpty())
+        assertContentEquals(Files.readAllBytes(path), java.util.Base64.getDecoder().decode(exchange("image-read $token 0")))
+        assertFails { exchange("image-read $path 0") }
+    }
+
+    @Test
+    fun linkedScreenshotUsesScopedImageTokensAndRejectsChangedFiles() {
+        val root = Files.createTempDirectory("chat-project")
+        val path = Files.createTempFile(Path.of("/tmp"), "codex-image", ".png")
+        val link = root.resolve("link.png")
+        try {
+            val files = DesktopResults(root)
+            val key = UUID.randomUUID().toString()
+            val image = java.awt.image.BufferedImage(40, 20, java.awt.image.BufferedImage.TYPE_INT_RGB)
+            javax.imageio.ImageIO.write(image, "png", path.toFile())
+            val row = checkNotNull(files.chatImage("sandbox:$path", key))
+            val id = row.substringBefore('\t')
+            val query = listOf("image-read", id, "0")
+            assertContentEquals(Files.readAllBytes(path), java.util.Base64.getDecoder().decode(files.readChatImage(key, query)))
+            assertFails { files.readChatImage("other", query) }
+            assertNull(files.chatImage("sandbox:/tmp/../other.png", key))
+            assertNull(files.chatImage("sandbox:$link", key))
+            Files.writeString(path, "changed")
+            assertFails { files.readChatImage(key, query) }
+            Files.delete(path)
+            Files.writeString(link, "private")
+            Files.createSymbolicLink(path, link)
+            assertNull(files.chatImage("sandbox:$path", key))
+        } finally {
+            Files.deleteIfExists(path)
+            root.toFile().deleteRecursively()
+        }
+    }
 
     @Test
     fun projectViewerAttachesToOneSessionAndCannotReuseAClosedGrant() = fixture("command") { projects, project, _ ->
@@ -157,6 +207,9 @@ class CodexConversationTest {
         assertTrue(projects.activeNativeChats("other").isEmpty())
         val view = active.state.first { it.turns.lastOrNull()?.messages?.lastOrNull()?.text == "Ответ" }
         assertEquals("t", view.activeTurn)
+        assertEquals("Writing a response", view.activity)
+        assertEquals("workspaceWrite", view.sandbox)
+        assertEquals("on-request", view.approvalPolicy)
         assertFailsWith<SyncFailure> { active.send("Hello") }
         assertFailsWith<SyncFailure> { active.interrupt("old") }
         assertFailsWith<SyncFailure> { active.steer("old", "More") }

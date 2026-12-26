@@ -3,6 +3,9 @@ package app.ultima.desktop
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.ui.input.key.Key
 import androidx.compose.ui.test.*
+import androidx.compose.ui.graphics.asSkiaBitmap
+import app.ultima.domain.ProjectRow
+import app.ultima.domain.ProjectPage
 import app.ultima.domain.PairedDevice
 import app.ultima.domain.SyncFailure
 import app.ultima.domain.TerminalSharingStatus
@@ -23,6 +26,48 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.first
 
 class DesktopControllerTest {
+    @OptIn(ExperimentalTestApi::class)
+    @org.junit.Test(timeout = 30000)
+    fun nativeChatShowsRealPermissionsActivityAndFormattedMessages() = runDesktopComposeUiTest(width = 1270, height = 800) {
+        val target = NativeChatTarget(null, "app", "C:test", "1")
+        val state = TerminalsState(
+            projects = mapOf(null to ProjectPage(listOf(ProjectRow("app", "AiMusic", "main")))),
+            chats = mapOf((null to "app") to ProjectPage(listOf(ProjectRow("1", "Home screen", ""),
+                ProjectRow("2", "Build for Pixel 9", ""), ProjectRow("3", "Album covers", ""))))
+        )
+        val id = "00000000-0000-0000-0000-000000000001"
+        val bytes = checkNotNull(DesktopControllerTest::class.java.getResourceAsStream("/ultima.png")).use { it.readBytes() }
+        val picture = "$id\\t100\\t1\\t$id\\tHome.png"
+        val response = """{"status":"RUNNING","active":"turn","revision":"rev","connected":true,
+            "approvalPolicy":"on-request","sandbox":"workspaceWrite","activity":"Running a command",
+            "approvals":[],"messages":[{"role":"USER","text":"Show me the latest Home screen."},
+            {"role":"ASSISTANT","text":"**Home screen** captured on `Pixel 9`.\n\n![Home](sandbox:/tmp/Home.png)",
+             "pictures":["$picture"]}]}"""
+        setContent {
+            WorkspaceTheme {
+                NativeChatScreen(state, target, {}) { query ->
+                    when (query) {
+                        "models" -> "[]"
+                        "state" -> response
+                        "image-thumb $id 0" -> java.util.Base64.getEncoder().encodeToString(bytes)
+                        else -> awaitCancellation()
+                    }
+                }
+            }
+        }
+        onNodeWithText("Permissions · On request · Workspace write").assertIsDisplayed()
+        onNodeWithText("Codex · Running a command").assertIsDisplayed()
+        onNodeWithText("Home screen captured on Pixel 9.", substring = true).assertExists()
+        onNodeWithText("Home.png").assertIsDisplayed()
+        onNodeWithText("Dark theme").assertExists()
+        java.io.File("build/reports/native-chat.png").apply {
+            parentFile.mkdirs()
+            writeBytes(org.jetbrains.skia.Image.makeFromBitmap(onRoot().captureToImage().asSkiaBitmap()).encodeToData()!!.bytes)
+        }
+        onNodeWithText("Dark theme").performClick()
+        onNodeWithText("Light theme").assertExists()
+    }
+
     @Test
     fun publishingPromptOnlyAcceptsTheLiveSessionAndAnUltimaHelper() {
         val id = java.util.UUID.randomUUID().toString()

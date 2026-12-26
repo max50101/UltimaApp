@@ -33,6 +33,8 @@ class FileTransferPresenter(private val repository: FileTransfers) {
     val state = mutable.asStateFlow()
     private val commands = MutableStateFlow(0)
 
+    suspend fun preview(id: String) = repository.preview(id)
+
     suspend fun run(): Unit = coroutineScope {
         launch {
             while (isActive) {

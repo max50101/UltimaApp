@@ -284,12 +284,20 @@ internal fun DesktopApplication(controller: DesktopController, exit: () -> Unit)
                             }
                         }
                         val pasteAvailable = !state.locked && WorkspaceDestination.INBOX !in activityState.hidden
+                        val chatDark = remember(session) { mutableStateOf(false) }
+                        var previewFile by remember(session, pasteAvailable) {
+                            mutableStateOf<app.ultima.domain.FileTransferItem?>(null)
+                        }
+                        previewFile?.let { file ->
+                            ImageViewer(file.name, { previewFile = null }) { session.previewInboxImage(file.id) }
+                        }
                         key(state.directory) {
                             androidx.compose.runtime.CompositionLocalProvider(
+                                app.ultima.ui.LocalInboxImage provides { previewFile = it },
                                 app.ultima.ui.LocalResults provides resultButton,
                                 app.ultima.ui.LocalCodex provides { state, target, send ->
                                     key(session, target) {
-                                        NativeChatScreen(state, target, send) { query ->
+                                        NativeChatScreen(state, target, send, chatDark) { query ->
                                             session.results(target.device, target.scope, query)
                                         }
                                     }

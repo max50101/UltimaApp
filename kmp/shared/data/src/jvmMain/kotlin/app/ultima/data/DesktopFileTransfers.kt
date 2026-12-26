@@ -324,29 +324,53 @@ class DesktopFileTransfers(
         }
     }
 
+    private suspend fun chunk(row: File_job, offset: Long): ByteArray {
+        val count = minOf(FILE_CHUNK_BYTES.toLong(), row.size - offset).toInt()
+        val chunk =
+            connection(row.owner_id) { a, t ->
+                if (db { shared.isDownload(row.owner_id, row.id).executeAsOneOrNull() } != null)
+                    transport.downloadSharedFileChunk(
+                        a.connection,
+                        t,
+                        row.id,
+                        offset,
+                        count,
+                    )
+                else transport.downloadFileChunk(a.connection, t, row.id, offset, count)
+            }
+        val bytes =
+            try {
+                Base64.getDecoder().decode(chunk.data)
+            } catch (_: IllegalArgumentException) {
+                throw SyncFailure("Invalid download chunk.")
+            }
+        if (chunk.offset != offset || bytes.size != count)
+            throw SyncFailure("Server returned an invalid download range.")
+        return bytes
+    }
+
+    // Preview has no destination, transfer progress or "saved" receipt. Verify before decoding.
+    override suspend fun preview(id: String): ByteArray = withContext(Dispatchers.IO) {
+        val row = job(account().accountId, id)
+        if (row.direction != "INCOMING" || row.phase !in setOf("AVAILABLE", "DOWNLOADED", "FAILED", "CANCELLED") ||
+            !previewableImage(row.name, row.size) || row.expires_at <= now())
+            throw SyncFailure("Image unavailable or expired.")
+        val result = ByteArray(row.size.toInt())
+        var offset = 0
+        while (offset < result.size) {
+            ensureActive()
+            val block = chunk(row, offset.toLong())
+            block.copyInto(result, offset)
+            offset += block.size
+        }
+        val digest = java.security.MessageDigest.getInstance("SHA-256").digest(result).joinToString("") { "%02x".format(it) }
+        if (digest != row.sha256) throw SyncFailure("Image verification failed.")
+        result
+    }
+
     private suspend fun download(row: File_job) {
         if (row.progress < row.size) {
-            val count = minOf(FILE_CHUNK_BYTES.toLong(), row.size - row.progress).toInt()
-            val chunk =
-                connection(row.owner_id) { a, t ->
-                    if (db { shared.isDownload(row.owner_id, row.id).executeAsOneOrNull() } != null)
-                        transport.downloadSharedFileChunk(
-                            a.connection,
-                            t,
-                            row.id,
-                            row.progress,
-                            count,
-                        )
-                    else transport.downloadFileChunk(a.connection, t, row.id, row.progress, count)
-                }
-            val bytes =
-                try {
-                    Base64.getDecoder().decode(chunk.data)
-                } catch (_: IllegalArgumentException) {
-                    throw SyncFailure("Invalid download chunk.")
-                }
-            if (chunk.offset != row.progress || bytes.size != count)
-                throw SyncFailure("Server returned an invalid download range.")
+            val bytes = chunk(row, row.progress)
             if (job(row.owner_id, row.id).phase != "DOWNLOADING") return
             withContext(Dispatchers.IO) {
                 try {
@@ -357,7 +381,7 @@ class DesktopFileTransfers(
             }
             db {
                 q.progress(
-                    row.progress + count,
+                    row.progress + bytes.size,
                     "DOWNLOADING",
                     row.expires_at,
                     row.owner_id,

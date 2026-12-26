@@ -31,6 +31,8 @@ internal interface WorkspaceSession {
 
     suspend fun handleInbox(intent: InboxIntent)
 
+    suspend fun previewInboxImage(id: String): ByteArray = error("Preview unavailable")
+
     suspend fun handleFiles(intent: FileIntent)
 
     suspend fun handleTerminals(intent: TerminalsIntent)

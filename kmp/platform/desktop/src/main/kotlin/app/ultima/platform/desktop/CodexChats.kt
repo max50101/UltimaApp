@@ -303,7 +303,10 @@ class CodexChats(
                         }
                         chat.serve(this, id, snapshot, {
                             if (resolve() != folder) throw SyncFailure("Project folder changed.")
-                        }, { state(it, id) }, emit)
+                        }, { state(it, id) }, emit = emit,
+                            approvalPolicy = result.string("approvalPolicy") ?: if ("approvalPolicy" in result) "custom" else "on-request",
+                            sandbox = (result["sandbox"] as? JsonObject)?.string("type")
+                                ?: if (existing == null) "workspaceWrite" else null)
                     }
                     break
                 } catch (_: IOException) {

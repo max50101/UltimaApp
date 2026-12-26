@@ -52,7 +52,7 @@ internal fun LazyListScope.inboxFiles(
         item {
             ScreenSection {
                 ScreenNote(
-                    "No files yet. A received file appears here and downloads only after Save as."
+                    "No files yet. A received file appears here and downloads only when you preview or save it."
                 )
             }
         }

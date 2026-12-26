@@ -153,6 +153,8 @@ internal class DesktopSession(
 
     override suspend fun handleInbox(intent: InboxIntent) = inbox.handle(intent)
 
+    override suspend fun previewInboxImage(id: String) = files.preview(id)
+
     override suspend fun handleFiles(intent: FileIntent) = files.handle(intent)
 
     override suspend fun handleTerminals(intent: TerminalsIntent) = terminals.handle(intent)

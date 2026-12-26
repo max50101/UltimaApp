@@ -12,6 +12,25 @@ import org.jetbrains.skia.Image
 @OptIn(ExperimentalTestApi::class)
 class InboxScreenTest {
     @org.junit.Test(timeout = 30000)
+    fun onlyReceivedImagesOfferPreviewAndViewingDoesNotSave() = runDesktopComposeUiTest(width = 600, height = 420) {
+        val viewed = mutableListOf<String>()
+        val image = FileTransferItem("one", "shot.PNG", "Mac", 123, 0, TransferDirection.INCOMING, TransferPhase.AVAILABLE)
+        setContent {
+            CompositionLocalProvider(LocalInboxImage provides { viewed.add(it.id) }) {
+                androidx.compose.foundation.layout.Column {
+                    FileTransferCard(image, false, false, {}, { _, _ -> fail("Unexpected save") })
+                    InboxImageButton(image.copy(name = "work.pdf"), false)
+                    InboxImageButton(image.copy(direction = TransferDirection.OUTGOING), false)
+                    InboxImageButton(image.copy(phase = TransferPhase.EXPIRED), false)
+                }
+            }
+        }
+        onNodeWithText("View image").assertIsDisplayed().performClick()
+        assertEquals(listOf("one"), viewed)
+        onNodeWithText("Save as…").assertExists()
+    }
+
+    @org.junit.Test(timeout = 30000)
     fun recipientSelectionIsExplicitAndReceivedTextRequiresManualCopy() =
         runDesktopComposeUiTest(width = 1440, height = 1000) {
             var state by

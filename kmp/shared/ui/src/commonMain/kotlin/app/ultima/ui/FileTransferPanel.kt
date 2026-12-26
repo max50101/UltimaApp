@@ -158,6 +158,7 @@ internal fun FileTransferCard(
             }
         item.error?.let { Text(it, color = MaterialTheme.colorScheme.error) }
         FlowRow(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+            InboxImageButton(item, busy || pickerBusy)
             if (item.savable) {
                 AppButton(onClick = { onSave(item.id, item.name) }, enabled = !busy && !pickerBusy) {
                     Text(
@@ -263,6 +264,16 @@ internal fun TransferHead(
             Text(detail, style = MaterialTheme.typography.bodySmall, color = WorkspaceStyle.muted)
         }
         state()
+    }
+}
+
+val LocalInboxImage = staticCompositionLocalOf<((FileTransferItem) -> Unit)?> { null }
+
+@Composable
+internal fun InboxImageButton(item: FileTransferItem, busy: Boolean) {
+    val preview = LocalInboxImage.current ?: return
+    if (item.savable && previewableImage(item.name, item.size)) {
+        AppOutlinedButton({ preview(item) }, enabled = !busy) { Text("View image") }
     }
 }
 

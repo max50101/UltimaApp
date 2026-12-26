@@ -14,6 +14,13 @@ import androidx.compose.ui.input.key.*
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.semantics.*
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.text.BasicTextField
 import app.ultima.domain.*
 import app.ultima.presentation.*
 import java.util.Base64
@@ -43,7 +50,31 @@ internal suspend fun sendChatAction(payload: String, fetch: suspend (String) -> 
 
 @Composable
 internal fun NativeChatScreen(
+    state: TerminalsState, target: NativeChatTarget, send: (TerminalsIntent) -> Unit,
+    theme: MutableState<Boolean> = remember { mutableStateOf(false) }, fetch: suspend (String) -> String,
+) {
+    var dark by theme
+    val palette = if (dark) darkColorScheme(
+        primary = Color(0xFF92BBFF), onPrimary = Color(0xFF10284B), background = Color(0xFF171D28),
+        surface = Color(0xFF171D28), surfaceVariant = Color(0xFF232D3D), onSurface = Color(0xFFF3F6FC),
+        onSurfaceVariant = Color(0xFFB5C4DA), primaryContainer = Color(0xFF294771), outlineVariant = Color(0xFF394860)
+    ) else lightColorScheme(
+        primary = Color(0xFF1558CE), onPrimary = Color.White, surface = Color.White, background = Color.White,
+        surfaceVariant = Color(0xFFF3F5FA), onSurface = Color(0xFF151E30), onSurfaceVariant = Color(0xFF55647C),
+        primaryContainer = Color(0xFFE6EFFF), outlineVariant = Color(0xFFDBE2EF), outline = Color(0xFFC9D5E9),
+        surfaceContainer = Color.White, surfaceContainerLow = Color.White
+    )
+    MaterialTheme(colorScheme = palette) {
+        Surface(Modifier.fillMaxSize()) {
+            ChatWorkspace(state, target, send, fetch, dark) { dark = !dark }
+        }
+    }
+}
+
+@Composable
+private fun ChatWorkspace(
     state: TerminalsState, target: NativeChatTarget, send: (TerminalsIntent) -> Unit, fetch: suspend (String) -> String,
+    dark: Boolean, toggleTheme: () -> Unit,
 ) {
     val colors = MaterialTheme.colorScheme
     val jobs = rememberCoroutineScope()
@@ -56,10 +87,20 @@ internal fun NativeChatScreen(
     var gallery by remember { mutableStateOf(false) }
     var inspector by remember { mutableStateOf(false) }
     var ending by remember { mutableStateOf(false) }
+    var collapsed by remember { mutableStateOf(false) }
     val project = state.projects[target.device]?.rows?.find { it.id == target.project }
     val chats = state.chats[target.device to target.project]?.rows.orEmpty()
     val host = state.sharing.starters.find { it.deviceId == target.device }?.name
         ?: if (target.device == null) "This computer" else "Remote computer"
+    val title = chats.find { it.id == target.thread }?.name
+    val firstPrompt = view?.rows("messages")?.firstOrNull { it.value("role") == "USER" }?.value("text")
+    val heading = title?.takeUnless { it == "New chat" } ?: firstPrompt?.take(64) ?: "New chat"
+    val connected = !paused && view?.value("connected") == "true"
+    val signal = when {
+        !connected -> colors.onSurfaceVariant
+        dark -> Color(0xFF65DAA5)
+        else -> Color(0xFF159668)
+    }
     fun request(op: ProjectOp, arg: String = "") {
         if (!state.busy) send(TerminalsIntent.Project(target.device, ProjectRequest(op, target.project, arg)))
     }
@@ -89,7 +130,7 @@ internal fun NativeChatScreen(
             } finally { busy = false }
         }
     }
-    LaunchedEffect(paused, gallery, state.projectResults) {
+    LaunchedEffect(paused, gallery, state.projectResults, view?.value("active")) {
         if (paused || gallery || state.projectResults != null) return@LaunchedEffect
         while (isActive) {
             try {
@@ -100,7 +141,7 @@ internal fun NativeChatScreen(
                 paused = true
                 break
             }
-            delay(if (view?.value("active") == null) 2500L else if (target.device == null) 200L else 850L)
+            delay(if (view?.value("active") == null) 2000L else if (target.device == null) 160L else 450L)
         }
     }
     LaunchedEffect(view != null) {
@@ -119,53 +160,109 @@ internal fun NativeChatScreen(
         dismissButton = { TextButton({ ending = false }) { Text("Cancel") } })
     if (gallery) ResultsButton({ gallery = false }, null, null, remote = target.device != null, fetch = fetch)
     BoxWithConstraints(Modifier.fillMaxSize().background(colors.background)) {
-        val wide = maxWidth >= 800.dp
+        val spacious = maxWidth >= 820.dp
+        val wide = spacious && !collapsed
         val canInspect = maxWidth >= 960.dp
         val panel = inspector && canInspect
         Row(Modifier.fillMaxSize()) {
             if (wide) {
-                Column(Modifier.width(232.dp).fillMaxHeight().background(colors.surfaceVariant.copy(alpha = .46f))
+                Column(Modifier.width(256.dp).fillMaxHeight().background(colors.surfaceVariant)
                     .padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                    TextButton(::back, enabled = !busy && !state.busy) { Text("‹  Projects") }
-                    Text(project?.name ?: "Codex", style = MaterialTheme.typography.titleLarge)
-                    Text(host, style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant)
-                    Button({ request(ProjectOp.CODEX) }, Modifier.fillMaxWidth(), enabled = !state.busy && !busy) {
-                        Text("+  New chat")
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        TextButton(::back, enabled = !busy && !state.busy) { Text("‹  Projects", fontSize = 14.sp) }
+                        Spacer(Modifier.weight(1f))
+                        IconButton({ collapsed = true }) {
+                            Text("◫", Modifier.semantics { contentDescription = "Hide sidebar" }, fontSize = 22.sp)
+                        }
                     }
-                    Text("Recent chats", style = MaterialTheme.typography.labelMedium, color = colors.onSurfaceVariant)
+                    Row(Modifier.padding(6.dp), verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                        Box(Modifier.size(42.dp).background(Brush.linearGradient(listOf(Color(0xFF9974FA),
+                            Color(0xFF4F36CE))), RoundedCornerShape(13.dp)), Alignment.Center) {
+                            Text(project?.name?.take(1)?.uppercase() ?: "C", color = Color.White,
+                                fontWeight = FontWeight.Bold, fontSize = 20.sp)
+                        }
+                        Column {
+                            Text(project?.name ?: "Codex", style = MaterialTheme.typography.titleLarge,
+                                maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            Text(host, style = MaterialTheme.typography.bodyMedium, color = colors.onSurfaceVariant,
+                                maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        }
+                    }
+                    OutlinedButton({ request(ProjectOp.CODEX) }, Modifier.fillMaxWidth(), enabled = !state.busy && !busy,
+                        colors = ButtonDefaults.outlinedButtonColors(containerColor = colors.surface),
+                        border = BorderStroke(1.dp, colors.outlineVariant), shape = RoundedCornerShape(10.dp)) {
+                        Text("＋   New chat", Modifier.fillMaxWidth(), fontSize = 14.sp)
+                    }
+                    Text("Recent chats", Modifier.padding(start = 11.dp, top = 10.dp), fontSize = 13.sp,
+                        color = colors.onSurfaceVariant)
                     LazyColumn(Modifier.weight(1f)) {
                         items(chats.size) { i ->
                             val chat = chats[i]
                             val selected = chat.id == target.thread
                             Surface(shape = RoundedCornerShape(10.dp),
-                                color = if (selected) colors.primary.copy(alpha = .14f) else androidx.compose.ui.graphics.Color.Transparent) {
-                                Text(chat.name, Modifier.fillMaxWidth().clickable(!selected && !state.busy && !busy) {
+                                color = if (selected) colors.primary.copy(alpha = .12f) else Color.Transparent) {
+                                Row(Modifier.fillMaxWidth().clickable(!selected && !state.busy && !busy) {
                                     request(ProjectOp.CODEX, chat.id)
-                                }.padding(12.dp), maxLines = 2, overflow = TextOverflow.Ellipsis)
+                                }.padding(12.dp), horizontalArrangement = Arrangement.spacedBy(9.dp),
+                                    verticalAlignment = Alignment.CenterVertically) {
+                                    val tint = if (selected) colors.primary else colors.onSurfaceVariant
+                                    Canvas(Modifier.size(15.dp)) {
+                                        val stroke = 1.4.dp.toPx()
+                                        drawOval(tint, size = size.copy(height = size.height * .8f),
+                                            style = androidx.compose.ui.graphics.drawscope.Stroke(stroke))
+                                        drawLine(tint, androidx.compose.ui.geometry.Offset(size.width * .2f, size.height * .73f),
+                                            androidx.compose.ui.geometry.Offset(0f, size.height), stroke)
+                                    }
+                                    Text(if (selected) heading else chat.name, fontSize = 14.sp, maxLines = 2,
+                                        color = if (selected) colors.primary else colors.onSurface,
+                                        fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
+                                        overflow = TextOverflow.Ellipsis)
+                                }
                             }
                         }
                     }
+                    HorizontalDivider()
                     TextButton({ request(ProjectOp.RESULTS) }, enabled = !state.busy) { Text("Project results") }
+                    TextButton({ request(ProjectOp.SHELL) }, enabled = !busy && !state.busy) { Text("Open terminal") }
+                    TextButton(toggleTheme) { Text(if (dark) "Light theme" else "Dark theme", color = colors.onSurfaceVariant) }
                 }
                 VerticalDivider()
             }
             Column(Modifier.weight(1f).fillMaxHeight()) {
-                Row(Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 6.dp),
-                    verticalAlignment = Alignment.CenterVertically) {
-                    if (!wide) TextButton(::back, enabled = !busy && !state.busy) { Text("‹ Projects") }
-                    Column(Modifier.weight(1f)) {
-                        Text(chats.find { it.id == target.thread }?.name ?: "Codex",
-                            style = MaterialTheme.typography.titleMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                        Text(if (paused) "Disconnected" else view?.value("status")?.lowercase()?.replace('_', ' ')
-                            ?.replaceFirstChar { it.uppercase() } ?: "Connecting…",
-                            style = MaterialTheme.typography.labelMedium, color = colors.primary)
+                Row(Modifier.fillMaxWidth().padding(horizontal = 18.dp, vertical = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    if (!wide && spacious) IconButton({ collapsed = false }) {
+                        Text("◫", Modifier.semantics { contentDescription = "Show sidebar" }, fontSize = 22.sp)
                     }
-                    TextButton({ request(ProjectOp.SHELL) }, enabled = !busy && !state.busy) { Text("Terminal") }
-                    TextButton({ if (canInspect) inspector = !inspector else gallery = true }) { Text("Results") }
+                    if (!spacious) TextButton(::back, enabled = !busy && !state.busy) { Text("‹ Projects") }
+                    Column(Modifier.weight(1f)) {
+                        Text(heading, fontSize = 17.sp, fontWeight = FontWeight.SemiBold,
+                            maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            Box(Modifier.size(8.dp).background(signal, CircleShape))
+                            Text(if (!connected) (if (view == null && !paused) "Connecting…" else "Disconnected")
+                                else listOfNotNull(project?.name, host, project?.detail?.takeIf { it.isNotBlank() }).joinToString(" · "),
+                                fontSize = 12.sp, color = colors.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        }
+                    }
+                    Row(Modifier.background(colors.surfaceVariant, RoundedCornerShape(12.dp))
+                        .border(1.dp, colors.outlineVariant, RoundedCornerShape(12.dp)).padding(4.dp),
+                        verticalAlignment = Alignment.CenterVertically) {
+                        if (spacious) Surface(shape = RoundedCornerShape(9.dp), shadowElevation = 1.dp) {
+                            Text("Chat", Modifier.padding(horizontal = 15.dp, vertical = 7.dp), fontWeight = FontWeight.SemiBold)
+                        }
+                        Text("Terminal", Modifier.clickable(enabled = !busy && !state.busy) { request(ProjectOp.SHELL) }
+                            .padding(horizontal = 12.dp, vertical = 7.dp), color = colors.onSurfaceVariant)
+                    }
+                    TextButton({ if (canInspect) inspector = !inspector else gallery = true }) {
+                        Text("Results", color = if (panel) colors.primary else colors.onSurface, fontWeight = FontWeight.SemiBold)
+                    }
                     var menu by remember { mutableStateOf(false) }
                     Box {
-                        TextButton({ menu = true }) { Text("•••") }
+                        IconButton({ menu = true }) { Text("•••", Modifier.semantics { contentDescription = "Chat options" }) }
                         DropdownMenu(menu, { menu = false }) {
+                            DropdownMenuItem({ Text(if (dark) "Light theme" else "Dark theme") }, { menu = false; toggleTheme() })
                             DropdownMenuItem({ Text("Project results") }, { menu = false; request(ProjectOp.RESULTS) })
                             DropdownMenuItem({ Text("End session", color = colors.error) },
                                 { menu = false; ending = true }, enabled = !paused && !busy)
@@ -184,9 +281,25 @@ internal fun NativeChatScreen(
                 Box(Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) {
                     val current = view
                     if (current == null && !paused) CircularProgressIndicator()
-                    if (current != null) Conversation(current, enabled) { act(it) }
+                    if (current != null) Conversation(current, enabled, fetch, { gallery = true }) { act(it) }
                 }
-                Composer(models, active, enabled && (active != null || view?.value("status") == "IDLE"), ::act)
+                Column(Modifier.align(Alignment.CenterHorizontally).widthIn(max = 810.dp).fillMaxWidth()
+                    .padding(horizontal = 22.dp, vertical = 9.dp)) {
+                    if (connected && (active != null || !view?.rows("approvals").isNullOrEmpty())) {
+                        val status = when {
+                            !view?.rows("approvals").isNullOrEmpty() -> "Waiting for your approval"
+                            view?.value("status") == "WAITING_FOR_INPUT" -> "Waiting for your reply"
+                            else -> "Codex · " + (view?.value("activity") ?: "Working…")
+                        }
+                        Row(Modifier.padding(bottom = 10.dp).semantics { liveRegion = LiveRegionMode.Polite },
+                            verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                            CircularProgressIndicator(Modifier.size(15.dp), strokeWidth = 2.dp)
+                            Text(status, fontSize = 14.sp, color = colors.primary)
+                        }
+                    }
+                    Composer(models, active, enabled && (active != null || view?.value("status") == "IDLE"), ::act)
+                    PermissionLine(view, project?.detail)
+                }
             }
             if (panel) {
                 VerticalDivider()
@@ -220,7 +333,8 @@ internal fun NativeChatScreen(
 }
 
 @Composable
-private fun Conversation(view: JsonObject, enabled: Boolean, action: (JsonObject) -> Unit) {
+private fun Conversation(view: JsonObject, enabled: Boolean, fetch: suspend (String) -> String,
+                         openResults: () -> Unit, action: (JsonObject) -> Unit) {
     val messages = view.rows("messages")
     val approvals = view.rows("approvals")
     val list = rememberLazyListState()
@@ -232,48 +346,47 @@ private fun Conversation(view: JsonObject, enabled: Boolean, action: (JsonObject
             if (!scrolling) follow = !list.canScrollForward
         }
     }
-    LaunchedEffect(view) { if (follow && end > 0) list.scrollToItem(end) }
+    val earlier = view.value("earlier") == "true"
+    LaunchedEffect(view) {
+        if (follow && end > 0) list.scrollToItem(if (earlier) end + 1 else end)
+    }
     if (end == 0 && view.value("earlier") != "true") {
         Text("What should we work on?", style = MaterialTheme.typography.headlineSmall)
         return
     }
-    LazyColumn(Modifier.widthIn(max = 860.dp).fillMaxSize(), state = list,
+    LazyColumn(Modifier.widthIn(max = 810.dp).fillMaxSize(), state = list,
         contentPadding = PaddingValues(22.dp), verticalArrangement = Arrangement.spacedBy(18.dp)) {
-        item { if (view.value("earlier") == "true") Text("Showing recent messages only", color = colors.onSurfaceVariant) }
+        if (earlier) item { Text("Showing recent messages only", color = colors.onSurfaceVariant) }
         items(messages.size) { i ->
-            val message = messages[i]
-            val user = message.value("role") == "USER"
-            Column(Modifier.fillMaxWidth(), horizontalAlignment = if (user) Alignment.End else Alignment.Start) {
-                if (!user) Text("Codex", style = MaterialTheme.typography.labelLarge, color = colors.primary)
-                SelectionContainer {
-                    Column(if (user) Modifier.widthIn(max = 590.dp).background(colors.primary.copy(alpha = .11f),
-                        RoundedCornerShape(18.dp)).padding(14.dp) else Modifier.padding(top = 5.dp)) {
-                        Text(message.value("text").orEmpty(), style = MaterialTheme.typography.bodyLarge)
-                        message.value("images")?.takeIf { it != "0" }?.let { Text("Images · $it") }
-                    }
-                }
-            }
+            ChatMessage(messages[i], fetch, openResults)
         }
         items(approvals.size, key = { approvals[it].value("token")!! }) { i ->
             val approval = approvals[i]
             OutlinedCard(Modifier.fillMaxWidth()) {
                 Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                    Text("Approval required · " + approval.value("kind")?.lowercase()?.replace('_', ' '),
-                        style = MaterialTheme.typography.titleMedium)
+                    Text(when (approval.value("kind")) {
+                        "COMMAND" -> "Allow Codex to run this command?"
+                        "FILE_CHANGE" -> "Allow Codex to change these files?"
+                        else -> "Allow additional permissions?"
+                    }, style = MaterialTheme.typography.titleMedium)
                     approval.value("reason")?.let { Text(it) }
                     SelectionContainer {
                         Text(approval.value("details").orEmpty(),
-                            Modifier.heightIn(max = 260.dp).verticalScroll(rememberScrollState()),
+                            Modifier.fillMaxWidth().background(colors.surfaceVariant, RoundedCornerShape(10.dp))
+                                .heightIn(max = 260.dp).verticalScroll(rememberScrollState()).padding(12.dp),
                             fontFamily = FontFamily.Monospace, style = MaterialTheme.typography.bodyMedium)
                     }
                     Row(Modifier.horizontalScroll(rememberScrollState())) {
-                        for (choice in approval.getValue("choices").jsonArray) {
+                        for (choice in approval.getValue("choices").jsonArray.sortedBy {
+                            listOf("ONCE", "TURN", "SESSION", "DECLINE").indexOf(it.jsonPrimitive.content)
+                        }) {
                             val code = choice.jsonPrimitive.content
                             TextButton({ action(buildJsonObject {
                                 put("op", "decide")
                                 put("token", approval.value("token"))
                                 put("decision", code)
-                            }) }, enabled = enabled) {
+                            }) }, enabled = enabled, colors = if (code == "ONCE" || code == "TURN")
+                                ButtonDefaults.buttonColors() else ButtonDefaults.textButtonColors()) {
                                 Text(when (code) {
                                     "ONCE" -> "Allow once"
                                     "TURN" -> "Allow for turn"
@@ -286,6 +399,44 @@ private fun Conversation(view: JsonObject, enabled: Boolean, action: (JsonObject
                 }
             }
         }
+        item { Spacer(Modifier.height(1.dp)) }
+    }
+}
+
+@Composable
+private fun PermissionLine(view: JsonObject?, branch: String?) {
+    val colors = MaterialTheme.colorScheme
+    val policy = when (val mode = view?.value("approvalPolicy")) {
+        "on-request" -> "On request"
+        "on-failure" -> "On failure"
+        "untrusted" -> "Untrusted commands"
+        "never" -> "Never ask"
+        else -> mode ?: "Unknown"
+    }
+    val sandbox = when (val mode = view?.value("sandbox")) {
+        "workspaceWrite" -> "Workspace write"
+        "readOnly" -> "Read only"
+        "dangerFullAccess" -> "Full access"
+        "externalSandbox" -> "External sandbox"
+        else -> mode ?: "Sandbox unknown"
+    }
+    Row(Modifier.fillMaxWidth().padding(top = 8.dp, start = 6.dp, end = 6.dp),
+        verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(7.dp)) {
+        Canvas(Modifier.size(14.dp)) {
+            val w = size.width
+            val h = size.height
+            drawPath(androidx.compose.ui.graphics.Path().apply {
+                moveTo(w * .5f, 0f)
+                lineTo(w * .93f, h * .18f)
+                quadraticTo(w * .94f, h * .78f, w * .5f, h)
+                quadraticTo(w * .06f, h * .78f, w * .07f, h * .18f)
+                close()
+            }, colors.onSurfaceVariant, style = androidx.compose.ui.graphics.drawscope.Stroke(1.35.dp.toPx()))
+        }
+        Text("Permissions · $policy · $sandbox", Modifier.weight(1f), fontSize = 12.sp,
+            color = if (sandbox == "Full access") colors.error else colors.onSurfaceVariant)
+        if (!branch.isNullOrBlank()) Text(branch, Modifier.widthIn(max = 140.dp), fontSize = 12.sp,
+            color = colors.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
     }
 }
 
@@ -308,20 +459,24 @@ private fun Composer(
             }
         }) { if (draft == text) draft = "" }
     }
-    Surface(Modifier.padding(16.dp).fillMaxWidth(), shape = RoundedCornerShape(20.dp),
-        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant), shadowElevation = 3.dp) {
+    Surface(Modifier.fillMaxWidth(), shape = RoundedCornerShape(20.dp),
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant), shadowElevation = 4.dp) {
         Column(Modifier.padding(8.dp)) {
-            TextField(draft, { draft = it }, Modifier.fillMaxWidth().onPreviewKeyEvent {
+            BasicTextField(draft, { draft = it }, Modifier.fillMaxWidth().padding(11.dp).onPreviewKeyEvent {
                 if (it.key != Key.Enter || it.isShiftPressed) false else {
                     if (it.type == KeyEventType.KeyDown) submit()
                     true
                 }
-            }, placeholder = { Text(if (active != null) "Add instructions…" else "Ask Codex…") }, maxLines = 6,
-                isError = draft.length > 65536,
-                colors = TextFieldDefaults.colors(focusedContainerColor = MaterialTheme.colorScheme.surface,
-                    unfocusedContainerColor = MaterialTheme.colorScheme.surface,
-                    focusedIndicatorColor = androidx.compose.ui.graphics.Color.Transparent,
-                    unfocusedIndicatorColor = androidx.compose.ui.graphics.Color.Transparent))
+            }, maxLines = 6, textStyle = MaterialTheme.typography.bodyLarge.copy(fontSize = 15.sp,
+                color = MaterialTheme.colorScheme.onSurface), cursorBrush = androidx.compose.ui.graphics.SolidColor(MaterialTheme.colorScheme.primary),
+                decorationBox = { input ->
+                    Box {
+                        if (draft.isEmpty()) Text(if (active != null) "Add instructions…" else "Ask Codex…",
+                            fontSize = 15.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        input()
+                    }
+                })
+            if (draft.length > 65536) Text("Message too long", color = MaterialTheme.colorScheme.error)
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Box(Modifier.weight(1f)) {
                     var choosing by remember { mutableStateOf(false) }
@@ -354,8 +509,9 @@ private fun Composer(
                     put("op", "interrupt")
                     put("turn", active)
                 }) {} }, enabled = enabled) { Text("Stop") }
-                Button(::submit, enabled = enabled && draft.isNotBlank() && draft.length <= 65536) {
-                    Text(if (active == null) "Send ↑" else "Steer ↑")
+                Button(::submit, enabled = enabled && draft.isNotBlank() && draft.length <= 65536,
+                    contentPadding = PaddingValues(0.dp), modifier = Modifier.size(37.dp), shape = CircleShape) {
+                    Text("↑", Modifier.semantics { contentDescription = if (active == null) "Send" else "Steer" }, fontSize = 21.sp)
                 }
             }
         }

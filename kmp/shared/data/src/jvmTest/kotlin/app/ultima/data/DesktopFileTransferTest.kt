@@ -231,6 +231,23 @@ class DesktopFileTransferTest {
     }
 
     @Test
+    fun previewVerifiesIncomingChunksWithoutSavingOrReportingASave() = runBlocking<Unit> {
+        fixture { first, second, tick ->
+            val bytes = ByteArray(FILE_CHUNK_BYTES + 10) { (it % 177).toByte() }
+            val source = Files.write(first.directory.resolve("image.png"), bytes)
+            val id = first.files.queueUpload(requireNotNull(second.sync.status().account).deviceId, source.toString())
+            pump(first, tick, TransferPhase.UPLOADED)
+            pump(second, tick, TransferPhase.AVAILABLE)
+            val before = second.files.status().items.single()
+            assertFailsWith<SyncFailure> { first.files.preview(id) }
+            assertContentEquals(bytes, second.files.preview(id))
+            second.transport.corruptDownload = true
+            assertFailsWith<SyncFailure> { second.files.preview(id) }
+            assertEquals(before, second.files.status().items.single())
+        }
+    }
+
+    @Test
     fun privateSnapshotAndPartialDownloadSurviveLostAckAndDatabaseReopen() =
         runBlocking<Unit> {
             fixture { first, second, tick ->

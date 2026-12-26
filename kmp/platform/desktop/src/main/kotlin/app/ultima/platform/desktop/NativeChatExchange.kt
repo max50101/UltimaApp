@@ -21,6 +21,7 @@ internal class NativeChatExchange(private val chat: CodexConversation) {
 
     suspend fun request(projects: DesktopProjects, grant: String, query: String, allowed: suspend () -> Boolean): String {
         if (!allowed()) throw SyncFailure("Access changed.")
+        if (query.startsWith("image-")) return projects.results.readChatImage(chat.key, query.split(' '))
         if (isGalleryQuery(query)) {
             val folder = checkNotNull(chat.output)
             return projects.results.read(chat.projectId, folder.fileName.toString(), query)
@@ -34,7 +35,7 @@ internal class NativeChatExchange(private val chat: CodexConversation) {
                         revision = UUID.randomUUID().toString()
                         snapshot = view
                     }
-                    if (query == "state $revision") "same" else render(view)
+                    if (query == "state $revision") "same" else render(view, projects.results)
                 }
                 "models" -> {
                     val catalog = models ?: projects.codexModels().also { models = it }
@@ -91,11 +92,16 @@ internal class NativeChatExchange(private val chat: CodexConversation) {
         return Base64.getDecoder().decode(upload.buffer.toString()).decodeToString(throwOnInvalidSequence = true)
     }
 
-    private fun render(view: CodexConversationState): String {
+    private val imageLink = Regex("""!\[[^\]\n]{0,256}]\((sandbox:/[^()\p{Cntrl}]{1,1024})\)""")
+
+    private fun render(view: CodexConversationState, results: DesktopResults): String {
         val header = buildJsonObject {
             put("revision", revision)
             put("connected", view.connected)
             put("status", view.status.name)
+            put("approvalPolicy", view.approvalPolicy)
+            put("sandbox", view.sandbox)
+            put("activity", view.activity)
             put("active", view.activeTurn)
             put("error", view.error)
             put("outcome", view.outcome)
@@ -119,12 +125,19 @@ internal class NativeChatExchange(private val chat: CodexConversation) {
         if (budget < 0) throw SyncFailure("Permission details exceed the viewer limit.")
         val messages = mutableListOf<JsonObject>()
         var earlier = view.olderCursor != null
+        var remaining = 20
         loop@ for (turn in view.turns.asReversed()) {
             for (message in turn.messages.asReversed()) {
                 val row = buildJsonObject {
                     put("role", message.role.name)
                     put("text", message.text)
                     put("images", message.imageCount)
+                    if (message.role == CodexRole.ASSISTANT && remaining > 0) putJsonArray("pictures") {
+                        for (match in imageLink.findAll(message.text).take(remaining)) {
+                            remaining--
+                            results.chatImage(match.groupValues[1], chat.key, chat.output)?.let { add(it) }
+                        }
+                    }
                 }
                 budget -= row.toString().encodeToByteArray().size + 1
                 if (budget < 0) {

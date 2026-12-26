@@ -559,3 +559,59 @@ internal fun TerminalImageWindow(preview: TerminalPreview, close: () -> Unit) {
         }
     }
 }
+
+/** The image stays in memory for the lifetime of this window. */
+@Composable
+internal fun ImageViewer(name: String, close: () -> Unit, load: suspend () -> ByteArray) {
+    DialogWindow(onCloseRequest = close, title = "Ultima · $name",
+        state = rememberDialogState(width = 840.dp, height = 680.dp),
+        onPreviewKeyEvent = {
+            if (it.key == Key.Escape && it.type == KeyEventType.KeyDown) { close(); true } else false
+        }) {
+        WorkspaceTheme {
+            var image by remember { mutableStateOf<ImageBitmap?>(null) }
+            var failure by remember { mutableStateOf<String?>(null) }
+            var zoom by remember { mutableStateOf(1f) }
+            var pan by remember { mutableStateOf(Offset.Zero) }
+            fun scale(factor: Float) {
+                zoom = factor.coerceIn(1f, 8f)
+                if (zoom == 1f) pan = Offset.Zero
+            }
+            LaunchedEffect(Unit) {
+                try { image = withContext(Dispatchers.IO) { decodePicture(load()) } }
+                catch (e: CancellationException) { throw e }
+                catch (e: Exception) {
+                    failure = (e as? SyncFailure)?.message ?: "Image unavailable. Check the file or try again."
+                }
+            }
+            Surface(Modifier.fillMaxSize()) {
+                Column {
+                    Row(Modifier.fillMaxWidth().padding(10.dp), verticalAlignment = Alignment.CenterVertically) {
+                        Text(name, Modifier.weight(1f), maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        TextButton({ scale(zoom / 1.5f) }, enabled = zoom > 1f) { Text("−") }
+                        TextButton({ scale(1f) }) { Text("Fit") }
+                        TextButton({ scale(zoom * 1.5f) }, enabled = image != null && zoom < 8f) { Text("+") }
+                        TextButton(close) { Text("Close") }
+                    }
+                    Box(Modifier.fillMaxSize().clipToBounds(), contentAlignment = Alignment.Center) {
+                        val picture = image
+                        if (picture == null) failure?.let { Text(it) } ?: CircularProgressIndicator()
+                        else Image(picture, name, Modifier.fillMaxSize().pointerInput(Unit) {
+                            detectTapGestures(onDoubleTap = { scale(if (zoom == 1f) 2.5f else 1f) })
+                        }.pointerInput(Unit) {
+                            detectTransformGestures { _, move, factor, _ ->
+                                scale(zoom * factor)
+                                if (zoom > 1f) pan += move
+                            }
+                        }.graphicsLayer {
+                            scaleX = zoom
+                            scaleY = zoom
+                            translationX = pan.x
+                            translationY = pan.y
+                        })
+                    }
+                }
+            }
+        }
+    }
+}

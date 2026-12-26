@@ -64,6 +64,7 @@ internal class DesktopResults(private val workspace: Path) {
 
     private class Item(val path: Path, val attributes: BasicFileAttributes, val grant: String? = null,
                        val session: String = path.parent.fileName.toString()) {
+        @Volatile var checkedImage = false
         val name = path.fileName.toString()
         val time = attributes.lastModifiedTime().toMillis()
         val bytes = if (attributes.isDirectory) -1L else attributes.size()
@@ -176,6 +177,38 @@ internal class DesktopResults(private val workspace: Path) {
         return content(entry, parts)
     }
 
+    // Only the chat exchange calls this with a link parsed from an assistant message.
+    // No directory traversal, nested folders, symlinks, hardlinks or another user's files.
+    internal fun chatImage(link: String, session: String, output: Path? = null): String? {
+        val path = Path.of(link.removePrefix("sandbox:"))
+        val temporary = path.parent == Path.of("/tmp") && path.nameCount == 2
+        if (!temporary && (output == null || path.parent != output)) return null
+        if (path.fileName.toString().substringAfterLast('.').lowercase() !in setOf("png", "jpg", "jpeg")) return null
+        return try {
+            if (!temporary && path.parent.toRealPath() != output) return null
+            val file = path.parent.toRealPath().resolve(path.fileName)
+            val entry = item(file, session, session) ?: return null
+            if (entry.attributes.isDirectory || entry.bytes > 16_777_216 ||
+                Files.getOwner(file, NOFOLLOW_LINKS) != Files.getOwner(workspace)) return null
+            synchronized(recent) {
+                recent[entry.id] = entry
+                while (recent.size > 512) recent.remove(recent.keys.first())
+            }
+            entry.row
+        } catch (_: java.io.IOException) { null }
+    }
+
+    internal fun readChatImage(session: String, parts: List<String>): String {
+        require(parts.size == 3 && parts.first() in setOf("image-thumb", "image-read"))
+        val entry = synchronized(recent) { recent[parts[1]] } ?: error("Image expired")
+        require(entry.grant == session && entry.session == session)
+        if (parts.first() == "image-read" && !entry.checkedImage) {
+            // Validate both the format and the pixel limit before exposing original bytes.
+            content(entry, listOf("thumb", entry.id, "0"))
+        }
+        return content(entry, listOf(parts[0].removePrefix("image-"), entry.id, parts[2]))
+    }
+
     private fun content(entry: Item, parts: List<String>): String {
         val path = entry.path
         require(path.toRealPath() == path && item(path, entry.grant, entry.session)?.id == entry.id)
@@ -194,6 +227,7 @@ internal class DesktopResults(private val workspace: Path) {
             else -> error("Unknown operation")
         }
         require(path.toRealPath() == path && item(path, entry.grant, entry.session)?.id == entry.id)
+        if (parts.first() == "thumb") entry.checkedImage = true
         return Base64.getEncoder().encodeToString(bytes)
     }
 

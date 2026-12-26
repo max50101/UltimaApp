@@ -20,6 +20,9 @@ internal data class CodexConversationState(
     val outcome: String? = null,
     val approvals: List<CodexApproval> = emptyList(),
     val error: String? = null,
+    val activity: String? = null,
+    val approvalPolicy: String? = null,
+    val sandbox: String? = null,
 )
 
 /** A workspace owns the job. Collecting or dropping the view has no effect on a running turn. */
@@ -110,7 +113,7 @@ internal class CodexConversation(val projectId: String, thread: String?, val out
         responses.clear()
         approvals.clear()
         current.value = current.value.copy(
-            activeTurn = id, status = CodexChatState.RUNNING, outcome = null, approvals = emptyList(), error = null,
+            activity = null, activeTurn = id, status = CodexChatState.RUNNING, outcome = null, approvals = emptyList(), error = null,
         )
     }
 
@@ -142,11 +145,13 @@ internal class CodexConversation(val projectId: String, thread: String?, val out
 
     internal suspend fun serve(
         server: CodexAppServer, id: String, snapshot: CodexHistoryPage,
-        validate: () -> Unit, status: (JsonObject?) -> CodexChatState, emit: suspend (CodexChatEvent) -> Unit,
+        validate: () -> Unit, status: (JsonObject?) -> CodexChatState,
+        approvalPolicy: String? = null, sandbox: String? = null, emit: suspend (CodexChatEvent) -> Unit,
     ) {
         val queue = Channel<Action>()
         actions = queue
-        current.value = CodexConversationState(id, true, snapshot.state, snapshot.turns, snapshot.olderCursor)
+        current.value = CodexConversationState(id, true, snapshot.state, snapshot.turns, snapshot.olderCursor,
+            approvalPolicy = approvalPolicy, sandbox = sandbox)
         ready.complete(Unit)
         try {
             emit(CodexChatEvent.Snapshot(snapshot))
@@ -190,6 +195,17 @@ internal class CodexConversation(val projectId: String, thread: String?, val out
                     "item/started", "item/completed" -> {
                         val item = params["item"] as? JsonObject ?: continue
                         if (current.value.activeTurn == null || params.string("turnId") != current.value.activeTurn) continue
+                        val activity = if (event.string("method") == "item/started") when (item.string("type")) {
+                            "commandExecution" -> "Running a command"
+                            "fileChange" -> "Editing files"
+                            "agentMessage" -> "Writing a response"
+                            "reasoning" -> "Thinking"
+                            "webSearch" -> "Searching the web"
+                            "mcpToolCall", "dynamicToolCall" -> "Using a tool"
+                            "imageGeneration" -> "Generating an image"
+                            else -> null
+                        } else null
+                        current.value = current.value.copy(activity = activity)
                         when (item.string("type")) {
                             "fileChange" -> approvals.fileChange(item)
                             "agentMessage" -> if (event.string("method") == "item/completed") {
@@ -202,6 +218,7 @@ internal class CodexConversation(val projectId: String, thread: String?, val out
                         val text = CodexChatEvent.Text(params.string("turnId") ?: invalidReply(),
                             params.string("itemId") ?: invalidReply(), params.string("delta") ?: invalidReply())
                         if (text.turnId == current.value.activeTurn) {
+                            current.value = current.value.copy(activity = "Writing a response")
                             responses[text.itemId] = responses[text.itemId].orEmpty() + text.delta
                             render()
                         }
@@ -210,7 +227,7 @@ internal class CodexConversation(val projectId: String, thread: String?, val out
                     "turn/completed" -> {
                         if (turn != null && turn.string("id") != current.value.activeTurn) continue
                         approvals.clear()
-                        current.value = current.value.copy(activeTurn = null, status = CodexChatState.IDLE,
+                        current.value = current.value.copy(activeTurn = null, activity = null, status = CodexChatState.IDLE,
                             outcome = turn?.string("status"), approvals = emptyList(),
                             error = if (turn?.string("status") == "failed") "Codex could not complete this turn." else null)
                         emit(CodexChatEvent.TurnEnded)

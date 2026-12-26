@@ -45,7 +45,12 @@ data class FileTransferStatus(
     val sharing: FileSharingStatus = FileSharingStatus(),
 )
 
+fun previewableImage(name: String, size: Long) =
+    size in 1..16_777_216L && name.substringAfterLast('.', "").lowercase() in setOf("png", "jpg", "jpeg", "webp", "gif")
+
 interface FileTransfers {
+    suspend fun preview(id: String): ByteArray = throw SyncFailure("Image preview unavailable.")
+
     suspend fun receiveCode(): Unit = throw SyncFailure("Sharing is unavailable.")
 
     suspend fun grant(fileId: String, code: String): Unit =

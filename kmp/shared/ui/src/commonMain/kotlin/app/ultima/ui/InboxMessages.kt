@@ -247,6 +247,7 @@ private fun MessageFile(
                 color = WorkspaceStyle.muted,
             )
         }
+        if (file != null) InboxImageButton(file, busy)
         if (file != null && file.savable)
             AppOutlinedButton(onClick = { saveFile(file.id, file.name) }, enabled = !busy) {
                 Text(if (file.phase == TransferPhase.DOWNLOADED) "Save another copy" else "Save as…")
