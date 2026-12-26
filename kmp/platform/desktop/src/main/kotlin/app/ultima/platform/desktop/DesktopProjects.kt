@@ -101,10 +101,13 @@ class DesktopProjects(
 
     internal suspend fun close() = codex.close()
 
+    internal suspend fun codexLimits() = codex.limits()
     internal suspend fun codexModels() = codex.models()
 
     internal suspend fun openNativeChat(projectId: String, threadId: String? = null) =
         codex.openNative(projectId, threadId) { resolve(projectId) }
+
+    internal fun activity() = codex.activity()
 
     private val opening = Mutex()
 
@@ -116,15 +119,21 @@ class DesktopProjects(
 
     private suspend fun attach(request: ProjectRequest, allowed: suspend () -> Boolean) = opening.withLock {
         val project = request.id
-        resolve(project)
+        val folder = resolve(project)
         if (!allowed()) throw SyncFailure("Access changed.")
         val current = codex.active(project).find { it.state.value.threadId == request.argument }
-        val chat = current ?: codex.openNative(project, request.argument.ifEmpty { null },
+        val thread = request.argument.ifEmpty { null }
+        if (current == null) {
+            codex.makeRoom(folder, thread, allowed)
+            if (!allowed()) throw SyncFailure("Access changed.")
+        }
+        val chat = current ?: codex.openNative(project, thread,
             results.create(project, UUID.randomUUID().toString())) { resolve(project) }
         if (!allowed()) {
             if (current == null) chat.close()
             throw SyncFailure("Access changed.")
         }
+        current?.exchange?.viewed()
         ProjectRow(chat.key, checkNotNull(chat.state.value.threadId), "")
     }
 

@@ -1,4 +1,6 @@
 import SwiftUI
+import PhotosUI
+import UniformTypeIdentifiers
 
 struct NativeChatTarget: Identifiable {
     let id: String
@@ -12,6 +14,13 @@ private struct ChatSnapshot: Decodable {
         let role: String
         let text: String
         let images: Int
+        let id: String?
+        let photos: [String]?
+        let pictures: [String]?
+        let at: Double?
+        var files: [PublishedResult] {
+            (photos ?? pictures ?? []).compactMap { (try? PublishedResult.parse($0))?.first }
+        }
     }
     struct Approval: Decodable, Identifiable {
         let token: String
@@ -22,6 +31,15 @@ private struct ChatSnapshot: Decodable {
         let choices: [String]
     }
     let revision: String
+    let history: String?
+    let activity: String?
+    let model: String?
+    let effort: String?
+    let tokens: Int?
+    let contextWindow: Int?
+    let sandbox: String?
+    let accessPicker: Bool?
+    let imageInput: Bool?
     let active: String?
     let connected: Bool
     let status: String
@@ -53,11 +71,63 @@ struct NativeChatView: View {
     @State private var ending = false
     @State private var failure: String?
     @State private var following = true
+    @State private var images: [ChatAttachment] = []
+    @State private var photo: PhotosPickerItem?
+    @State private var choosingPhoto = false
+    @State private var choosingFile = false
+    @State private var reading = false
+    @State private var issue: String?
+    @State private var access: String?
+    @State private var previous: [ChatSnapshot.Message] = []
+    @State private var older: ChatSnapshot?
+    @State private var loading = false
+    @State private var progress = 0.0
+
+    private var input: String { draft + images.map(\.prompt).joined() }
+    private var currentModel: ChatModel? { model ?? models.first { $0.id == view?.model } }
+    private var permission: String {
+        switch access ?? view?.sandbox {
+        case "readOnly": return "Read only"
+        case "workspaceWrite": return "Workspace write"
+        case "dangerFullAccess": return "Full access"
+        default: return "Permissions"
+        }
+    }
+
+    private func attach(_ load: @escaping @Sendable () async throws -> ChatAttachment) {
+        guard images.count < 4, !reading else { return }
+        reading = true
+        issue = nil
+        Task {
+            defer { reading = false; photo = nil }
+            do {
+                let item = try await Task.detached(priority: .userInitiated, operation: load).value
+                if item.image != nil && view?.imageInput != true {
+                    issue = "Update Ultima on the computer to send images."
+                } else { images.append(item) }
+            } catch { issue = "Choose a photo up to 24 MB, a short text file or a PDF with selectable text." }
+        }
+    }
 
     private var enabled: Bool { !busy && failure == nil && view?.connected == true }
     private var polling: Bool { phase == .active && !gallery && failure == nil && !busy }
 
     var body: some View {
+        chatBody
+            .photosPicker(isPresented: $choosingPhoto, selection: $photo, matching: .images)
+            .onChange(of: photo) { _, value in
+                guard let value else { return }
+                attach {
+                    guard let data = try await value.loadTransferable(type: Data.self) else { throw StartError.invalid }
+                    return try ChatAttachment.picture(data)
+                }
+            }
+            .fileImporter(isPresented: $choosingFile, allowedContentTypes: [.image, .text, .json, .pdf, .sourceCode]) { result in
+                if case .success(let url) = result { attach { try ChatAttachment.file(url) } }
+            }
+    }
+
+    private var chatBody: some View {
         NavigationStack {
             VStack(spacing: 0) {
                 if let error = failure ?? view?.error {
@@ -71,6 +141,10 @@ struct NativeChatView: View {
                     ProgressView("Opening chat…")
                 }
                 if view == nil { Spacer() }
+                if let activity = view?.activity, view?.active != nil {
+                    HStack { ProgressView().controlSize(.small); Text(activity); Spacer() }
+                        .font(.footnote).foregroundStyle(.secondary).padding(.horizontal)
+                }
                 composer
             }
             .navigationBarTitleDisplayMode(.inline)
@@ -124,25 +198,41 @@ struct NativeChatView: View {
         }
     }
 
+    private func loadEarlier(_ state: ChatSnapshot, reader: ScrollViewProxy) async {
+        guard let cursor = (older ?? state).history, !loading else { return }
+        loading = true
+        defer { loading = false }
+        do {
+            let raw = try await stream.results(target.id, "history " + cursor)
+            let page = try JSONDecoder().decode(ChatSnapshot.self, from: Data(raw.utf8))
+            let anchor = (previous.first ?? state.messages.first)?.id
+            let seen = Set((previous + state.messages).compactMap(\.id))
+            previous = page.messages.filter { !seen.contains($0.id ?? "") } + previous
+            older = page
+            if let anchor {
+                await Task.yield()
+                reader.scrollTo(anchor, anchor: .top)
+            }
+        } catch { if !Task.isCancelled { issue = "Couldn't load history. Tap Earlier messages to retry." } }
+    }
+
     private func transcript(_ state: ChatSnapshot) -> some View {
-        ScrollViewReader { reader in
+        let recent = Set(state.messages.compactMap(\.id))
+        let messages = previous.filter { !recent.contains($0.id ?? "") } + state.messages
+        return ScrollViewReader { reader in
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 18) {
-                    if state.earlier { Text("Showing recent messages only").font(.caption).foregroundStyle(.secondary) }
-                    if state.messages.isEmpty && !state.earlier {
-                        Text("What should we work on?").font(.title2.bold()).padding(.top, 40)
+                    if (older ?? state).history != nil {
+                        Button(loading ? "Loading…" : "Earlier messages", systemImage: "arrow.up") {
+                            Task { await loadEarlier(state, reader: reader) }
+                        }.font(.footnote).disabled(loading)
+                    } else if (older ?? state).earlier { Text("Recent messages only").font(.caption) }
+                    if messages.isEmpty && !state.earlier {
+                        Label("What should we work on?", systemImage: "chevron.left.forwardslash.chevron.right")
+                            .font(.title2.bold()).padding(.top, 40)
                     }
-                    ForEach(state.messages.indices, id: \.self) { index in
-                        let item = state.messages[index]
-                        let user = item.role == "USER"
-                        VStack(alignment: .leading, spacing: 6) {
-                            if !user { Text("Codex").font(.caption.bold()).foregroundStyle(Color.accentColor) }
-                            Text(item.text).textSelection(.enabled)
-                            if item.images > 0 { Text("Images · \(item.images)").font(.caption) }
-                        }
-                        .padding(user ? 12 : 0)
-                        .background(user ? Color.accentColor.opacity(0.11) : Color.clear, in: RoundedRectangle(cornerRadius: 18))
-                        .frame(maxWidth: .infinity, alignment: user ? .trailing : .leading)
+                    ForEach(messages.indices, id: \.self) { index in
+                        message(messages[index]).id(messages[index].id ?? "message-\(index)")
                     }
                     ForEach(state.approvals) { request in approval(request) }
                     Color.clear.frame(height: 1).id("end")
@@ -152,15 +242,41 @@ struct NativeChatView: View {
             }
             .scrollDismissesKeyboard(.interactively)
             .onChange(of: state.revision, initial: true) {
-                if following { reader.scrollTo("end", anchor: .bottom) }
+                if following && !loading { reader.scrollTo("end", anchor: .bottom) }
             }
             .overlay(alignment: .bottomTrailing) {
                 if !following {
                     Button("Latest", systemImage: "arrow.down") { reader.scrollTo("end", anchor: .bottom) }
-                        .buttonStyle(.borderedProminent).padding()
+                        .labelStyle(.iconOnly).buttonStyle(.borderedProminent).buttonBorderShape(.circle).padding()
                 }
             }
         }
+    }
+
+    private func message(_ item: ChatSnapshot.Message) -> some View {
+        let user = item.role == "USER"
+        let files = item.files
+        return VStack(alignment: .leading, spacing: 8) {
+            if !user {
+                HStack {
+                    Image(systemName: "chevron.left.forwardslash.chevron.right")
+                        .foregroundStyle(.background).padding(6).background(.primary, in: .rect(cornerRadius: 8))
+                    Text("Codex").fontWeight(.semibold)
+                    if let time = item.at { Text(Date(timeIntervalSince1970: time), style: .time).foregroundStyle(.secondary) }
+                    Spacer()
+                    Button("Copy", systemImage: "doc.on.doc") { UIPasteboard.general.string = item.text }.labelStyle(.iconOnly)
+                }.font(.caption)
+            }
+            if !item.text.isEmpty {
+                if user { Text(verbatim: item.text).textSelection(.enabled) }
+                else { ChatMarkdown(source: item.text) { gallery = true } }
+            }
+            ForEach(files) { file in ChatPicture(stream: stream, scope: target.id, file: file, sent: user) }
+            if item.images > files.count { Label("Images · \(item.images)", systemImage: "photo").font(.caption) }
+        }
+        .padding(user ? 12 : 0)
+        .background(user ? Color.accentColor.opacity(0.11) : Color.clear, in: RoundedRectangle(cornerRadius: 18))
+        .frame(maxWidth: .infinity, alignment: user ? .trailing : .leading)
     }
 
     private func approval(_ request: ChatSnapshot.Approval) -> some View {
@@ -180,20 +296,77 @@ struct NativeChatView: View {
         }.padding().background(.thinMaterial, in: RoundedRectangle(cornerRadius: 18))
     }
 
+    private var attachments: some View {
+        ScrollView(.horizontal) {
+            HStack(spacing: 10) {
+                ForEach(images) { item in
+                    HStack {
+                        if let data = item.image, let image = UIImage(data: data) {
+                            Image(uiImage: image).resizable().scaledToFit().frame(width: 76, height: 60)
+                        } else {
+                            VStack(alignment: .leading) {
+                                Text(item.name).lineLimit(1)
+                                Text("Sent as text").font(.caption2).foregroundStyle(.secondary)
+                            }.frame(maxWidth: 140)
+                        }
+                        Button("Remove", systemImage: "xmark.circle.fill") { images.removeAll { $0.id == item.id } }
+                            .labelStyle(.iconOnly)
+                    }.padding(6).background(.thinMaterial, in: .rect(cornerRadius: 12))
+                }
+            }
+        }
+    }
+
+    private var insert: some View {
+        Menu {
+            Button("Photo library", systemImage: "photo") { choosingPhoto = true }
+            Button("Files", systemImage: "folder") { choosingFile = true }
+            Button("Paste image", systemImage: "doc.on.clipboard") {
+                guard let data = UIPasteboard.general.image?.pngData() else { issue = "Copy an image first."; return }
+                attach { try ChatAttachment.picture(data) }
+            }
+        } label: { Image(systemName: "plus").frame(width: 34, height: 34).background(.thinMaterial, in: Circle()) }
+        .accessibilityLabel("Add attachment").disabled(busy || reading || images.count >= 4)
+    }
+
+    private var accessRow: some View {
+        HStack {
+            Menu {
+                Button("Keep current permissions") { access = nil }
+                Button("Read only") { access = "readOnly" }
+                Button("Workspace write · On request") { access = "workspaceWrite" }
+            } label: {
+                Label((access == nil ? "" : "Next message · ") + permission, systemImage: "checkmark.shield")
+            }.disabled(!enabled || view?.accessPicker != true || view?.active != nil)
+            Spacer()
+            if let tokens = view?.tokens, let limit = view?.contextWindow, limit > 0 {
+                Text("Context \(Int(100 * Double(tokens) / Double(limit)))%").foregroundStyle(.secondary)
+            }
+        }.font(.caption).padding(.horizontal, 4)
+    }
+
     private var composer: some View {
         VStack(spacing: 8) {
+            if let issue {
+                Button { self.issue = nil } label: { Text(issue).font(.footnote).foregroundStyle(.red) }
+            }
+            if reading { ProgressView() }
+            if busy && progress > 0 { ProgressView(value: progress) }
+            if !images.isEmpty { attachments.disabled(busy) }
+            if input.utf16.count > 65536 { Text("Message and files are too long").font(.footnote).foregroundStyle(.red) }
             TextField(view?.active == nil ? "Ask Codex…" : "Add instructions…", text: $draft, axis: .vertical)
                 .lineLimit(1...6).padding(.horizontal, 6)
             HStack {
-                Menu(model?.name ?? "Codex default") {
+                insert
+                Menu(currentModel?.name ?? view?.model ?? "Codex default") {
                     Button("Codex default") { model = nil; effort = nil }
                     ForEach(models) { option in
                         Button(option.name) { model = option; effort = option.defaultEffort }
                     }
                 }.disabled(models.isEmpty || view?.active != nil).lineLimit(1)
-                if let model, !model.efforts.isEmpty, view?.active == nil {
-                    Menu(effort ?? "Reasoning") {
-                        ForEach(model.efforts, id: \.self) { value in Button(value) { effort = value } }
+                if let model = currentModel, !model.efforts.isEmpty, view?.active == nil {
+                    Menu(effort ?? view?.effort ?? "Reasoning") {
+                        ForEach(model.efforts, id: \.self) { value in Button(value) { self.model = model; effort = value } }
                     }
                 }
                 Spacer()
@@ -203,38 +376,49 @@ struct NativeChatView: View {
                         .disabled(!enabled).labelStyle(.iconOnly)
                 }
                 Button(view?.active == nil ? "Send" : "Steer", systemImage: "arrow.up") {
-                    var fields = ["text": draft, "op": "send"]
+                    var fields = ["text": input, "op": "send"]
                     if let turn = view?.active {
                         fields["op"] = "steer"
                         fields["turn"] = turn
                     } else {
                         fields["model"] = model?.id
                         fields["effort"] = effort
+                        fields["access"] = access
                     }
-                    act(fields)
+                    act(fields, attachments: images)
                 }
                 .labelStyle(.iconOnly).buttonStyle(.borderedProminent).buttonBorderShape(.circle)
                 .disabled(!enabled || (view?.active == nil && view?.status != "IDLE") ||
-                          draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || draft.utf16.count > 65536)
+                          reading || (images.isEmpty && draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty) ||
+                          input.utf16.count > 65536)
             }.font(.subheadline)
-        }.padding(12).background(.thinMaterial, in: RoundedRectangle(cornerRadius: 22)).padding(12)
+            accessRow
+        }.padding(12).background(Color(uiColor: .secondarySystemGroupedBackground), in: .rect(cornerRadius: 22))
+            .overlay(RoundedRectangle(cornerRadius: 22).stroke(Color.secondary.opacity(0.2)))
+            .shadow(color: .black.opacity(0.07), radius: 8, y: 3).padding(12)
     }
 
-    private func act(_ fields: [String: String]) {
+    private func act(_ fields: [String: String], attachments: [ChatAttachment] = []) {
         guard enabled else { return }
+        let original = draft
         busy = true
         Task {
-            defer { busy = false }
+            defer { busy = false; progress = 0 }
             do {
-                let bytes = try JSONEncoder().encode(fields)
+                var values: [String: Any] = fields
+                let photos = attachments.compactMap { $0.image?.base64EncodedString() }
+                if !photos.isEmpty { values["images"] = photos }
+                let bytes = try JSONSerialization.data(withJSONObject: values, options: [.withoutEscapingSlashes])
                 if bytes.count <= 960 {
                     guard try await stream.results(target.id, String(decoding: bytes, as: UTF8.self)) == "ok"
                     else { throw StartError.invalid }
                 } else {
                     let id = UUID().uuidString.lowercased()
                     let encoded = bytes.base64EncodedData()
-                    for offset in stride(from: 0, to: encoded.count, by: 880) {
-                        let end = min(offset + 880, encoded.count)
+                    let size = view?.imageInput == true ? 240000 : 880
+                    for offset in stride(from: 0, to: encoded.count, by: size) {
+                        progress = Double(offset) / Double(encoded.count)
+                        let end = min(offset + size, encoded.count)
                         let last = end == encoded.count
                         let part = String(decoding: encoded[offset..<end], as: UTF8.self)
                         let query = (last ? "last " : "part ") + "\(id) \(offset) " + part
@@ -242,7 +426,11 @@ struct NativeChatView: View {
                         else { throw StartError.invalid }
                     }
                 }
-                if fields["text"] == draft { draft = "" }
+                if fields["text"] != nil {
+                    if original == draft { draft = "" }
+                    images.removeAll()
+                    if fields["op"] == "send" { access = nil }
+                }
                 if fields["op"] == "close" { leave(.chats) }
             } catch {
                 failure = "Could not confirm the action. Check the chat before retrying."

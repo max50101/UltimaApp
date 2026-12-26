@@ -196,6 +196,21 @@ class CodexChatsTest {
     }
 
     @Test
+    fun historyCursorIsIssuedByTheServerAndNeverAcceptsUserSuppliedCodexCursors() = fixture { work, projects, project ->
+        mock(work, "liveIdle")
+        val chat = projects.openNativeChat(project, id)
+        suspend fun request(query: String) = projects.exchange(chat.key, "viewer", query) { true }
+        val state = Json.parseToJsonElement(request("state")).jsonObject
+        val cursor = assertNotNull(state.string("history"))
+        assertTrue(ProjectRequest.uuid.matches(cursor))
+        assertFails { request("history older") }
+        val older = Json.parseToJsonElement(request("history $cursor")).jsonObject
+        assertEquals(false, older.getValue("earlier").jsonPrimitive.boolean)
+        assertTrue(older.getValue("messages").jsonArray.isEmpty())
+        chat.close()
+    }
+
+    @Test
     fun liveSessionHasOneOwnerAndClosesWithWorkspace() = fixture { work, projects, project ->
         mock(work, "liveIdle")
         withTimeout(5000) {
@@ -242,6 +257,40 @@ class CodexChatsTest {
             os.execve(binary, [binary] + sys.argv[1:], dict(HOME=str(root), CODEX_HOME=str(root/'profile'),
                       PATH=${JsonPrimitive(System.getenv("PATH"))}))
         """)
+    }
+
+    @Test
+    fun isolatedCodexForwardsAnImageToTheLocalProvider() {
+        org.junit.Assume.assumeTrue(java.lang.Boolean.getBoolean("ultima.codexCheck"))
+        fixture { work, projects, project ->
+            val provider = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
+            val received = CompletableDeferred<Boolean>()
+            val file = work.resolve("shot.png")
+            val image = java.awt.image.BufferedImage(64, 32, java.awt.image.BufferedImage.TYPE_INT_RGB)
+            javax.imageio.ImageIO.write(image, "png", file.toFile())
+            val png = java.util.Base64.getEncoder().encodeToString(ChatImages.fromFile(file))
+            provider.createContext("/v1/responses") { exchange ->
+                val request = exchange.requestBody.use { it.readBytes().decodeToString() }
+                received.complete("input_image" in request && "data:image/png;base64,$png" in request)
+                val data = listOf(
+                    """{"type":"response.created","response":{"id":"r"}}""",
+                    """{"type":"response.completed","response":{"id":"r","status":"completed"}}""",
+                ).joinToString("") { "data: $it\n\n" }.toByteArray()
+                exchange.responseHeaders.add("Content-Type", "text/event-stream")
+                exchange.sendResponseHeaders(200, data.size.toLong())
+                exchange.responseBody.use { it.write(data) }
+            }
+            provider.start()
+            try {
+                isolatedCli(work, provider.address.port)
+                withTimeout(15000) {
+                    val chat = projects.openNativeChat(project)
+                    chat.send("", images = listOf(png))
+                    assertTrue(received.await(), "Expected an image in the Codex provider request")
+                    chat.close()
+                }
+            } finally { provider.stop(0) }
+        }
     }
 
     /** Exercise Codex's own approval protocol. The local model fixture only asks for pwd.

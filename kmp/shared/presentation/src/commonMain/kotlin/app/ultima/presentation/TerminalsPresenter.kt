@@ -2,6 +2,7 @@ package app.ultima.presentation
 
 import app.ultima.domain.ComputerCommand
 import app.ultima.domain.ComputerReport
+import app.ultima.domain.ProjectChatActivity
 import app.ultima.domain.ProjectRequest
 import app.ultima.domain.ProjectRow
 import app.ultima.domain.ProjectOp
@@ -176,12 +177,18 @@ data class TerminalsState(
     val connectionWarning: String? = null,
     val disconnectNotice: String? = null,
     val projectsOpen: Boolean = false,
+    val projectSource: String? = null,
+    val projectActivity: List<ProjectChatActivity> = emptyList(),
+    val seenReplies: Map<Pair<String?, String>, String> = emptyMap(),
     val nativeChat: NativeChatTarget? = null,
+    val chatResultsScope: String? = null,
     val projectResults: Pair<String?, String>? = null,
+    val projectResultsFor: String? = null,
     val projectSessions: Map<Pair<String?, String>, ProjectPage> = emptyMap(),
     val gitLinks: Map<Pair<String?, String>, ProjectLink> = emptyMap(),
     val gitReports: Map<Pair<String?, String>, ProjectGitReport> = emptyMap(),
     val projects: Map<String?, ProjectPage> = emptyMap(),
+    val chatPins: Set<Pair<String?, String>> = emptySet(),
     val projectPins: Set<Pair<String?, String>> = emptySet(),
     // Imported folders can appear at the top before their catalog page has been read.
     val projectOffsets: Map<String?, Int> = emptyMap(),
@@ -197,10 +204,15 @@ data class TerminalsState(
 sealed interface TerminalsIntent {
     data object DisconnectAll : TerminalsIntent
     data object CloseProjects : TerminalsIntent
+    data class PinChat(val device: String?, val project: String, val thread: String, val pinned: Boolean) : TerminalsIntent
     data class PinProject(val device: String?, val id: String, val pinned: Boolean) : TerminalsIntent
+    data class SawReply(val target: NativeChatTarget, val reply: String) : TerminalsIntent
     data object CloseChat : TerminalsIntent
     data object CloseResults : TerminalsIntent
-    class Project(val device: String?, val request: ProjectRequest, val password: String = "") : TerminalsIntent
+    class Project(
+        val device: String?, val request: ProjectRequest, val password: String = "",
+        val resultsForChat: NativeChatTarget? = null,
+    ) : TerminalsIntent
     data class FileAccess(val folder: TerminalFolder) : TerminalsIntent
     data class TerminalAppAccess(val app: DesktopApp, val access: AppAccess) : TerminalsIntent
     data object ShareWindow : TerminalsIntent
@@ -341,12 +353,49 @@ class TerminalsPresenter(
     }
 
     private suspend fun runSession() = coroutineScope {
+        launch {
+            // One bounded snapshot for the catalog. Never poll individual chats, which would
+            // keep their processes alive and count this device as a viewer.
+            state.map { snapshot ->
+                val source = snapshot.projectSource
+                val ready = source == null || snapshot.sharing.starters.any { it.deviceId == source && !it.needsPassword }
+                (snapshot.projectsOpen && ready && source in snapshot.projects) to source
+            }.distinctUntilChanged().collectLatest { (watch, source) ->
+                if (!watch) {
+                    mutable.update { it.copy(projectActivity = emptyList()) }
+                    return@collectLatest
+                }
+                while (isActive) {
+                    val rows = try {
+                        if (source == null) host.projectActivity()
+                        else {
+                            val channel = checkNotNull(sharing)
+                            val data = try { channel.results(source, ProjectChatActivity.SCOPE, "overview") }
+                            catch (_: SyncFailure) { channel.results(source, ProjectChatActivity.SCOPE, "activity") }
+                            ProjectChatActivity.decode(data)
+                        }
+                    } catch (e: CancellationException) { throw e }
+                    catch (_: Exception) { null }
+                    ensureActive()
+                    mutable.update {
+                        if (it.projectSource != source || !it.projectsOpen) it
+                        else it.copy(projectActivity = rows.orEmpty())
+                    }
+                    delay(when {
+                        rows == null -> 15000L
+                        source == null -> 900L
+                        else -> 4000L
+                    })
+                }
+            }
+        }
         settings?.let { stored ->
             preferencesGate.withLock {
                 val loaded = stored.load().withStartPrerequisites()
                 applyPreferences(loaded, restore = true)
                 val pins = stored.loadProjectPins()
-                mutable.update { it.copy(projectPins = pins) }
+                val chats = stored.loadChatPins()
+                mutable.update { it.copy(projectPins = pins, chatPins = chats) }
             }
         }
         connections?.let { log ->
@@ -842,6 +891,11 @@ class TerminalsPresenter(
         val device = intent.device
         if (!request.valid()) throw SyncFailure("Check the project name or folder.")
         val key = device to request.id
+        val chat = intent.resultsForChat
+        if (chat != null) {
+            require(request.op == ProjectOp.RESULTS && device == chat.device && request.id == chat.project)
+            if (mutable.value.nativeChat != chat) return
+        }
         if (request.op.git) mutable.update {
             val invalidate = request.op in setOf(ProjectOp.GIT_SYNC, ProjectOp.GIT_COMMIT, ProjectOp.GIT_SWITCH,
                 ProjectOp.GIT_CREATE, ProjectOp.GIT_PULL)
@@ -861,13 +915,13 @@ class TerminalsPresenter(
                     val opened = checkNotNull(relay).startProject(device, intent.password, request)
                     mutable.update {
                         it.rememberRemoteProject(device, request.id, listOf(opened.id)).copy(
-                            viewing = opened, pane = it.pane.copy(tiled = false), projectsOpen = false, nativeChat = null,
+                            viewing = opened, pane = it.pane.copy(tiled = false), projectsOpen = false, nativeChat = null, chatResultsScope = null,
                             chats = emptyMap(), gitReports = emptyMap(), projectSessions = emptyMap())
                     }
                 } else {
                     val opened = host.startProject(request)
                     mutable.update { it.copy(selected = opened.id, viewing = null, pane = it.pane.copy(tiled = false),
-                        projectsOpen = false, nativeChat = null, chats = emptyMap(), gitReports = emptyMap(), projectSessions = emptyMap()) }
+                        projectsOpen = false, nativeChat = null, chatResultsScope = null, chats = emptyMap(), gitReports = emptyMap(), projectSessions = emptyMap()) }
                     if (!opened.reused) shareNew(opened.id)
                 }
                 return
@@ -882,6 +936,7 @@ class TerminalsPresenter(
                     val rows = if (saved.rows.any { it.id == row.name }) saved.rows else
                         listOf(app.ultima.domain.ProjectRow(row.name, "New chat", "")) + saved.rows
                     state.copy(nativeChat = NativeChatTarget(device, request.id, "C:" + row.id, row.name),
+                        chatResultsScope = null, projectResults = null, projectResultsFor = null,
                         chats = state.chats + (key to saved.copy(rows = rows)))
                 }
                 return
@@ -889,7 +944,14 @@ class TerminalsPresenter(
             if (request.op == ProjectOp.RESULTS) {
                 val token = if (device == null) request.id
                     else checkNotNull(relay).projects(device, intent.password, request).rows.single().id
-                mutable.update { it.copy(projectResults = device to "P:$token") }
+                require(ProjectRequest.uuid.matches(token))
+                mutable.update {
+                    when {
+                        chat == null -> it.copy(projectResults = device to "P:$token", projectResultsFor = request.id)
+                        it.nativeChat == chat -> it.copy(chatResultsScope = "P:$token")
+                        else -> it
+                    }
+                }
                 return
             }
             if (request.op == ProjectOp.OVERVIEW) {
@@ -929,6 +991,8 @@ class TerminalsPresenter(
                 } else if (request.op == ProjectOp.CHATS) {
                     state.copy(chats = state.chats + (key to merged(state.chats[key])))
                 } else state.copy(
+                    projectSource = device,
+                    projectActivity = if (state.projectSource == device) state.projectActivity else emptyList(),
                     projects = state.projects + (device to merged(state.projects[device])),
                     projectOffsets = when {
                         request.op != ProjectOp.LIST -> state.projectOffsets
@@ -954,6 +1018,25 @@ class TerminalsPresenter(
 
     suspend fun handle(intent: TerminalsIntent) {
         when (intent) {
+            is TerminalsIntent.PinChat -> {
+                preferencesGate.withLock {
+                    val state = mutable.value
+                    val rows = state.chats[intent.device to intent.project]?.rows.orEmpty()
+                    if (rows.none { it.id == intent.thread }) return
+                    val key = intent.device to intent.thread
+                    val pins = if (intent.pinned) state.chatPins + key else state.chatPins - key
+                    val error = "Couldn’t save pinned chats. Try again."
+                    try {
+                        settings?.saveChatPins(pins)
+                        mutable.update { it.copy(chatPins = pins, error = it.error?.takeUnless { e -> e == error }) }
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (_: Exception) {
+                        mutable.update { it.copy(error = error) }
+                    }
+                }
+                return
+            }
             is TerminalsIntent.PinProject -> {
                 preferencesGate.withLock {
                     val state = mutable.value
@@ -971,8 +1054,16 @@ class TerminalsPresenter(
                 }
                 return
             }
-            TerminalsIntent.CloseChat -> return mutable.update { it.copy(nativeChat = null) }
-            TerminalsIntent.CloseResults -> return mutable.update { it.copy(projectResults = null) }
+            is TerminalsIntent.SawReply -> return mutable.update { snapshot ->
+                if (intent.target != snapshot.nativeChat || !ProjectRequest.uuid.matches(intent.reply)) snapshot
+                else {
+                    val key = intent.target.device to intent.target.thread
+                    val seen = (snapshot.seenReplies - key) + (key to intent.reply)
+                    snapshot.copy(seenReplies = if (seen.size > 256) seen - seen.keys.first() else seen)
+                }
+            }
+            TerminalsIntent.CloseChat -> return mutable.update { it.copy(nativeChat = null, chatResultsScope = null) }
+            TerminalsIntent.CloseResults -> return mutable.update { it.copy(projectResults = null, projectResultsFor = null) }
             is TerminalsIntent.AllowEmulatorStarts -> {
                 paneGate.withLock {
                     val enabled = intent.enabled && mutable.value.pane.offer && sharing != null
@@ -1215,7 +1306,7 @@ class TerminalsPresenter(
             mutable.update { it.copy(busy = true, error = null, projectsOpen = it.projectsOpen || intent is TerminalsIntent.Project) }
             try {
                 when (intent) {
-                    TerminalsIntent.CloseProjects -> mutable.update { it.copy(projectsOpen = false, nativeChat = null, projectResults = null, chats = emptyMap(), gitReports = emptyMap(), projectSessions = emptyMap()) }
+                    TerminalsIntent.CloseProjects -> mutable.update { it.copy(projectsOpen = false, nativeChat = null, chatResultsScope = null, projectResults = null, projectResultsFor = null, chats = emptyMap(), gitReports = emptyMap(), projectSessions = emptyMap()) }
                     is TerminalsIntent.Project -> project(intent)
                     TerminalsIntent.DisconnectAll -> disconnectAll()
                     is TerminalsIntent.Computer -> {

@@ -73,6 +73,7 @@ struct LiveTerminals: View {
     @State private var starter: TerminalStartGrant?
     @State private var showStart = false
     @State private var selectedProject: ProjectItem?
+    @State private var pulses: [ProjectPulse] = []
     @State private var projectPage: ProjectResults = .init()
     @State private var chatPage: ProjectResults = .init()
     @State private var gitReports: [String: ProjectGitReport] = [:]
@@ -190,7 +191,7 @@ struct LiveTerminals: View {
                 } else if let sources, selected == nil {
                     if projects, let computer {
                         ProjectsPanel(host: computer, selected: $selectedProject, grant: starter,
-                                      projects: projectPage, chats: chatPage,
+                                      projects: projectPage, pulses: pulses, chats: chatPage,
                                       gitReports: gitReports, sources: sources,
                                       busy: startTask != nil, message: startMessage) { query, secret in
                             guard let starter else { return }
@@ -283,7 +284,27 @@ struct LiveTerminals: View {
                 }
             }
             .onChange(of: inputEpoch) { if gallery?.id.hasPrefix("S:") == true { gallery = nil } }
+            .task(id: ResultPoll(session: starter?.id.wireID, epoch: attempt,
+                                 paused: !projects || !projectPage.loaded || nativeChat != nil || gallery != nil ||
+                                    phase != .active || selected != nil)) {
+                guard projects, projectPage.loaded, let stream, starter != nil, nativeChat == nil,
+                      gallery == nil, phase == .active, selected == nil else { return }
+                let scope = "A:" + ProjectQuery.root
+                while !Task.isCancelled {
+                    do {
+                        let data = try await stream.results(scope, "overview")
+                        try Task.checkCancellation()
+                        pulses = try ProjectPulse.decode(data)
+                    } catch {
+                        guard !Task.isCancelled else { return }
+                        pulses = []
+                        do { try await Task.sleep(for: .seconds(10)) } catch { return }
+                    }
+                    do { try await Task.sleep(for: .seconds(4)) } catch { return }
+                }
+            }
             .onChange(of: starter?.id) {
+                pulses = []
                 nativeChat = nil
                 if gallery?.id.hasPrefix("P:") == true { gallery = nil }
             }
@@ -592,7 +613,8 @@ struct LiveTerminals: View {
                         guard token.id != ProjectQuery.root, token.title != ProjectQuery.root,
                               UUID(uuidString: token.title)?.wireID == token.title,
                               query.argument.isEmpty || query.argument == token.title else { throw StartError.invalid }
-                        let title = chatPage.rows.first { $0.id == token.title }?.title ?? "New chat"
+                        let title = chatPage.rows.first { $0.id == token.title }?.title
+                            ?? projectPage.rows.first { $0.id == query.id }?.title ?? "New chat"
                         nativeChat = NativeChatTarget(id: "C:" + token.id, project: query.id,
                                                       host: computer.name, title: title)
                     } else if query.op == .results {

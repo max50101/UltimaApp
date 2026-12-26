@@ -29,6 +29,7 @@ actor TerminalStream {
     private var pending: (id: String, emulator: Bool, replies: AsyncThrowingStream<RelayFrame, Error>.Continuation)?
     private var savedDevices: [String] = []
     private var activityScopes: Set<String> = []
+    private var fragment: ChatFragmentReply?
     private var resultHost: (Enrollment, PeerKeys)?
     private var resultPending: (id: String, replies: AsyncThrowingStream<RelayFrame, Error>.Continuation)?
 
@@ -47,6 +48,9 @@ actor TerminalStream {
         let grant = starter?.grant.id
         func authorized() -> Bool {
             guard resultHost != nil else { return false }
+            if scope == "A:" + ProjectQuery.root, query == "overview" || query == "activity" {
+                return channel == nil && grant != nil && starter?.grant.id == grant
+            }
             if query == "activity", channel == nil { return activityScopes.contains(scope) }
             if scope.hasPrefix("F:") { return channel == nil }
             if scope.hasPrefix("P:") || scope.hasPrefix("C:") { return channel == nil && grant != nil && starter?.grant.id == grant }
@@ -54,9 +58,17 @@ actor TerminalStream {
             return scope == "S:" + channel.source.streamID
         }
         guard authorized() else { throw StartError.denied }
+        var request = query
+        if let grant, scope.hasPrefix("C:"), query.utf8.count > 960, query.hasPrefix("part ") || query.hasPrefix("last ") {
+            let ticket = UUID().wireID
+            fragment = try ChatFragmentReply(host: account.identity.deviceId.wireID, viewer: peer.deviceId.wireID,
+                                             ticket: ticket, part: query, grant: grant)
+            request = "fragment " + ticket
+        }
+        defer { fragment = nil }
         var operation = try StartExchange(action: .terminal, account: account.identity.accountId,
             own: account.publicKeys(), peer: peer, signer: .init(rawRepresentation: account.signing),
-            fileRequest: scope + " " + query)
+            fileRequest: scope + " " + request)
         let (responses, replies) = AsyncThrowingStream<RelayFrame, Error>.makeStream(bufferingPolicy: .bufferingOldest(2))
         resultPending = (operation.id, replies)
         let timeout = Task {
@@ -396,7 +408,14 @@ actor TerminalStream {
             case "failure" where frame.code == "files_unavailable":
                 resultPending?.replies.finish(throwing: StartError.unavailable)
             case "start_exchange" where frame.kind?.hasPrefix("files_") == true:
-                if let resultPending, resultPending.id == frame.requestId { resultPending.replies.yield(frame) }
+                if var upload = fragment, starter?.grant.id == upload.grant, channel == nil,
+                   frame.kind == "files_offer" || frame.kind == "files_request" {
+                    if let response = try? upload.receive(frame, account: account.identity.accountId,
+                        own: account.publicKeys(), peer: peer, signer: .init(rawRepresentation: account.signing)) {
+                        fragment = frame.kind == "files_request" ? nil : upload
+                        try await send(response)
+                    }
+                } else if let resultPending, resultPending.id == frame.requestId { resultPending.replies.yield(frame) }
             case "start_exchange":
                 if let pending, (frame.emulator ?? false) == pending.emulator, frame.requestId == pending.id {
                     pending.replies.yield(frame)

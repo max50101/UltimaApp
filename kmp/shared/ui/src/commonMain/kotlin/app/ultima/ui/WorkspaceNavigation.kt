@@ -14,6 +14,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
@@ -30,6 +31,50 @@ private val primaryDestinations =
         WorkspaceDestination.TERMINALS,
         WorkspaceDestination.REMINDERS,
     )
+
+@Composable
+internal fun ProjectRail(
+    hidden: Set<WorkspaceDestination>, navigate: (ActivityIntent) -> Unit, files: (() -> Unit)?, expand: () -> Unit,
+) {
+    val colors = MaterialTheme.colorScheme
+    Column(Modifier.width(68.dp).fillMaxHeight().background(colors.surface)
+        .padding(vertical = 14.dp), horizontalAlignment = Alignment.CenterHorizontally) {
+        IconButton(expand, Modifier.semantics { contentDescription = "Show workspace sidebar" }) {
+            Box(Modifier.size(36.dp).background(Color(0xFF5276ED), RoundedCornerShape(11.dp)), Alignment.Center) {
+                Text("u", color = Color.White, style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.Bold)
+            }
+        }
+        Spacer(Modifier.height(18.dp))
+        Column(Modifier.weight(1f).verticalScroll(rememberScrollState()),
+            horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(4.dp)) {
+            for (dest in primaryDestinations.filterNot { it in hidden }) {
+                if (dest == WorkspaceDestination.INBOX && files != null) {
+                    IconButton(files, Modifier.testTag("navigation-FILES").semantics { contentDescription = "Files" }) {
+                        FolderMark(Modifier.size(21.dp), small = true)
+                    }
+                }
+                if (dest == WorkspaceDestination.TERMINALS) {
+                    IconButton(expand, Modifier.testTag("navigation-PROJECTS").semantics {
+                        contentDescription = "Projects"; selected = true
+                    }, colors = IconButtonDefaults.iconButtonColors(containerColor = colors.primary.copy(alpha = .11f))) {
+                        ProjectMark(colors.primary)
+                    }
+                }
+                IconButton({ navigate(ActivityIntent.Navigate(dest)) },
+                    Modifier.testTag("navigation-" + dest.name).semantics { contentDescription = dest.label() }) {
+                    WorkspaceIcon(dest, colors.onSurfaceVariant, Modifier.size(21.dp))
+                }
+            }
+        }
+        for (dest in listOf(WorkspaceDestination.SERVER, WorkspaceDestination.SETTINGS).filterNot { it in hidden }) {
+            IconButton({ navigate(ActivityIntent.Navigate(dest)) },
+                Modifier.testTag("navigation-" + dest.name).semantics { contentDescription = dest.label() }) {
+                WorkspaceIcon(dest, colors.onSurfaceVariant, Modifier.size(21.dp))
+            }
+        }
+    }
+    VerticalDivider()
+}
 
 @Composable
 internal fun WorkspaceSidebar(

@@ -208,17 +208,51 @@ class DesktopTerminalSharing(
     // A native chat capability is bound to the authenticated device, policy, and one live chat.
     // It never authorizes project galleries, terminal input or a different chat.
     private val chatGrants = mutableMapOf<String, MutableMap<String, HistoryGrant>>()
+    // A successful catalog request allows only status for the projects returned to this viewer.
+    private val activityGrants = mutableMapOf<String, MutableMap<String, HistoryGrant>>()
     private val historyGrants = mutableMapOf<String, MutableMap<String, HistoryGrant>>()
+
+    // The encrypted request has room for 1 KiB, its reply for 260 KiB. For a large
+    // chat fragment let only the selected host pull it during this exact exchange.
+    private class ChatFragment(val channel: SecureStarts, val peer: String, val ticket: String, val value: String)
+    @Volatile private var fragment: ChatFragment? = null
 
     override suspend fun results(source: String, scope: String, query: String): String = resultGate.withLock {
         val channel = gate.withLock { resultChannel } ?: throw SyncFailure("Connect to a server with Results support.")
-        channel.request(source, "$scope $query")
+        if (scope.startsWith("C:") && query.length > 960 && query.substringBefore(' ') in setOf("part", "last")) {
+            require(query.length <= 241_000 && query.all { it.code in 32..126 })
+            val ticket = java.util.UUID.randomUUID().toString()
+            fragment = ChatFragment(channel, source, ticket, query)
+            try {
+                channel.request(source, "$scope fragment $ticket")
+            } finally { fragment = null }
+        } else channel.request(source, "$scope $query")
     }
 
     private suspend fun resultReply(viewer: String, command: String, identity: StreamIdentity): String {
+        if (command.startsWith("chat-fragment ")) return gate.withLock {
+            val item = fragment ?: return@withLock "denied"
+            if (streamIdentity !== identity || !identity.active() || resultChannel !== item.channel ||
+                viewer != item.peer || devices.none { it.id == viewer && !it.revoked } ||
+                command != "chat-fragment " + item.ticket) return@withLock "denied"
+            fragment = null
+            "ok/" + item.value
+        }
         val scope = command.substringBefore(' ')
         val project = scope.startsWith("P:")
         val id = scope.drop(2)
+        if (scope == ProjectChatActivity.SCOPE && command.substringAfter(' ') in listOf("activity", "overview")) return gate.withLock {
+            if (streamIdentity !== identity || !identity.active() || viewer !in identity.peers ||
+                devices.none { it.id == viewer && !it.revoked }) return@withLock "denied"
+            val grants = activityGrants[viewer] ?: return@withLock "denied"
+            grants.values.removeAll { !it.active() }
+            if (grants.isEmpty()) return@withLock "denied"
+            val rows = host.projectActivity().filter { it.project in grants }
+            "ok/" + rows.joinToString("\n") {
+                if (command.endsWith(" activity") && it.phase == ChatPhase.FAILED)
+                    it.copy(phase = ChatPhase.OPEN).encode() else it.encode()
+            }
+        }
         if (scope.startsWith("C:") && ProjectRequest.uuid.matches(id)) {
             suspend fun granted() = gate.withLock {
                 if (streamIdentity !== identity || !identity.active() || viewer !in identity.peers ||
@@ -227,7 +261,20 @@ class DesktopTerminalSharing(
             }
             val access = granted() ?: return "denied"
             return try {
-                val value = host.codex(access.project, id, command.substringAfter(' ')) { granted() === access }
+                val query = command.substringAfter(' ')
+                val payload = if (query.startsWith("fragment ")) {
+                    val ticket = query.substringAfter(' ')
+                    // Never wait on two simultaneous uploads in opposite directions.
+                    if (!ProjectRequest.uuid.matches(ticket) || !resultGate.tryLock()) return "unavailable"
+                    try {
+                        val channel = gate.withLock { resultChannel.takeIf { streamIdentity === identity } } ?: return "denied"
+                        val chunk = channel.request(viewer, "chat-fragment $ticket")
+                        require(chunk.length <= 241_000 && chunk.substringBefore(' ') in setOf("part", "last"))
+                        chunk
+                    } finally { resultGate.unlock() }
+                } else query
+                if (granted() !== access) return "denied"
+                val value = host.codex(access.project, id, payload) { granted() === access }
                 if (granted() === access) "ok/$value" else "denied"
             } catch (e: CancellationException) { throw e } catch (_: Exception) { "unavailable" }
         }
@@ -371,6 +418,7 @@ class DesktopTerminalSharing(
                     starts?.reset()
                     historyGrants.clear()
                     chatGrants.clear()
+                    activityGrants.clear()
                     outbound?.control(StartOffer(access.enabled, access.enabled && access.passwordRequired))
                     announce()
                 }
@@ -620,6 +668,19 @@ class DesktopTerminalSharing(
                                     val page = host.projects(project, remote = true) { permitted() }
                                     page.copy(rows = page.rows.filter { visible(it.id) })
                                 }
+                                ProjectOp.LIST, ProjectOp.IMPORT, ProjectOp.CREATE -> {
+                                    val page = host.projects(project, remote = true) { permitted() }
+                                    if (!permitted()) return@receiveTerminal "not_allowed"
+                                    gate.withLock {
+                                        val grants = activityGrants.getOrPut(viewer) { mutableMapOf() }
+                                        if (project.op == ProjectOp.LIST && project.offset == 0) grants.clear()
+                                        grants.values.removeAll { !it.active() }
+                                        for (row in page.rows) {
+                                            grants[row.id] = HistoryGrant(row.id, null, policy, System.nanoTime())
+                                        }
+                                    }
+                                    page
+                                }
                                 else -> host.projects(project, remote = true) { permitted() }
                             }
                             if (permitted()) "page/" + result.encode() else "not_allowed"
@@ -730,6 +791,7 @@ class DesktopTerminalSharing(
                 folders.entries.removeAll { it.value.viewer !in active }
                 historyGrants.keys.retainAll(active.toSet())
                 chatGrants.keys.retainAll(active.toSet())
+                activityGrants.keys.retainAll(active.toSet())
                 forgetPasswordsIf { id, _ -> id !in active }
                 val running = host.sessions.value.associateBy { it.id }
                 if (active.isNotEmpty()) shares.entries.toList().forEach { (id, share) ->
@@ -1301,6 +1363,7 @@ class DesktopTerminalSharing(
                     resultChannel = null
                     historyGrants.clear()
                     chatGrants.clear()
+                    activityGrants.clear()
                     folders.clear()
                     results?.interrupted()
                     fileRequests.close()

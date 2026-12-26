@@ -91,6 +91,8 @@ class PtyTerminalHost(
         checkNotNull(projects).results.browse(folder, query)
     }
 
+    override fun projectActivity() = projects?.activity().orEmpty()
+
     override suspend fun activity(id: String) = withContext(Dispatchers.IO) {
         val session = synchronized(lock) { checkNotNull(open[id]) }
         session.activity(checkNotNull(projects).results)

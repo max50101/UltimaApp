@@ -295,10 +295,24 @@ internal fun DesktopApplication(controller: DesktopController, exit: () -> Unit)
                             androidx.compose.runtime.CompositionLocalProvider(
                                 app.ultima.ui.LocalInboxImage provides { previewFile = it },
                                 app.ultima.ui.LocalResults provides resultButton,
+                                app.ultima.ui.LocalProjectDate provides { value ->
+                                    chatTime(value)?.let { time ->
+                                        chatDay(time.toLocalDate()) to time.format(chatClock)
+                                    }
+                                },
+                                app.ultima.ui.LocalProjectCount provides { project ->
+                                    PublishedFile.parse(session.results(null, "P:$project", "list")).size
+                                },
+                                app.ultima.ui.LocalProjectGallery provides { device, scope, count ->
+                                    key(session, device, scope) {
+                                        ResultsButton({}, null, null, remote = device != null, embedded = true,
+                                            onCount = count) { query -> session.results(device, scope, query) }
+                                    }
+                                },
                                 app.ultima.ui.LocalCodex provides { state, target, send ->
                                     key(session, target) {
-                                        NativeChatScreen(state, target, send, chatDark) { query ->
-                                            session.results(target.device, target.scope, query)
+                                        NativeChatScreen(state, target, send, chatDark) { scope, query ->
+                                            session.results(target.device, scope, query)
                                         }
                                     }
                                 },

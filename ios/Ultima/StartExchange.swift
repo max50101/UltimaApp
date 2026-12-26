@@ -38,6 +38,45 @@ enum CodexPublishing {
     }
 }
 
+struct ProjectPulse: Identifiable, Equatable {
+    enum Phase: String { case APPROVAL, INPUT, WORKING, FAILED, OPEN }
+    let project: String
+    let id: String
+    let phase: Phase
+    let reply: String?
+
+    var section: String {
+        switch phase {
+        case .APPROVAL, .INPUT, .FAILED: return "Needs attention"
+        case .WORKING: return "Working"
+        case .OPEN: return reply == nil ? "Open" : "Completed"
+        }
+    }
+
+    var label: String {
+        switch phase {
+        case .APPROVAL: return "Approval needed"
+        case .INPUT: return "Waiting for input"
+        case .FAILED: return "Turn failed"
+        default: return section
+        }
+    }
+
+    static func decode(_ text: String) throws -> [Self] {
+        let lines = text.split(separator: "\n")
+        guard lines.count <= 6 else { throw StartError.invalid }
+        var seen = Set<String>()
+        return try lines.map { line in
+            let values = line.split(separator: " ").map(String.init)
+            guard values.count == 4, UUID(uuidString: values[0])?.wireID == values[0],
+                  UUID(uuidString: values[1])?.wireID == values[1], seen.insert(values[1]).inserted,
+                  let phase = Phase(rawValue: values[2]),
+                  values[3] == "-" || UUID(uuidString: values[3])?.wireID == values[3] else { throw StartError.invalid }
+            return Self(project: values[0], id: values[1], phase: phase, reply: values[3] == "-" ? nil : values[3])
+        }
+    }
+}
+
 struct TerminalStartGrant: Equatable {
     let id = UUID()
     let account: UUID
@@ -560,5 +599,74 @@ struct StartExchange {
             return [String(value.dropFirst(3))]
         }
         return try action.result(value)
+    }
+}
+
+// A desktop can pull exactly one large chat fragment while its outer exchange
+// is pending. This is the source side of the existing signed Results exchange.
+struct ChatFragmentReply {
+    let host: String
+    let viewer: String
+    let ticket: String
+    let part: String
+    let grant: UUID
+    private var challenge: (id: String, request: RecordReader, response: SymmetricKey)?
+
+    init(host: String, viewer: String, ticket: String, part: String, grant: UUID) throws {
+        guard part.utf8.count <= 241000, part.hasPrefix("part ") || part.hasPrefix("last "),
+              UUID(uuidString: ticket)?.wireID == ticket else { throw StartError.invalid }
+        self.host = host
+        self.viewer = viewer
+        self.ticket = ticket
+        self.part = part
+        self.grant = grant
+    }
+
+    mutating func receive(_ frame: RelayFrame, account: UUID, own: PeerKeys, peer: PeerKeys,
+                          signer: Curve25519.Signing.PrivateKey) throws -> RelayFrame {
+        guard frame.type == "start_exchange", frame.emulator != true,
+              let id = frame.requestId, UUID(uuidString: id)?.wireID == id,
+              own.deviceId.wireID == host, peer.deviceId.wireID == viewer,
+              frame.sourceDeviceId == host, frame.viewerDeviceId == viewer,
+              signer.publicKey.rawRepresentation == own.signingKey,
+              let bytes = frame.data else { throw StartError.invalid }
+        func reply(_ kind: String, _ data: Data) -> RelayFrame {
+            RelayFrame(type: "start_exchange", sourceDeviceId: host, viewerDeviceId: viewer,
+                       emulator: false, requestId: id, kind: kind, data: data)
+        }
+        if frame.kind == "files_offer" {
+            guard challenge == nil, bytes.count == 96 else { throw StartError.invalid }
+            let name = Data("Noise_NN_25519_ChaChaPoly_SHA256".utf8)
+            let prefix = Data("Ultima/4/results/\(account.wireID)/\(host)/\(viewer)/\(id)".utf8)
+            let context = prefix + own.signingKey + own.agreementKey + peer.signingKey + peer.agreementKey
+            func hash(_ data: Data) -> Data { Data(SHA256.hash(data: data)) }
+            let signed = hash(hash(name + context) + bytes.prefix(32))
+            let key = try Curve25519.Signing.PublicKey(rawRepresentation: peer.signingKey)
+            guard key.isValidSignature(bytes.suffix(64), for: Data("Ultima-v4-viewer".utf8) + signed)
+            else { throw StreamError.authentication }
+            let eph = Curve25519.KeyAgreement.PrivateKey()
+            let transcript = hash(hash(signed + bytes.suffix(64)) + eph.publicKey.rawRepresentation)
+            let secret = try eph.sharedSecretFromKeyAgreement(with: .init(rawRepresentation: bytes.prefix(32)))
+            let mixed = secret.hkdfDerivedSymmetricKey(using: SHA256.self, salt: name, sharedInfo: Data(), outputByteCount: 64)
+                .withUnsafeBytes { Data($0) }
+            let signature = try signer.signature(for: Data("Ultima-v4-source".utf8) + transcript)
+            let answer = try ChaChaPoly.seal(signature, using: SymmetricKey(data: mixed.suffix(32)),
+                                            nonce: RecordReader.nonce(0), authenticating: transcript)
+            let keys = HKDF<SHA256>.deriveKey(inputKeyMaterial: SymmetricKey(data: Data()),
+                                              salt: mixed.prefix(32), info: Data(), outputByteCount: 64)
+                .withUnsafeBytes { Data($0) }
+            challenge = (id, RecordReader(key: SymmetricKey(data: keys.prefix(32))), SymmetricKey(data: keys.suffix(32)))
+            return reply("files_answer", eph.publicKey.rawRepresentation + answer.ciphertext + answer.tag)
+        }
+        guard frame.kind == "files_request", bytes.count == 1042, var pending = challenge, pending.id == id
+        else { throw StartError.invalid }
+        challenge = nil
+        let plain = try pending.request.open(bytes, counter: 0, aad: Data("start-request".utf8))
+        let count = Int(plain[0]) * 256 + Int(plain[1])
+        guard count <= 1024, plain.dropFirst(2).prefix(count) == Data(("chat-fragment " + ticket).utf8)
+        else { throw StartError.denied }
+        let box = try ChaChaPoly.seal(Data(("ok/" + part).utf8), using: pending.response,
+                                     nonce: RecordReader.nonce(0), authenticating: Data("start-result".utf8))
+        return reply("files_result", box.ciphertext + box.tag)
     }
 }

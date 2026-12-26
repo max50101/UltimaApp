@@ -103,6 +103,12 @@ internal class CodexAppServer private constructor(private val process: Process) 
             val reply = frames.receive()
             if ("method" in reply) {
                 if (subscribed && ("id" in reply || (reply["method"] as? JsonPrimitive)?.content in displayEvents)) {
+                    // The conversation records its own input after acknowledgement. An
+                    // echoed user item can include several full-size data URLs.
+                    if ("id" !in reply && reply["method"]?.jsonPrimitive?.content in setOf("item/started", "item/completed")) {
+                        val item = (reply["params"] as? JsonObject)?.get("item") as? JsonObject
+                        if (item?.get("type")?.jsonPrimitive?.content == "userMessage") continue
+                    }
                     pendingChars += reply.toString().length
                     if (pending.size >= 128 || pendingChars > 256 * 1024) invalidReply()
                     pending.addLast(reply)
@@ -134,7 +140,7 @@ internal class CodexAppServer private constructor(private val process: Process) 
 
     companion object {
         private val displayEvents = setOf(
-            "thread/status/changed", "item/agentMessage/delta", "turn/started", "turn/completed",
+            "thread/status/changed", "thread/tokenUsage/updated", "item/agentMessage/delta", "turn/started", "turn/completed",
             "thread/closed", "serverRequest/resolved", "item/started", "item/completed",
         )
 

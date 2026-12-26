@@ -246,7 +246,7 @@ internal fun publishInstructions(helper: String, sessionId: String): String {
 internal fun ResultsButton(
     close: (() -> Unit)?, watch: String?, toggleWatch: (() -> Unit)?, sessionId: String? = null,
     remote: Boolean = false, lastCount: Int? = null, onCount: (Int?) -> Unit = {},
-    prepareHistory: suspend (String) -> String = { "" },
+    prepareHistory: suspend (String) -> String = { "" }, embedded: Boolean = false,
     fetch: suspend (String) -> String,
 ) {
     var open by remember { mutableStateOf(close != null) }
@@ -287,8 +287,7 @@ internal fun ResultsButton(
     fun dismiss() {
         if (close != null) close() else { open = false; showing = emptyList() }
     }
-    DialogWindow(onCloseRequest = ::dismiss, title = "Ultima · Results",
-        state = rememberDialogState(width = 850.dp, height = 660.dp)) {
+    val gallery: @Composable () -> Unit = {
         WorkspaceTheme {
             Surface(Modifier.fillMaxSize()) {
                 Column(Modifier.padding(20.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
@@ -442,6 +441,8 @@ internal fun ResultsButton(
             }
         }
     }
+    if (embedded) gallery() else DialogWindow(onCloseRequest = ::dismiss, title = "Ultima · Results",
+        state = rememberDialogState(width = 850.dp, height = 660.dp)) { gallery() }
 }
 
 @Composable

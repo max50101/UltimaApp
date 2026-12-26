@@ -40,12 +40,18 @@ private val panel @Composable get() = if (dark) colors.surface else colors.surfa
 private val paper @Composable get() = if (dark) colors.background else colors.surface
 private val live @Composable get() = if (dark) Color(0xFF70D3A6) else WorkspaceStyle.green
 
+val LocalProjectCount = staticCompositionLocalOf<(suspend (String) -> Int)?> { null }
+val LocalProjectGallery = staticCompositionLocalOf<(@Composable (String?, String, (Int?) -> Unit) -> Unit)?> { null }
+val LocalProjectDate = staticCompositionLocalOf<(String) -> Pair<String, String>?> { { null } }
 val LocalCodex = staticCompositionLocalOf<(@Composable (TerminalsState, NativeChatTarget, (TerminalsIntent) -> Unit) -> Unit)?> { null }
 
 @Composable
 internal fun ProjectsWorkspace(state: TerminalsState, send: (TerminalsIntent) -> Unit) {
-    var device by remember { mutableStateOf<String?>(null) }
-    var selected by remember(device) { mutableStateOf<String?>(null) }
+    var device by remember { mutableStateOf(state.nativeChat?.device ?: state.projectSource) }
+    var selected by remember(device) { mutableStateOf(state.nativeChat?.project) }
+    var previewResults by remember(device) { mutableStateOf(false) }
+    var overview by remember(device) { mutableStateOf(false) }
+    var recent by remember(device) { mutableStateOf(emptyList<String>()) }
     var search by remember(device) { mutableStateOf("") }
     var adding by remember(device) { mutableStateOf(false) }
     val remote = state.sharing.starters.find { it.deviceId == device }
@@ -84,8 +90,8 @@ internal fun ProjectsWorkspace(state: TerminalsState, send: (TerminalsIntent) ->
         val scale = LocalDensity.current.fontScale.coerceAtLeast(1f)
         val split = maxWidth >= 740.dp * scale
         val rows = page?.rows.orEmpty()
-        val project = rows.find { it.id == selected } ?: rows.firstOrNull().takeIf { split && device == null }
-        val library = split || project == null || locked
+        val project = if (overview) null else rows.find { it.id == selected } ?: rows.firstOrNull().takeIf { split && device == null }
+        val library = split || (project == null && !overview) || !ready
         fun request(op: ProjectOp, arg: String) {
             if (project != null && ready && !state.busy)
                 send(TerminalsIntent.Project(device, ProjectRequest(op, project.id, arg)))
@@ -93,7 +99,7 @@ internal fun ProjectsWorkspace(state: TerminalsState, send: (TerminalsIntent) ->
         // A failed request never retries itself. Wait for the catalog request to finish first.
         var attempted by remember(device, project?.id, ready) { mutableStateOf(false) }
         LaunchedEffect(device, project?.id, ready, state.busy) {
-            if (project != null && ready && !state.busy && !attempted) {
+            if (project != null && !previewResults && ready && !state.busy && !attempted) {
                 attempted = true
                 val id = device to project.id
                 if (id !in state.gitReports && id !in state.chats && id !in state.projectSessions)
@@ -107,7 +113,8 @@ internal fun ProjectsWorkspace(state: TerminalsState, send: (TerminalsIntent) ->
                 true
             } else if (it.key != Key.Escape) false
             else {
-                if (!split && !library) selected = null
+                if (overview) overview = false
+                else if (!split && !library) selected = null
                 else if (search.isNotEmpty()) search = ""
                 else close()
                 true
@@ -122,31 +129,41 @@ internal fun ProjectsWorkspace(state: TerminalsState, send: (TerminalsIntent) ->
             Row(Modifier.weight(1f)) {
                 if (library) {
                     ProjectLibrary(state, device, page, project?.id, search, { search = it }, ::switch,
-                        searchFocus = searchFocus,
+                        searchFocus = searchFocus, recent = recent, showOverview = { previewResults = false; overview = true },
                         pin = { id, pinned ->
                             // The focused row may leave the viewport when it moves between groups.
                             focus.requestFocus()
                             send(TerminalsIntent.PinProject(device, id, pinned))
                         },
-                        choose = { selected = it }, add = { adding = true }, load = { catalog(argument = it) },
-                        unlock = { catalog(password = it) }, close = if (split) null else ::close,
-                        modifier = if (split) Modifier.width(256.dp * scale) else Modifier.fillMaxWidth())
+                        choose = { id ->
+                            overview = false
+                            previewResults = false
+                            // A chat in the previous snapshot may have yielded its slot to another project.
+                            val cached = state.chats[device to id]
+                            if (native != null && id != project?.id && ready && !state.busy &&
+                                cached?.rows?.any { it.detail.isEmpty() } == true)
+                                send(TerminalsIntent.Project(device, ProjectRequest(ProjectOp.CHATS, id)))
+                            recent = listOf(id) + (recent - id)
+                            selected = id
+                        }, add = { adding = true }, load = { catalog(argument = it) },
+                        unlock = { catalog(password = it) }, switchToTerminals = ::close, close = if (split) null else ::close,
+                        modifier = if (split) Modifier.width(286.dp * scale) else Modifier.fillMaxWidth())
                 }
                 if (split) VerticalDivider(color = colors.outlineVariant)
                 if (split || !library) Column(Modifier.weight(1f).fillMaxHeight()) {
-                    Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp),
-                        verticalAlignment = Alignment.CenterVertically) {
-                        if (!split) TextButton({ selected = null }) { Text("‹ Projects") }
-                        else {
-                            WorkspaceIcon(WorkspaceDestination.SERVER, colors.onSurfaceVariant)
-                            Spacer(Modifier.width(8.dp))
+                    if (!split) TextButton({ selected = null; overview = false }) { Text("‹ Projects") }
+                    if (overview && ready) ProjectOverviewPanel(state, device, name, rows, {
+                        selected = it
+                        overview = false
+                    }, { intent ->
+                        if (intent is TerminalsIntent.Project && intent.request.op == ProjectOp.RESULTS) {
+                            selected = intent.request.id
+                            previewResults = true
+                            overview = false
                         }
-                        Text(name, Modifier.weight(1f), color = colors.onSurfaceVariant, style = type.titleSmall,
-                            maxLines = 1, overflow = TextOverflow.Ellipsis)
-                        TextButton(::close, enabled = !state.busy) { Text("Back to terminals") }
-                    }
-                    HorizontalDivider(color = colors.outlineVariant)
-                    if (locked || project == null) {
+                        send(intent)
+                    })
+                    else if (locked || project == null) {
                         Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(28.dp),
                             horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.Center) {
                             FolderMark(Modifier.size(76.dp))
@@ -165,7 +182,7 @@ internal fun ProjectsWorkspace(state: TerminalsState, send: (TerminalsIntent) ->
                             }
                         }
                     } else key(device, project.id) {
-                        ProjectDetail(state, device, project, name, !state.busy && ready, ::request) { session ->
+                        ProjectDetail(state, device, project, name, !state.busy && ready, ::request, send, previewResults) { session ->
                             send(device?.let { TerminalsIntent.View(it, session.id) } ?: TerminalsIntent.Select(session.id))
                             close()
                         }
@@ -180,20 +197,29 @@ internal fun ProjectsWorkspace(state: TerminalsState, send: (TerminalsIntent) ->
 private fun ProjectLibrary(
     state: TerminalsState, device: String?, page: ProjectPage?, current: String?, search: String,
     updateSearch: (String) -> Unit, switch: (String?) -> Unit, choose: (String) -> Unit,
-    searchFocus: FocusRequester, pin: (String, Boolean) -> Unit,
-    add: () -> Unit, load: (String) -> Unit, unlock: (String) -> Unit, close: (() -> Unit)?, modifier: Modifier,
+    searchFocus: FocusRequester, recent: List<String>, showOverview: () -> Unit, pin: (String, Boolean) -> Unit,
+    add: () -> Unit, load: (String) -> Unit, unlock: (String) -> Unit, switchToTerminals: () -> Unit, close: (() -> Unit)?, modifier: Modifier,
 ) {
     val target = state.sharing.starters.find { it.deviceId == device }
     val offline = device != null && target == null
     val enabled = !state.busy && !offline && target?.needsPassword != true
     val rows = page?.rows.orEmpty()
     val query = search.trim()
-    val (pinned, folders) = remember(rows, query, device, state.projectPins) {
+    var alphabetical by remember { mutableStateOf(false) }
+    val (pinned, folders) = remember(rows, query, device, state.projectPins, alphabetical, recent) {
         rows.filter { it.name.contains(query, true) || it.detail.contains(query, true) }
-            .partition { (device to it.id) in state.projectPins }
+            .let { matches ->
+                if (alphabetical) matches.sortedBy { it.name.lowercase() }
+                else matches.sortedBy { row -> recent.indexOf(row.id).takeIf { it >= 0 } ?: Int.MAX_VALUE }
+            }.partition { (device to it.id) in state.projectPins }
+    }
+    val section = when {
+        alphabetical -> "All projects"
+        recent.isEmpty() -> "Projects on device"
+        else -> "Recent"
     }
     val list = rememberLazyListState()
-    LaunchedEffect(device, query) { list.scrollToItem(0) }
+    LaunchedEffect(device, query, alphabetical) { list.scrollToItem(0) }
     val missingPin = remember(rows, device, state.projectPins) {
         state.projectPins.any { (source, id) -> source == device && rows.none { it.id == id } }
     }
@@ -212,28 +238,39 @@ private fun ProjectLibrary(
             verticalAlignment = Alignment.CenterVertically) {
             Text("Projects", Modifier.weight(1f), style = type.titleLarge)
             if (close != null) TextButton(close, enabled = !state.busy) { Text("Done") }
-            IconButton(add, enabled = enabled, modifier = Modifier.semantics { contentDescription = "Add project" }) {
-                ProjectSymbol(Symbol.PLUS, if (enabled) colors.primary else colors.onSurfaceVariant)
+            IconButton({ alphabetical = !alphabetical }, Modifier.semantics {
+                contentDescription = if (alphabetical) "Sort by recent" else "Sort by name"
+            }) {
+                if (alphabetical) Text("A–Z", color = colors.primary, style = type.titleSmall)
+                else ProjectSymbol(Symbol.SORT, colors.onSurfaceVariant)
             }
+        }
+        var choosing by remember { mutableStateOf(false) }
+        Box(Modifier.fillMaxWidth().padding(bottom = 10.dp)) {
+            HostRow(target?.name ?: state.sharing.devices.find { it.id == device }?.name ?: "This computer",
+                chosen = true, enabled = !state.busy, offline = offline) { choosing = true }
+            DropdownMenu(choosing, { choosing = false }) {
+                fun pick(id: String?) { choosing = false; switch(id) }
+                DropdownMenuItem({ Text("This computer") }, { pick(null) })
+                for (host in state.sharing.starters) DropdownMenuItem({ Text(host.name) }, { pick(host.deviceId) })
+                for (host in state.sharing.devices.filter { it.id in state.projects && !it.revoked }) {
+                    if (state.sharing.starters.none { it.deviceId == host.id })
+                        DropdownMenuItem({ Text(host.name + " · Offline") }, { pick(host.id) })
+                }
+            }
+        }
+        if (LocalCodex.current != null) TextButton(showOverview, Modifier.fillMaxWidth(), enabled = enabled) {
+            ProjectMark(colors.primary)
+            Text("Overview", Modifier.padding(start = 10.dp).weight(1f))
+            if (state.projectSource == device && state.projectActivity.isNotEmpty())
+                Text(state.projectActivity.size.toString())
         }
         ProjectSearch(search, updateSearch, searchFocus)
         LazyColumn(Modifier.fillMaxWidth().weight(1f), state = list, contentPadding = PaddingValues(bottom = 16.dp)) {
             item {
-                Text("Computers", Modifier.padding(start = 9.dp, top = 20.dp, bottom = 6.dp),
-                    color = colors.onSurfaceVariant, style = type.titleSmall)
-                HostRow("This computer", device == null, !state.busy) { switch(null) }
-            }
-            items(state.sharing.starters) { host ->
-                HostRow(host.name, device == host.deviceId, !state.busy) { switch(host.deviceId) }
-            }
-            items(state.sharing.devices.filter { host -> host.id in state.projects && !host.revoked &&
-                state.sharing.starters.none { it.deviceId == host.id } }) { host ->
-                HostRow("${host.name} · Offline", device == host.id, !state.busy, offline = true) { switch(host.id) }
-            }
-            item {
-                HorizontalDivider(Modifier.padding(top = 14.dp), color = colors.outlineVariant)
+                Spacer(Modifier.height(8.dp))
                 Row(Modifier.fillMaxWidth().padding(start = 9.dp), verticalAlignment = Alignment.CenterVertically) {
-                    Text(if (pinned.isNotEmpty() && target?.needsPassword != true) "Pinned" else "Folders",
+                    Text(if (pinned.isNotEmpty() && target?.needsPassword != true) "Pinned" else section,
                         Modifier.weight(1f), style = type.titleSmall, color = colors.onSurfaceVariant)
                     IconButton({ load("") }, enabled = enabled,
                         modifier = Modifier.semantics { contentDescription = "Refresh projects" }) {
@@ -264,14 +301,14 @@ private fun ProjectLibrary(
                 }
             } else {
                 items(pinned, key = { it.id }) { row ->
-                    ProjectFolder(row, current == row.id, true, !state.busy, choose, pin)
+                    ProjectFolder(row, current == row.id, true, !state.busy, state.indicator(device, row.id), choose, pin)
                 }
                 if (pinned.isNotEmpty() && folders.isNotEmpty()) item {
-                    Text("Folders", Modifier.padding(start = 9.dp, top = 14.dp, bottom = 8.dp),
+                    Text(section, Modifier.padding(start = 9.dp, top = 14.dp, bottom = 8.dp),
                         style = type.titleSmall, color = colors.onSurfaceVariant)
                 }
                 items(folders, key = { it.id }) { row ->
-                    ProjectFolder(row, current == row.id, false, !state.busy, choose, pin)
+                    ProjectFolder(row, current == row.id, false, !state.busy, state.indicator(device, row.id), choose, pin)
                 }
                 if (searchingMore) item {
                     Text("Loading more projects…", Modifier.padding(10.dp), style = type.bodyMedium, color = colors.onSurfaceVariant)
@@ -285,29 +322,34 @@ private fun ProjectLibrary(
             }
         }
         HorizontalDivider(color = colors.outlineVariant)
-        TextButton(add, enabled = enabled, modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp)) {
-            Text("Create or import…")
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            TextButton(add, enabled = enabled, modifier = Modifier.weight(1f).semantics { contentDescription = "Add project" }) {
+                ProjectSymbol(Symbol.PLUS, LocalContentColor.current)
+                Spacer(Modifier.width(8.dp))
+                Text("Create or import…")
+            }
+            if (close == null) IconButton({ switchToTerminals() }, Modifier.semantics { contentDescription = "Back to terminals" }) {
+                WorkspaceIcon(WorkspaceDestination.TERMINALS, colors.onSurfaceVariant)
+            }
         }
     }
 }
 
 @Composable
 private fun ProjectFolder(
-    row: ProjectRow, chosen: Boolean, pinned: Boolean, enabled: Boolean,
+    row: ProjectRow, chosen: Boolean, pinned: Boolean, enabled: Boolean, indicator: ProjectIndicator?,
     choose: (String) -> Unit, pin: (String, Boolean) -> Unit,
 ) {
-    val tint = if (chosen) colors.onPrimary else colors.onSurface
-    Row(Modifier.fillMaxWidth().testTag("project-${row.id}").clip(RoundedCornerShape(9.dp))
-        .background(if (chosen) colors.primary else Color.Transparent)
+    val tint = if (chosen) colors.primary else colors.onSurface
+    Row(Modifier.fillMaxWidth().testTag("project-${row.id}").clip(RoundedCornerShape(10.dp))
+        .background(if (chosen) colors.primary.copy(alpha = .11f) else Color.Transparent)
         .clickable(enabled = enabled) { choose(row.id) }.semantics { selected = chosen }
-        .padding(start = 10.dp, end = 2.dp, top = 7.dp, bottom = 7.dp),
+        .padding(start = 11.dp, end = 2.dp, top = 4.dp, bottom = 4.dp),
         verticalAlignment = Alignment.CenterVertically) {
-        FolderMark(Modifier.size(25.dp), small = true, selected = chosen)
-        Column(Modifier.weight(1f).padding(start = 10.dp)) {
-            Text(row.name, color = tint, style = type.titleMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
-            Text(row.detail, color = if (chosen) tint else colors.onSurfaceVariant,
-                style = type.bodyMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
-        }
+        ProjectSymbol(Symbol.FOLDER, colors.primary)
+        Text(row.name, Modifier.weight(1f).padding(horizontal = 10.dp), color = tint,
+            style = if (chosen) type.titleMedium else type.bodyLarge, maxLines = 1, overflow = TextOverflow.Ellipsis)
+        if (indicator != null) IndicatorDot(indicator)
         IconButton({ pin(row.id, !pinned) }, modifier = Modifier.size(36.dp).semantics {
             contentDescription = if (pinned) "Unpin ${row.name}" else "Pin ${row.name}"
         }) {
@@ -347,13 +389,31 @@ private fun ProjectSearch(value: String, update: (String) -> Unit, requester: Fo
 @Composable
 private fun HostRow(name: String, chosen: Boolean, enabled: Boolean, offline: Boolean = false, choose: () -> Unit) {
     Row(Modifier.fillMaxWidth().clip(RoundedCornerShape(9.dp))
-        .background(if (chosen) paper else Color.Transparent)
-        .clickable(enabled = enabled, onClick = choose).semantics { selected = chosen }
+        .background(paper).border(1.dp, colors.outlineVariant, RoundedCornerShape(9.dp))
+        .clickable(enabled = enabled, onClick = choose).semantics { contentDescription = "Choose computer" }
         .padding(10.dp), horizontalArrangement = Arrangement.spacedBy(9.dp), verticalAlignment = Alignment.CenterVertically) {
         WorkspaceIcon(WorkspaceDestination.SERVER, if (chosen) colors.primary else colors.onSurfaceVariant)
         Text(name, Modifier.weight(1f), style = if (chosen) type.titleSmall else type.bodyMedium,
             maxLines = 2, overflow = TextOverflow.Ellipsis)
         Box(Modifier.size(7.dp).background(if (offline) colors.onSurfaceVariant else live, CircleShape))
+        ProjectSymbol(Symbol.DOWN, colors.onSurfaceVariant)
+    }
+}
+
+@Composable
+internal fun ProjectMark(tint: Color, modifier: Modifier = Modifier.size(22.dp)) {
+    Canvas(modifier) {
+        scale(size.width / 24f, size.height / 24f, Offset.Zero) {
+            for (y in listOf(7f, 12f, 17f)) {
+                val path = Path().apply {
+                    moveTo(2f, y)
+                    lineTo(12f, y + 5f)
+                    lineTo(22f, y)
+                    if (y == 7f) { lineTo(12f, 2f); close() }
+                }
+                drawPath(path, tint, style = Stroke(1.9f, cap = StrokeCap.Round, join = StrokeJoin.Round))
+            }
+        }
     }
 }
 
@@ -361,156 +421,189 @@ private fun HostRow(name: String, chosen: Boolean, enabled: Boolean, offline: Bo
 @Composable
 private fun ProjectDetail(
     state: TerminalsState, device: String?, project: ProjectRow, computer: String, enabled: Boolean,
-    request: (ProjectOp, String) -> Unit, open: (ProjectRow) -> Unit,
+    request: (ProjectOp, String) -> Unit, send: (TerminalsIntent) -> Unit, previewResults: Boolean, open: (ProjectRow) -> Unit,
 ) {
     val id = device to project.id
     val report = state.gitReports[id]
     val sessions = state.projectSessions[id]
     val chats = state.chats[id]
+    val native = LocalCodex.current != null
+    val gallery = LocalProjectGallery.current
     val active = sessions?.rows.orEmpty().filter { item ->
         if (device == null) state.sessions.any { it.id == item.id && it.running }
         else state.sharing.remote.any { it.sourceDeviceId == device && it.id == item.id }
     }
-    var git by remember { mutableStateOf(false) }
+    var tab by remember { mutableStateOf(if (previewResults) "Results" else if (native) "Chats" else "Terminals") }
+    var query by remember { mutableStateOf("") }
+    var searching by remember { mutableStateOf(false) }
+    var count by remember { mutableStateOf<Int?>(null) }
+    val localCount = LocalProjectCount.current
+    LaunchedEffect(tab, project.id) {
+        if (device == null && localCount != null && tab != "Results") {
+            try { count = localCount(project.id) }
+            catch (e: kotlinx.coroutines.CancellationException) { throw e }
+            catch (_: Exception) { count = null }
+        }
+    }
+    var actions by remember { mutableStateOf(false) }
+    val sections = buildList {
+        add("Chats")
+        add("Terminals")
+        if (gallery != null || LocalResults.current != null) add("Results")
+        add("Git")
+    }
     BoxWithConstraints(Modifier.fillMaxSize()) {
-        val inset = if (maxWidth < 540.dp) 16.dp else 30.dp
-        val wide = maxWidth >= 710.dp * LocalDensity.current.fontScale.coerceAtLeast(1f)
-        Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(inset),
-            verticalArrangement = Arrangement.spacedBy(14.dp)) {
-            val native = LocalCodex.current != null
-            val launch: @Composable () -> Unit = {
-                FlowRow(horizontalArrangement = Arrangement.spacedBy(10.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                    AppButton({ request(ProjectOp.SHELL, "") }, enabled = enabled) {
-                        WorkspaceIcon(WorkspaceDestination.TERMINALS, LocalContentColor.current)
-                        Spacer(Modifier.width(8.dp))
-                        Text("Start in Terminal", style = type.titleSmall)
+        val scale = LocalDensity.current.fontScale.coerceAtLeast(1f)
+        val inset = if (maxWidth < 590.dp) 15.dp else 30.dp
+        val wide = maxWidth >= 630.dp * scale
+        val launch: @Composable () -> Unit = {
+            FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                AppOutlinedButton({ request(ProjectOp.SHELL, "") }, enabled = enabled) {
+                    WorkspaceIcon(WorkspaceDestination.TERMINALS, LocalContentColor.current)
+                    Spacer(Modifier.width(7.dp))
+                    Text(if (native) "Terminal" else "Start in Terminal", style = type.titleSmall)
+                }
+                AppButton({ request(if (native) ProjectOp.CODEX else ProjectOp.NEW, "") }, enabled = enabled) {
+                    ProjectSymbol(Symbol.PLUS, LocalContentColor.current)
+                    Spacer(Modifier.width(6.dp))
+                    Text("New chat", style = type.titleSmall)
+                }
+                Box {
+                    IconButton({ actions = true }, Modifier.semantics { contentDescription = "Project actions" }) {
+                        ProjectSymbol(Symbol.MORE, colors.onSurfaceVariant)
                     }
-                    AppOutlinedButton({ request(if (native) ProjectOp.CODEX else ProjectOp.NEW, "") }, enabled = enabled) {
-                        ProjectSymbol(Symbol.PLUS, LocalContentColor.current)
-                        Spacer(Modifier.width(5.dp))
-                        Text("New Codex chat", style = type.titleSmall)
-                    }
-                    if (native) TextButton({ request(ProjectOp.NEW, "") }, enabled = enabled) {
-                        Text("New in Terminal")
-                    }
-                    if (LocalResults.current != null) AppOutlinedButton({ request(ProjectOp.RESULTS, "") }, enabled = enabled) {
-                        Text("Results", style = type.titleSmall)
+                    DropdownMenu(actions, { actions = false }) {
+                        if (native) DropdownMenuItem({ Text("New in Terminal") },
+                            { actions = false; request(ProjectOp.NEW, "") }, enabled = enabled)
+                        DropdownMenuItem({ Text("Continue latest in Terminal") },
+                            { actions = false; request(ProjectOp.LATEST, "") }, enabled = enabled)
+                        DropdownMenuItem({ Text("Back to terminals") },
+                            { actions = false; send(TerminalsIntent.CloseProjects) }, enabled = !state.busy)
                     }
                 }
             }
-            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(14.dp)) {
-                FolderMark(Modifier.size(58.dp))
-                Column(Modifier.weight(1f)) {
-                    Text(project.name, style = type.headlineSmall, maxLines = 2, overflow = TextOverflow.Ellipsis)
-                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                        ProjectSymbol(Symbol.BRANCH, colors.onSurfaceVariant)
-                        Text(project.detail, style = type.bodyLarge, color = colors.onSurfaceVariant)
+        }
+        Column(Modifier.fillMaxSize()) {
+            Column(Modifier.fillMaxWidth().padding(start = inset, end = inset, top = 20.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(14.dp)) {
+                    Box(Modifier.size(49.dp).background(Brush.linearGradient(listOf(Color(0xFF9974FA),
+                        Color(0xFF5433CD))), RoundedCornerShape(14.dp)), Alignment.Center) {
+                        ProjectMark(Color.White, Modifier.size(29.dp))
                     }
+                    Column(Modifier.weight(1f)) {
+                        Text(project.name, style = type.headlineSmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        Row(Modifier.clickable { tab = "Git" }, verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            ProjectSymbol(Symbol.BRANCH, colors.onSurfaceVariant)
+                            val summary = report?.summary?.removePrefix("Local snapshot · ")?.substringBefore(" · ")
+                            Text(listOfNotNull(project.detail, summary?.takeUnless { it == project.detail }).joinToString("  ·  "),
+                                style = type.bodyMedium, color = colors.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        }
+                    }
+                    if (wide) launch()
                 }
-                if (wide) launch()
-            }
-            if (!wide) launch()
-            Column {
+                if (!wide) launch()
                 Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                     Row(Modifier.weight(1f).horizontalScroll(rememberScrollState()),
-                        horizontalArrangement = Arrangement.spacedBy(22.dp)) {
-                        for (tab in listOf("Sessions", "Git")) {
-                            val chosen = git == (tab == "Git")
-                            Column(Modifier.width(IntrinsicSize.Max).clickable(role = Role.Tab) { git = tab == "Git" }
-                                .semantics { selected = chosen }) {
-                                Text(tab, Modifier.padding(vertical = 12.dp, horizontal = 4.dp),
-                                    color = if (chosen) colors.primary else colors.onSurfaceVariant, style = type.titleMedium)
-                                Box(Modifier.fillMaxWidth().height(3.dp).background(if (chosen) colors.primary else Color.Transparent))
+                        horizontalArrangement = Arrangement.spacedBy(if (wide) 19.dp else 8.dp)) {
+                        for (name in sections) {
+                            val chosen = tab == name
+                            val tint = if (chosen) colors.primary else colors.onSurfaceVariant
+                            Column(Modifier.width(IntrinsicSize.Max).clickable(role = Role.Tab) {
+                                if (name != "Results" || gallery != null) tab = name
+                                if (name == "Results" && !chosen) request(ProjectOp.RESULTS, "")
+                            }.semantics { selected = chosen }) {
+                                Row(Modifier.padding(vertical = 12.dp, horizontal = 4.dp),
+                                    verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(7.dp)) {
+                                    if (wide) when (name) {
+                                        "Terminals" -> WorkspaceIcon(WorkspaceDestination.TERMINALS, tint, Modifier.size(18.dp))
+                                        "Results" -> ProjectSymbol(Symbol.FOLDER, tint)
+                                        "Git" -> ProjectSymbol(Symbol.BRANCH, tint)
+                                        else -> ProjectSymbol(Symbol.CHAT, tint)
+                                    }
+                                    Text(name, color = tint, style = type.titleSmall)
+                                    val number = when (name) {
+                                        "Terminals" -> active.size.takeIf { it > 0 }
+                                        "Results" -> count
+                                        else -> null
+                                    }
+                                    if (number != null) Text(number.toString(), Modifier.background(tint.copy(alpha = .1f),
+                                        RoundedCornerShape(7.dp)).padding(horizontal = 6.dp), color = tint, style = type.labelMedium)
+                                }
+                                Box(Modifier.fillMaxWidth().height(2.dp).background(if (chosen) colors.primary else Color.Transparent))
                             }
                         }
                     }
-                    if (!git) IconButton({ request(ProjectOp.OVERVIEW, "") }, enabled = enabled,
+                    if (tab == "Chats") IconButton({ searching = !searching; query = "" },
+                        Modifier.semantics { contentDescription = "Search chats" }) {
+                        ProjectSymbol(Symbol.SEARCH, colors.onSurfaceVariant)
+                    }
+                    IconButton({ request(if (tab == "Results") ProjectOp.RESULTS else ProjectOp.OVERVIEW, "") }, enabled = enabled,
                         modifier = Modifier.semantics { contentDescription = "Refresh overview" }) {
-                        ProjectSymbol(Symbol.REFRESH, colors.primary)
+                        ProjectSymbol(Symbol.REFRESH, colors.onSurfaceVariant)
                     }
                 }
-                HorizontalDivider(color = colors.outlineVariant)
             }
-            if (git) {
-                ProjectGitPanel(project, computer, device, state, report, enabled, request)
+            HorizontalDivider(color = colors.outlineVariant)
+            if (tab == "Results") {
+                val scope = state.projectResults?.takeIf { it.first == device && state.projectResultsFor == project.id }?.second
+                if (scope != null && gallery != null) gallery(device, scope) { count = it }
+                else Box(Modifier.fillMaxSize(), Alignment.Center) {
+                    if (state.busy) CircularProgressIndicator()
+                    else TextButton({ request(ProjectOp.RESULTS, "") }, enabled = enabled) { Text("Load project results") }
+                }
             } else {
-                if (report != null) {
-                    Row(Modifier.fillMaxWidth().clip(RoundedCornerShape(10.dp)).background(panel)
-                        .clickable { git = true }.padding(12.dp),
-                        horizontalArrangement = Arrangement.spacedBy(10.dp), verticalAlignment = Alignment.CenterVertically) {
-                        ProjectSymbol(Symbol.BRANCH, colors.primary)
-                        Text(report.summary.removePrefix("Local snapshot · "), Modifier.weight(1f), style = type.bodyMedium)
-                        Text("Git ›", color = colors.primary, style = type.titleSmall)
-                    }
+                if (tab == "Chats" && searching) {
+                    val focus = remember { FocusRequester() }
+                    OutlinedTextField(query, { query = it }, Modifier.fillMaxWidth().padding(horizontal = inset, vertical = 6.dp)
+                        .focusRequester(focus), placeholder = { Text("Search chats") }, singleLine = true)
+                    LaunchedEffect(Unit) { focus.requestFocus() }
                 }
-                Text("Active sessions", style = type.titleLarge)
-                Text("Terminals and Codex chats running from this project. Open reconnects to the same session.",
-                    color = colors.onSurfaceVariant, style = type.bodyMedium)
-                if (active.isEmpty()) {
-                    if (sessions == null && !state.busy) TextButton({ request(ProjectOp.SESSIONS, "") }, enabled = enabled) {
-                        Text("Find active sessions")
-                    } else Text(if (sessions == null) "Checking sessions…" else "No active sessions in this project.",
-                        color = colors.onSurfaceVariant, style = type.bodyLarge)
-                } else Column(Modifier.fillMaxWidth().border(1.dp, colors.outlineVariant, RoundedCornerShape(12.dp))) {
-                    active.forEachIndexed { index, session ->
-                        if (index > 0) HorizontalDivider(color = colors.outlineVariant)
-                        val shell = session.detail == "shell"
-                        val title = chats?.rows?.find { it.id == session.detail }?.name
-                            ?: state.sharing.remote.find { it.sourceDeviceId == device && it.id == session.id }?.title
-                            ?: session.name
-                        val changes: @Composable () -> Unit = {
-                            TextButton({
-                                git = true
-                                request(ProjectOp.GIT_SESSION, session.id)
-                            }, enabled = enabled, modifier = Modifier.padding(start = 9.dp)) { Text("Changes since launch") }
-                        }
-                        Row(Modifier.fillMaxWidth().clickable(enabled = !state.busy) { open(session) }
-                            .padding(14.dp), verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                            Box(Modifier.size(36.dp).background(live.copy(alpha = .11f), RoundedCornerShape(9.dp)),
-                                contentAlignment = Alignment.Center) {
-                                WorkspaceIcon(WorkspaceDestination.TERMINALS, live)
+                key(tab, query) {
+                    Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState())
+                        .padding(horizontal = inset, vertical = 14.dp), verticalArrangement = Arrangement.spacedBy(7.dp)) {
+                        when (tab) {
+                            "Git" -> ProjectGitPanel(project, computer, device, state, report, enabled, request)
+                            "Chats" -> ProjectChats(state, device, project.id, computer, active, query.trim(), enabled, request, send)
+                            "Terminals" -> {
+                                if (active.isEmpty()) {
+                                    Text("No active terminals in this project.", color = colors.onSurfaceVariant)
+                                    if (sessions == null) TextButton({ request(ProjectOp.SESSIONS, "") }, enabled = enabled) {
+                                        Text("Find active sessions")
+                                    }
+                                } else Column(Modifier.fillMaxWidth().border(1.dp, colors.outlineVariant, RoundedCornerShape(12.dp))) {
+                                    active.forEachIndexed { index, session ->
+                                        if (index > 0) HorizontalDivider(color = colors.outlineVariant)
+                                        val shell = session.detail == "shell"
+                                        val title = chats?.rows?.find { it.id == session.detail }?.name
+                                            ?: state.sharing.remote.find { it.sourceDeviceId == device && it.id == session.id }?.title
+                                            ?: session.name
+                                        val changes: @Composable () -> Unit = {
+                                            TextButton({
+                                                tab = "Git"
+                                                request(ProjectOp.GIT_SESSION, session.id)
+                                            }, enabled = enabled, modifier = Modifier.padding(start = 9.dp)) { Text("Changes since launch") }
+                                        }
+                                        Row(Modifier.fillMaxWidth().clickable(enabled = !state.busy) { open(session) }
+                                            .padding(14.dp), verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                                            Box(Modifier.size(36.dp).background(live.copy(alpha = .11f), RoundedCornerShape(9.dp)),
+                                                contentAlignment = Alignment.Center) {
+                                                WorkspaceIcon(WorkspaceDestination.TERMINALS, live)
+                                            }
+                                            Column(Modifier.weight(1f)) {
+                                                Text(title, style = type.titleMedium, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                                                Text(if (shell) "Shell · Running" else "Codex · Running", style = type.bodyMedium, color = live)
+                                            }
+                                            if (wide && !shell) changes()
+                                            Text("Open", style = type.titleSmall, color = colors.primary)
+                                        }
+                                        if (!wide && !shell) changes()
+                                    }
+                                }
                             }
-                            Column(Modifier.weight(1f)) {
-                                Text(title, style = type.titleMedium, maxLines = 2, overflow = TextOverflow.Ellipsis)
-                                Text(if (shell) "Shell · Running" else "Codex · Running", style = type.bodyMedium, color = live)
-                            }
-                            if (wide && !shell) changes()
-                            Text("Open", style = type.titleSmall, color = colors.primary)
                         }
-                        if (!wide && !shell) changes()
-                    }
-                }
-                FlowRow(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                    Text("Recent Codex chats", Modifier.padding(vertical = 10.dp), style = type.titleLarge)
-                    TextButton({ request(ProjectOp.LATEST, "") }, enabled = enabled) { Text("Continue latest") }
-                }
-                if (chats == null) {
-                    if (!state.busy) TextButton({ request(ProjectOp.CHATS, "") }, enabled = enabled) { Text("Load Codex chats") }
-                } else {
-                    val saved = chats.rows.filter { row -> active.none { it.detail == row.id } }
-                    var expanded by remember(project.id, device) { mutableStateOf(false) }
-                    if (saved.isEmpty() && !chats.more) Text("No other saved chats in this folder.",
-                        style = type.bodyLarge, color = colors.onSurfaceVariant)
-                    Column {
-                        for (row in if (expanded) saved else saved.take(4)) {
-                            Row(Modifier.fillMaxWidth().clickable(enabled = enabled) { request(if (native) ProjectOp.CODEX else ProjectOp.RESUME, row.id) }
-                                .padding(horizontal = 8.dp, vertical = 13.dp), verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                                ProjectSymbol(Symbol.CHAT, colors.onSurfaceVariant)
-                                Text(row.name, Modifier.weight(1f), style = type.bodyLarge, maxLines = 2, overflow = TextOverflow.Ellipsis)
-                                if (native) TextButton({ request(ProjectOp.RESUME, row.id) }, enabled = enabled) {
-                                    Text("Resume in Terminal")
-                                } else Text("Resume", color = colors.primary, style = type.titleSmall)
-                            }
-                            HorizontalDivider(color = colors.outlineVariant)
-                        }
-                    }
-                    if (saved.size > 4) TextButton({ expanded = !expanded }) {
-                        Text(if (expanded) "Show recent only" else "Show all loaded chats (${saved.size})")
-                    }
-                    if (chats.more && (expanded || saved.size <= 4)) TextButton({ request(ProjectOp.CHATS, chats.rows.size.toString()) }, enabled = enabled) {
-                        Text("Load more chats")
                     }
                 }
             }
@@ -540,16 +633,38 @@ internal fun FolderMark(modifier: Modifier, small: Boolean = false, selected: Bo
     }
 }
 
-private enum class Symbol { PLUS, REFRESH, SEARCH, BRANCH, CHAT, PIN, PINNED }
+internal enum class Symbol { SORT, DOWN, FOLDER, MORE, PLUS, REFRESH, SEARCH, BRANCH, CHAT, PIN, PINNED }
 
 @Composable
-private fun ProjectSymbol(symbol: Symbol, tint: Color) {
+internal fun ProjectSymbol(symbol: Symbol, tint: Color) {
     Canvas(Modifier.size(18.dp)) {
         scale(size.width / 20, size.height / 20, Offset.Zero) {
             val stroke = Stroke(1.65f, cap = StrokeCap.Round)
             fun line(a: Float, b: Float, c: Float, d: Float) =
                 drawLine(tint, Offset(a, b), Offset(c, d), 1.65f, StrokeCap.Round)
             when (symbol) {
+                Symbol.SORT -> {
+                    line(2f, 5f, 18f, 5f)
+                    line(5f, 10f, 15f, 10f)
+                    line(8f, 15f, 12f, 15f)
+                }
+                Symbol.DOWN -> {
+                    line(5f, 8f, 10f, 13f)
+                    line(10f, 13f, 15f, 8f)
+                }
+                Symbol.MORE -> for (x in listOf(4f, 10f, 16f)) drawCircle(tint, 1.6f, Offset(x, 10f))
+                Symbol.FOLDER -> {
+                    drawPath(Path().apply {
+                        moveTo(2f, 4f)
+                        lineTo(8f, 4f)
+                        lineTo(10f, 6f)
+                        lineTo(18f, 6f)
+                        lineTo(18f, 17f)
+                        lineTo(2f, 17f)
+                        close()
+                    }, tint, style = stroke)
+                    line(2f, 9f, 18f, 9f)
+                }
                 Symbol.PLUS -> {
                     line(3f, 10f, 17f, 10f)
                     line(10f, 3f, 10f, 17f)

@@ -43,11 +43,23 @@ struct ProjectComputers: View {
     }
 }
 
+private extension ProjectPulse {
+    var tint: Color {
+        switch phase {
+        case .APPROVAL, .INPUT: return .orange
+        case .FAILED: return .red
+        case .WORKING: return .green
+        case .OPEN: return .brand
+        }
+    }
+}
+
 struct ProjectsPanel: View {
     let host: AccountDevice
     @Binding var selected: ProjectItem?
     let grant: TerminalStartGrant?
     let projects: ProjectResults
+    let pulses: [ProjectPulse]
     let chats: ProjectResults
     let gitReports: [String: ProjectGitReport]
     let sources: [SharedTerminal]
@@ -61,6 +73,7 @@ struct ProjectsPanel: View {
     @State private var picker = false
     @State private var runningOnly = false
     @State private var alphabetical = false
+    @State private var expanded = true
     @State private var search = ""
     @State private var chatSearch = ""
     @State private var adding = false
@@ -296,7 +309,52 @@ struct ProjectsPanel: View {
         }
     }
 
+    private var overview: some View {
+        let items = pulses.filter { pulse in visibleProjects.contains { $0.id == pulse.project } }
+        let attention = items.filter { $0.section == "Needs attention" }.count
+        let running = items.filter { $0.phase == .WORKING }.count
+        return DisclosureGroup(isExpanded: $expanded) {
+            ForEach(["Needs attention", "Working", "Completed", "Open"], id: \.self) { title in
+                let rows = items.filter { $0.section == title }
+                if !rows.isEmpty {
+                    Text(title).font(.caption.bold()).foregroundStyle(.secondary)
+                        .frame(maxWidth: .infinity, alignment: .leading).padding(.top, 8)
+                    ForEach(rows) { pulse in
+                        if let project = visibleProjects.first(where: { $0.id == pulse.project }) {
+                            HStack {
+                                Button {
+                                    send(.codex, pulse.id, project: project)
+                                } label: {
+                                    HStack {
+                                        Circle().fill(pulse.tint).frame(width: 9, height: 9)
+                                        VStack(alignment: .leading) {
+                                            Text(project.title).font(.subheadline.bold()).lineLimit(1)
+                                            Text(pulse.label).font(.caption).foregroundStyle(pulse.tint)
+                                        }
+                                        Spacer()
+                                        Text(pulse.phase == .APPROVAL ? "Review" : pulse.phase == .INPUT ? "Reply" : "Open")
+                                            .font(.footnote.bold()).foregroundStyle(Color.brand)
+                                    }.frame(minHeight: 44).contentShape(Rectangle())
+                                }.buttonStyle(.plain)
+                                if title == "Completed" {
+                                    Button("Results", systemImage: "photo.stack") { send(.results, project: project) }.labelStyle(.iconOnly)
+                                }
+                            }.disabled(!allowed)
+                        }
+                    }
+                }
+            }
+        } label: {
+            VStack(alignment: .leading, spacing: 6) {
+                Text("Overview").font(.headline)
+                Text("\(visibleProjects.count) projects · \(running) working · \(attention) waiting")
+                    .font(.footnote).foregroundStyle(.secondary)
+            }
+        }.projectCard()
+    }
+
     @ViewBuilder private var catalog: some View {
+        if allowed || !pulses.isEmpty { overview }
         searchBox("Search projects", $search)
         HStack {
             Text(alphabetical ? "By name" : "Recent").font(.title2.bold())
@@ -320,6 +378,9 @@ struct ProjectsPanel: View {
                 } label: {
                     VStack(alignment: .leading, spacing: 12) {
                         identity(item, compact: true)
+                        if let pulse = pulses.first(where: { $0.project == item.id }) {
+                            Label(pulse.label, systemImage: "circle.fill").font(.caption).foregroundStyle(pulse.tint)
+                        }
                         HStack {
                             Label(item.detail, systemImage: "arrow.triangle.branch").lineLimit(1)
                             Spacer()
@@ -605,7 +666,9 @@ struct ProjectsPanel: View {
                                 .background(Color.brand.opacity(0.12), in: .rect(cornerRadius: 11))
                             VStack(alignment: .leading, spacing: 4) {
                                 Text(chat.title).font(.subheadline.bold()).lineLimit(2)
-                                if terminal != nil { Text("Running").font(.caption).foregroundStyle(.secondary) }
+                                if let pulse = pulses.first(where: { $0.project == item.id && $0.id == chat.id }) {
+                                    Text(pulse.label).font(.caption).foregroundStyle(pulse.tint)
+                                } else if terminal != nil { Text("Running").font(.caption).foregroundStyle(.secondary) }
                                 else if let date = chat.updated { Text(date, style: .relative).font(.caption).foregroundStyle(.secondary) }
                             }
                             Spacer(minLength: 0)

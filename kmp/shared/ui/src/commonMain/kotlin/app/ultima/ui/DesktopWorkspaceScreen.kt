@@ -83,6 +83,8 @@ fun DesktopWorkspaceScreen(
                     val detached = terminalWindow != null
                     val immersive = !detached && terminalFullscreen && activity.destination == WorkspaceDestination.TERMINALS
                     val projectsOpen = !detached && terminals.projectsOpen && activity.destination == WorkspaceDestination.TERMINALS
+                    var expandProjects by remember(projectsOpen) { mutableStateOf(false) }
+                    val compactProjects = wide && projectsOpen && !expandProjects
                     val navigate: (ActivityIntent) -> Unit = { intent ->
                         if (intent is ActivityIntent.Navigate) {
                             browsing = false
@@ -110,7 +112,9 @@ fun DesktopWorkspaceScreen(
                     }
                     terminalWindow?.invoke(terminalContent)
                     Row(Modifier.fillMaxSize()) {
-                        if (wide && !immersive)
+                        if (compactProjects && !immersive)
+                            ProjectRail(activity.hidden, navigate, browseFiles) { expandProjects = true }
+                        else if (wide && !immersive)
                             WorkspaceSidebar(
                                 activity.destination,
                                 navigate,
@@ -126,7 +130,8 @@ fun DesktopWorkspaceScreen(
                                 onFiles = browseFiles,
                                 projectsOpen = projectsOpen,
                                 onProjects = if (detached) null else ({
-                                    if (!terminals.busy && !projectsOpen) {
+                                    if (projectsOpen) expandProjects = false
+                                    else if (!terminals.busy) {
                                         onActivity(ActivityIntent.Navigate(WorkspaceDestination.TERMINALS))
                                         if (!terminals.projectsOpen) onTerminals(openProjects())
                                     }
@@ -136,7 +141,7 @@ fun DesktopWorkspaceScreen(
                                 },
                             )
                         Column(Modifier.weight(1f).fillMaxHeight()) {
-                            if (!immersive) WorkspaceTopbar(
+                            if (!immersive && !compactProjects) WorkspaceTopbar(
                                 if (projectsOpen) "Projects" else if (browsing && activity.destination == WorkspaceDestination.INBOX) "Files" else activity.destination.label(),
                                 server,
                                 if (wide) ({}) else workspaceActions,
@@ -207,7 +212,16 @@ fun DesktopWorkspaceScreen(
                                         }
                                 }
                             }
-                            if (!immersive) Box(
+                            if (compactProjects && !immersive && activity.time.current == null) {
+                                Row(Modifier.fillMaxWidth().padding(horizontal = 24.dp),
+                                    verticalAlignment = androidx.compose.ui.Alignment.CenterVertically) {
+                                    Text(server.connectionLabel, Modifier.weight(1f), style = MaterialTheme.typography.bodyMedium,
+                                        color = WorkspaceStyle.muted)
+                                    TextButton({ onActivity(ActivityIntent.Navigate(WorkspaceDestination.TIME)) }) {
+                                        Text("No active timer")
+                                    }
+                                }
+                            } else if (!immersive) Box(
                                 Modifier.fillMaxWidth()
                                     .padding(
                                         horizontal = if (wide) 36.dp else 12.dp,

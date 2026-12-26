@@ -296,6 +296,9 @@ class TerminalsPresenterTest {
 
         override suspend fun load() = saved
         var pins = emptySet<Pair<String?, String>>()
+        private var chats = emptySet<Pair<String?, String>>()
+        override suspend fun loadChatPins() = chats
+        override suspend fun saveChatPins(pins: Set<Pair<String?, String>>) { chats = pins }
         override suspend fun loadProjectPins() = pins
         override suspend fun saveProjectPins(pins: Set<Pair<String?, String>>) {
             if (failing) error("disk full")
@@ -323,9 +326,15 @@ class TerminalsPresenterTest {
         presenter.handle(TerminalsIntent.PinProject(null, project.id, true))
         assertEquals(setOf<Pair<String?, String>>(null to project.id), store.pins)
         assertTrue(store.saved.startNew)
+        presenter.handle(TerminalsIntent.Project(null, ProjectRequest(ProjectOp.CHATS, project.id)))
+        presenter.handle(TerminalsIntent.PinChat(null, project.id, "absent", true))
+        assertTrue(store.loadChatPins().isEmpty())
+        presenter.handle(TerminalsIntent.PinChat(null, project.id, project.id, true))
+        val pinnedChats = store.loadChatPins()
+        assertEquals(setOf<Pair<String?, String>>(null to project.id), pinnedChats)
         val reopened = TerminalsPresenter(host, settings = store)
         val job = launch { reopened.run() }
-        withTimeout(3000) { reopened.state.first { it.projectPins == store.pins } }
+        withTimeout(3000) { reopened.state.first { it.projectPins == store.pins && it.chatPins == pinnedChats } }
         reopened.handle(TerminalsIntent.Project(null, ProjectRequest(ProjectOp.LIST)))
         store.failing = true
         reopened.handle(TerminalsIntent.PinProject(null, project.id, false))
@@ -413,6 +422,46 @@ class TerminalsPresenterTest {
         assertTrue(missing.state.value.preferences.startPassword)
         assertFalse(sharing.startsEnabled)
         retry.cancelAndJoin()
+    }
+
+    @Test
+    fun chatResultsUseASeparateGrantAndClearItOnClose() = runBlocking {
+        val project = "10000000-0000-0000-0000-000000000001"
+        val thread = "10000000-0000-0000-0000-000000000002"
+        val token = "10000000-0000-0000-0000-000000000003"
+        val base = Sharing(emptyList()).apply {
+            starters = listOf(RemoteStarter("mac", "Mac", password = false))
+        }
+        val requests = mutableListOf<ProjectOp>()
+        val relay = object : TerminalSharing by base {
+            override suspend fun projects(deviceId: String, password: String, request: ProjectRequest): ProjectPage {
+                assertEquals("mac", deviceId)
+                assertEquals(project, request.id)
+                requests.add(request.op)
+                return ProjectPage(listOf(when (request.op) {
+                    ProjectOp.CODEX -> ProjectRow(thread, thread, "")
+                    ProjectOp.RESULTS -> ProjectRow(token, "Results", "")
+                    else -> error("Unexpected request")
+                }))
+            }
+        }
+        val presenter = TerminalsPresenter(Host(), relay)
+        presenter.handle(TerminalsIntent.Project("mac", ProjectRequest(ProjectOp.CODEX, project)))
+        val target = assertNotNull(presenter.state.value.nativeChat)
+        assertNull(presenter.state.value.chatResultsScope)
+        val results = TerminalsIntent.Project("mac", ProjectRequest(ProjectOp.RESULTS, project), resultsForChat = target)
+        presenter.handle(results)
+        assertEquals("P:$token", presenter.state.value.chatResultsScope)
+        assertNull(presenter.state.value.projectResults)
+        presenter.handle(TerminalsIntent.SawReply(target.copy(project = thread), token))
+        assertTrue(presenter.state.value.seenReplies.isEmpty())
+        presenter.handle(TerminalsIntent.SawReply(target, token))
+        assertEquals(token, presenter.state.value.seenReplies["mac" to thread])
+        presenter.handle(TerminalsIntent.CloseChat)
+        assertNull(presenter.state.value.chatResultsScope)
+        presenter.handle(results)
+        assertNull(presenter.state.value.chatResultsScope)
+        assertEquals(listOf(ProjectOp.CODEX, ProjectOp.RESULTS), requests)
     }
 
     @Test

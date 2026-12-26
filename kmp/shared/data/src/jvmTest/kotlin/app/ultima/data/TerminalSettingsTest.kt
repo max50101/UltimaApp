@@ -42,6 +42,8 @@ class TerminalSettingsTest {
         openDesktopDatabase(path).use { driver ->
             val settings = SqlTerminalSettings(driver, Dispatchers.Unconfined)
             assertTrue(settings.loadProjectPins().isEmpty())
+            settings.saveChatPins(pins)
+            assertTrue(settings.loadProjectPins().isEmpty())
             settings.saveProjectPins(pins)
             settings.save(TerminalPreferences(fontSize = 17))
             assertEquals(0L, UltimaDatabase(driver).outboxQueries.changedRows().executeAsOne())
@@ -52,6 +54,9 @@ class TerminalSettingsTest {
             settings.saveProjectPins(pins - (null to id))
             assertEquals(remote to id, settings.loadProjectPins().single())
             settings.saveProjectPins(emptySet())
+            assertEquals(pins, settings.loadChatPins())
+            settings.saveChatPins(emptySet())
+            assertTrue(settings.loadChatPins().isEmpty())
             assertTrue(settings.loadProjectPins().isEmpty())
         }
     }

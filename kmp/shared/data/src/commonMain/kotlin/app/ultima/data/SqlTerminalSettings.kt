@@ -79,8 +79,13 @@ class SqlTerminalSettings(driver: SqlDriver, private val dispatcher: CoroutineDi
             }
         }
 
-    override suspend fun loadProjectPins(): Set<Pair<String?, String>> = withContext(dispatcher) {
-        val value = q.all().executeAsList().firstOrNull { it.name == PROJECT_PINS }?.value_.orEmpty()
+    override suspend fun loadProjectPins() = loadPins(PROJECT_PINS)
+    override suspend fun saveProjectPins(pins: Set<Pair<String?, String>>) = savePins(PROJECT_PINS, pins)
+    override suspend fun loadChatPins() = loadPins(CHAT_PINS)
+    override suspend fun saveChatPins(pins: Set<Pair<String?, String>>) = savePins(CHAT_PINS, pins)
+
+    private suspend fun loadPins(key: String): Set<Pair<String?, String>> = withContext(dispatcher) {
+        val value = q.all().executeAsList().firstOrNull { it.name == key }?.value_.orEmpty()
         value.lineSequence().mapNotNull { line ->
             val device = line.substringBefore(':')
             val project = line.substringAfter(':', "")
@@ -90,17 +95,18 @@ class SqlTerminalSettings(driver: SqlDriver, private val dispatcher: CoroutineDi
         }.toSet()
     }
 
-    override suspend fun saveProjectPins(pins: Set<Pair<String?, String>>) = withContext(dispatcher) {
+    private suspend fun savePins(key: String, pins: Set<Pair<String?, String>>) = withContext(dispatcher) {
         val value = pins.joinToString("\n") { (device, project) ->
             require(device == null || (ProjectRequest.uuid.matches(device) && device != ProjectRequest.ROOT))
             require(ProjectRequest.uuid.matches(project) && project != ProjectRequest.ROOT)
             "${device ?: ProjectRequest.ROOT}:$project"
         }
-        q.put(PROJECT_PINS, value)
+        q.put(key, value)
         Unit
     }
 
     internal companion object {
+        private const val CHAT_PINS = "terminal.chat_pins"
         private const val PROJECT_PINS = "terminal.project_pins"
         const val BOOT_GRANT = "terminal.boot_grant"
         const val LIMIT = 5

@@ -127,7 +127,8 @@ class CodexChats(
                     val id = item.string("id") ?: continue
                     if (item.string("cwd") != folder.toString() || !ProjectRequest.uuid.matches(id)) continue
                     val title = item.string("name")?.takeIf { it.isNotBlank() } ?: "Chat ${id.take(8)}"
-                    rows += ProjectRow(id, cleanLabel(title), item.string("updatedAt")?.toLongOrNull()?.toString().orEmpty())
+                    rows += ProjectRow(id, cleanLabel(title), item.string("updatedAt")?.toLongOrNull()?.toString().orEmpty(),
+                        item.string("preview")?.takeIf { it.isNotBlank() }?.let(::cleanLabel))
                     if (id == match || rows.size == count) return@read rows
                 }
                 cursor = result.string("nextCursor")
@@ -177,9 +178,28 @@ class CodexChats(
         val turns = page.objects("data")
         if (turns.size > limit) invalidReply()
         val history = turns.asReversed().map { turn ->
-            CodexTurn(turn.string("id") ?: invalidReply(), turn.objects("items").mapNotNull(::message))
+            val items = turn.objects("items")
+            CodexTurn(turn.string("id") ?: invalidReply(), items.mapNotNull(::message),
+                turn.string("startedAt")?.toLongOrNull(), turn.string("completedAt")?.toLongOrNull(),
+                items.flatMap { it.completedEdits() })
         }
         return CodexHistoryPage(state(status, id), history, next)
+    }
+
+    internal suspend fun limits(): String = reader.read {
+        val limits = call("account/rateLimits/read", buildJsonObject {})["rateLimits"] as? JsonObject
+        // Never forward account, plan, billing or credit metadata to a paired viewer.
+        buildJsonArray {
+            for (key in listOf("primary", "secondary")) {
+                val window = limits?.get(key) as? JsonObject ?: continue
+                val used = window.string("usedPercent")?.toIntOrNull() ?: continue
+                addJsonObject {
+                    put("used", used)
+                    put("minutes", window.string("windowDurationMins")?.toLongOrNull())
+                    put("reset", window.string("resetsAt")?.toLongOrNull())
+                }
+            }
+        }.toString()
     }
 
     internal suspend fun models(): List<CodexModel> = reader.read {
@@ -202,11 +222,46 @@ class CodexChats(
         models
     }
 
+    internal fun activity() = synchronized(sessions) {
+        sessions.values.mapNotNull { chat ->
+            val view = chat.state.value
+            val thread = view.threadId ?: return@mapNotNull null
+            if (!view.connected || chat.output == null) return@mapNotNull null
+            val phase = when {
+                view.approvals.isNotEmpty() || view.status == CodexChatState.WAITING_FOR_APPROVAL -> ChatPhase.APPROVAL
+                view.status == CodexChatState.WAITING_FOR_INPUT -> ChatPhase.INPUT
+                view.activeTurn != null || view.status == CodexChatState.RUNNING -> ChatPhase.WORKING
+                view.outcome == "failed" || view.status == CodexChatState.ERROR -> ChatPhase.FAILED
+                else -> ChatPhase.OPEN
+            }
+            ProjectChatActivity(chat.projectId, thread, phase, view.reply.takeIf { view.outcome != "interrupted" })
+        }
+    }
+
     internal fun active(projectId: String) = synchronized(sessions) {
         sessions.values.filter { it.projectId == projectId }
     }
 
     internal fun find(key: String) = synchronized(sessions) { sessions.values.find { it.key == key } }
+
+    // DesktopProjects serializes attachments across projects. Copy the candidates before
+    // waiting for process shutdown, which removes the session under this same monitor.
+    internal suspend fun makeRoom(folder: Path, thread: String?, allowed: suspend () -> Boolean) {
+        val candidates = synchronized(sessions) {
+            if (sessions.size < TERMINAL_SESSION_LIMIT) return
+            sessions.values.sortedBy { it.exchange.lastUse }
+        }
+        // An invalid or foreign thread must not displace a session on this computer.
+        if (thread != null) reader.read {
+            if (state(checkThread(folder, thread), thread) != CodexChatState.NOT_LOADED)
+                throw SyncFailure("Cannot take ownership of this chat. Check open terminals.")
+        }
+        for (candidate in candidates) {
+            if (candidate.exchange.releaseIfIdle(allowed)) return
+        }
+        throw SyncFailure("All $TERMINAL_SESSION_LIMIT Codex sessions on this computer are in use. " +
+            "Wait for a task to finish or use End session in another chat.")
+    }
 
     internal suspend fun openNative(
         projectId: String, thread: String?, output: Path? = null, resolve: () -> Path,
@@ -304,6 +359,7 @@ class CodexChats(
                         chat.serve(this, id, snapshot, {
                             if (resolve() != folder) throw SyncFailure("Project folder changed.")
                         }, { state(it, id) }, emit = emit,
+                            model = result.string("model"), effort = result.string("reasoningEffort"),
                             approvalPolicy = result.string("approvalPolicy") ?: if ("approvalPolicy" in result) "custom" else "on-request",
                             sandbox = (result["sandbox"] as? JsonObject)?.string("type")
                                 ?: if (existing == null) "workspaceWrite" else null)
@@ -346,7 +402,10 @@ class CodexChats(
             val content = item.objects("content")
             val text = content.filter { it.string("type") == "text" }.joinToString("\n") { it.string("text") ?: invalidReply() }
             val images = content.count { it.string("type") in listOf("image", "localImage") }
-            if (text.isEmpty() && images == 0) null else CodexMessage(CodexRole.USER, text, images)
+            if (text.isEmpty() && images == 0) null else CodexMessage(CodexRole.USER, text, images,
+                content.filter { it.string("type") == "image" }.mapNotNull { it.string("url") }
+                    .filter { it.length <= 2_800_000 && (it.startsWith("data:image/png;base64,") ||
+                        it.startsWith("data:image/jpeg;base64,")) }.take(ChatImages.LIMIT))
         }
         else -> null
     }
@@ -357,8 +416,37 @@ class CodexChats(
 
 internal enum class CodexChatState { NOT_LOADED, OPEN_ELSEWHERE, IDLE, RUNNING, WAITING_FOR_APPROVAL, WAITING_FOR_INPUT, ERROR, UNKNOWN }
 internal enum class CodexRole { USER, ASSISTANT }
-internal data class CodexMessage(val role: CodexRole, val text: String, val imageCount: Int)
-internal data class CodexTurn(val id: String, val messages: List<CodexMessage>)
+internal data class CodexMessage(val role: CodexRole, val text: String, val imageCount: Int,
+                                 val photos: List<String> = emptyList())
+internal data class CodexTurn(
+    val id: String, val messages: List<CodexMessage>, val started: Long? = null, val completed: Long? = null,
+    val edits: List<CodexEdit> = emptyList(),
+)
+
+internal data class CodexEdit(val path: String, val added: Int, val removed: Int)
+
+// Only summarize confirmed patch events. Do not send diffs or absolute host paths to the viewer.
+internal fun JsonObject.completedEdits(): List<CodexEdit> {
+    if (string("type") != "fileChange" || string("status") != "completed") return emptyList()
+    return (get("changes") as? JsonArray).orEmpty().mapNotNull { entry ->
+        val change = entry as? JsonObject ?: return@mapNotNull null
+        val path = change.string("path")?.takeIf { it.isNotBlank() } ?: return@mapNotNull null
+        val diff = change.string("diff") ?: return@mapNotNull null
+        val kind = (change["kind"] as? JsonObject)?.string("type")
+        var added = 0
+        var removed = 0
+        for (line in diff.removeSuffix("\n").lineSequence()) {
+            when {
+                diff.isEmpty() -> break
+                kind == "add" -> added++
+                kind == "delete" -> removed++
+                line.startsWith("+") && !line.startsWith("+++ ") -> added++
+                line.startsWith("-") && !line.startsWith("--- ") -> removed++
+            }
+        }
+        CodexEdit(path, added, removed)
+    }
+}
 /** Turns are chronological within a page. Prepend the next page to load older messages. */
 internal data class CodexHistoryPage(val state: CodexChatState, val turns: List<CodexTurn>, val olderCursor: String?)
 

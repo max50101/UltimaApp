@@ -19,7 +19,7 @@ import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
 
 /** Dialogs select paths only; cache/download publication is owned by the transfer repository. */
-suspend fun chooseTransferFile(save: Boolean, suggestedName: String? = null): Path? =
+suspend fun chooseTransferFile(save: Boolean, suggestedName: String? = null, imagesOnly: Boolean = false): Path? =
     suspendCancellableCoroutine { continuation ->
         val current = AtomicReference<JFileChooser?>()
         continuation.invokeOnCancellation {
@@ -33,6 +33,11 @@ suspend fun chooseTransferFile(save: Boolean, suggestedName: String? = null): Pa
                         if (save) "Save received file — choose a new filename"
                         else "Choose a file to send"
                     fileSelectionMode = JFileChooser.FILES_ONLY
+                    if (imagesOnly) {
+                        dialogTitle = "Attach image to Codex"
+                        isAcceptAllFileFilterUsed = false
+                        fileFilter = javax.swing.filechooser.FileNameExtensionFilter("PNG or JPEG", "png", "jpg", "jpeg")
+                    }
                     if (save && suggestedName != null) selectedFile = java.io.File(suggestedName)
                 }
             current.set(chooser)

@@ -18,11 +18,16 @@ internal data class CodexConversationState(
     val olderCursor: String? = null,
     val activeTurn: String? = null,
     val outcome: String? = null,
+    val reply: String? = null,
     val approvals: List<CodexApproval> = emptyList(),
     val error: String? = null,
     val activity: String? = null,
     val approvalPolicy: String? = null,
     val sandbox: String? = null,
+    val tokens: Long? = null,
+    val contextWindow: Long? = null,
+    val model: String? = null,
+    val effort: String? = null,
 )
 
 /** A workspace owns the job. Collecting or dropping the view has no effect on a running turn. */
@@ -36,6 +41,8 @@ internal class CodexConversation(val projectId: String, thread: String?, val out
     private val approvals = CodexApprovals()
     private val responses = linkedMapOf<String, String>()
     private var inputs = emptyList<CodexMessage>()
+    private var started: Long? = null
+    private val edits = mutableMapOf<String, List<CodexEdit>>()
 
     private class Action(val apply: suspend CodexAppServer.() -> Unit) {
         val done = CompletableDeferred<Unit>()
@@ -59,15 +66,22 @@ internal class CodexConversation(val projectId: String, thread: String?, val out
         }
     }
 
-    suspend fun send(text: String, model: CodexModel? = null, effort: String? = null) {
+    suspend fun send(text: String, model: CodexModel? = null, effort: String? = null,
+                     images: List<String> = emptyList(), access: String? = null) {
         require(effort == null || model != null && effort in model.efforts)
-        input(text, null, model?.id, effort)
+        input(text, null, model?.id, effort, images, access)
     }
 
-    suspend fun steer(turnId: String, text: String) = input(text, turnId, null, null)
+    suspend fun steer(turnId: String, text: String, images: List<String> = emptyList()) =
+        input(text, turnId, null, null, images)
 
-    private suspend fun input(text: String, expected: String?, model: String?, effort: String?) {
-        require(text.isNotBlank() && text.length <= 64 * 1024)
+    private suspend fun input(text: String, expected: String?, model: String?, effort: String?, images: List<String>,
+                              access: String? = null) {
+        require(access == null || access in setOf("readOnly", "workspaceWrite", "dangerFullAccess"))
+        val policy = if (access == "dangerFullAccess") "never" else "on-request"
+        require((text.isNotBlank() || images.isNotEmpty()) && text.length <= 64 * 1024)
+        require(images.size <= ChatImages.LIMIT)
+        val urls = images.map(ChatImages::dataUrl)
         act {
             val view = current.value
             if (view.activeTurn != expected || (expected == null && view.status != CodexChatState.IDLE))
@@ -78,13 +92,31 @@ internal class CodexConversation(val projectId: String, thread: String?, val out
                 expected?.let { put("expectedTurnId", it) }
                 model?.let { put("model", it) }
                 effort?.let { put("effort", it) }
-                putJsonArray("input") { addJsonObject { put("type", "text"); put("text", text) } }
+                if (access != null) {
+                    put("approvalPolicy", policy)
+                    putJsonObject("sandboxPolicy") {
+                        put("type", access)
+                        if (access != "dangerFullAccess") put("networkAccess", false)
+                        if (access == "workspaceWrite") {
+                            putJsonArray("writableRoots") { output?.let { add(it.toString()) } }
+                            put("excludeTmpdirEnvVar", false)
+                            put("excludeSlashTmp", false)
+                        }
+                    }
+                }
+                putJsonArray("input") {
+                    for (url in urls) addJsonObject { put("type", "image"); put("url", url) }
+                    if (text.isNotBlank()) addJsonObject { put("type", "text"); put("text", text) }
+                }
             })
             if (expected == null) {
                 val turn = result["turn"] as? JsonObject ?: invalidReply()
-                start(turn.string("id") ?: invalidReply())
+                start(turn.string("id") ?: invalidReply(), turn.string("startedAt")?.toLongOrNull())
+                if (access != null) current.value = current.value.copy(sandbox = access, approvalPolicy = policy)
+                if (model != null) current.value = current.value.copy(model = model, effort = effort)
             } else if (result.string("turnId") != expected) invalidReply()
-            inputs = inputs + CodexMessage(CodexRole.USER, text, 0)
+            inputs = inputs + CodexMessage(CodexRole.USER, text, images.size, urls)
+            if (urls.isNotEmpty()) trimPhotos()
             render()
         }
     }
@@ -107,8 +139,10 @@ internal class CodexConversation(val projectId: String, thread: String?, val out
         current.value = current.value.copy(approvals = approvals.prompts)
     }
 
-    private fun start(id: String) {
+    private fun start(id: String, time: Long?) {
         if (current.value.activeTurn == id) return
+        started = time ?: System.currentTimeMillis() / 1000
+        edits.clear()
         inputs = emptyList()
         responses.clear()
         approvals.clear()
@@ -117,12 +151,28 @@ internal class CodexConversation(val projectId: String, thread: String?, val out
         )
     }
 
+    // Bound data URLs independently of the viewer cache. Keep the text and the
+    // attachment count even after the preview has aged out of a long-running chat.
+    private fun trimPhotos() {
+        var budget = 8 * 1024 * 1024
+        fun trim(messages: List<CodexMessage>) = messages.asReversed().map { message ->
+            budget -= message.photos.sumOf { it.length }
+            if (budget < 0 && message.photos.isNotEmpty()) message.copy(photos = emptyList()) else message
+        }.asReversed()
+        inputs = trim(inputs)
+        val view = current.value
+        current.value = view.copy(turns = view.turns.asReversed().map { turn ->
+            if (turn.id == view.activeTurn || turn.messages.none { it.photos.isNotEmpty() }) turn
+            else turn.copy(messages = trim(turn.messages))
+        }.asReversed())
+    }
+
     private fun render() {
         val view = current.value
         val id = view.activeTurn ?: return
         val messages = inputs + responses.values.map { CodexMessage(CodexRole.ASSISTANT, it, 0) }
         val previous = view.turns.dropLastWhile { it.id == id }
-        current.value = view.copy(turns = previous + CodexTurn(id, messages))
+        current.value = view.copy(turns = previous + CodexTurn(id, messages, started, edits = edits.values.flatten()))
     }
 
     private fun disconnected() {
@@ -146,12 +196,13 @@ internal class CodexConversation(val projectId: String, thread: String?, val out
     internal suspend fun serve(
         server: CodexAppServer, id: String, snapshot: CodexHistoryPage,
         validate: () -> Unit, status: (JsonObject?) -> CodexChatState,
+        model: String? = null, effort: String? = null,
         approvalPolicy: String? = null, sandbox: String? = null, emit: suspend (CodexChatEvent) -> Unit,
     ) {
         val queue = Channel<Action>()
         actions = queue
         current.value = CodexConversationState(id, true, snapshot.state, snapshot.turns, snapshot.olderCursor,
-            approvalPolicy = approvalPolicy, sandbox = sandbox)
+            approvalPolicy = approvalPolicy, sandbox = sandbox, model = model, effort = effort)
         ready.complete(Unit)
         try {
             emit(CodexChatEvent.Snapshot(snapshot))
@@ -181,13 +232,20 @@ internal class CodexConversation(val projectId: String, thread: String?, val out
                 if (params.string("threadId") != id) continue
                 val turn = params["turn"] as? JsonObject
                 when (event.string("method")) {
+                    "thread/tokenUsage/updated" -> {
+                        val usage = params["tokenUsage"] as? JsonObject ?: continue
+                        val last = usage["last"] as? JsonObject ?: continue
+                        val count = last.string("totalTokens")?.toLongOrNull()?.takeIf { it >= 0 } ?: continue
+                        current.value = current.value.copy(tokens = count,
+                            contextWindow = usage.string("modelContextWindow")?.toLongOrNull()?.takeIf { it > 0 })
+                    }
                     "thread/closed" -> return
                     "thread/status/changed" -> {
                         val value = status(params["status"] as? JsonObject)
                         current.value = current.value.copy(status = value)
                         emit(CodexChatEvent.Status(value))
                     }
-                    "turn/started" -> start(turn?.string("id") ?: invalidReply())
+                    "turn/started" -> start(turn?.string("id") ?: invalidReply(), turn.string("startedAt")?.toLongOrNull())
                     "serverRequest/resolved" -> {
                         approvals.resolved(params["requestId"])
                         refreshApprovals()
@@ -207,7 +265,16 @@ internal class CodexConversation(val projectId: String, thread: String?, val out
                         } else null
                         current.value = current.value.copy(activity = activity)
                         when (item.string("type")) {
-                            "fileChange" -> approvals.fileChange(item)
+                            "fileChange" -> {
+                                approvals.fileChange(item)
+                                if (event.string("method") == "item/completed") {
+                                    val changes = item.completedEdits()
+                                    if (changes.isNotEmpty()) {
+                                        edits[item.string("id") ?: continue] = changes
+                                        render()
+                                    }
+                                }
+                            }
                             "agentMessage" -> if (event.string("method") == "item/completed") {
                                 responses[item.string("id") ?: invalidReply()] = item.string("text") ?: invalidReply()
                                 render()
@@ -227,8 +294,16 @@ internal class CodexConversation(val projectId: String, thread: String?, val out
                     "turn/completed" -> {
                         if (turn != null && turn.string("id") != current.value.activeTurn) continue
                         approvals.clear()
-                        current.value = current.value.copy(activeTurn = null, activity = null, status = CodexChatState.IDLE,
+                        val view = current.value
+                        val completed = turn?.string("completedAt")?.toLongOrNull() ?: System.currentTimeMillis() / 1000
+                        val answered = turn?.string("status") == "completed" &&
+                            view.turns.lastOrNull()?.let { last ->
+                                last.id == view.activeTurn && last.messages.any { it.role == CodexRole.ASSISTANT && it.text.isNotBlank() }
+                            } == true
+                        val turns = view.turns.map { if (it.id == view.activeTurn) it.copy(completed = completed) else it }
+                        current.value = view.copy(turns = turns, activeTurn = null, activity = null, status = CodexChatState.IDLE,
                             outcome = turn?.string("status"), approvals = emptyList(),
+                            reply = if (answered) java.util.UUID.randomUUID().toString() else view.reply,
                             error = if (turn?.string("status") == "failed") "Codex could not complete this turn." else null)
                         emit(CodexChatEvent.TurnEnded)
                     }

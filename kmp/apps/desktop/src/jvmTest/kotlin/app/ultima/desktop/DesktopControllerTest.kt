@@ -3,6 +3,7 @@ package app.ultima.desktop
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.ui.input.key.Key
 import androidx.compose.ui.test.*
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.graphics.asSkiaBitmap
 import app.ultima.domain.ProjectRow
 import app.ultima.domain.ProjectPage
@@ -24,32 +25,368 @@ import kotlin.test.*
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.first
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.put
+import kotlinx.serialization.json.jsonArray
+import kotlinx.serialization.json.jsonPrimitive
 
 class DesktopControllerTest {
+    @Test
+    fun syntaxHighlightingPreservesLongStringLiteralsAndComments() {
+        val code = "val data = \"" + "x".repeat(50000) + "\" // test"
+        for (dark in listOf(false, true)) {
+            val result = highlightedCode(code, dark)
+            assertEquals(code, result.text)
+            assertEquals(3, result.spanStyles.size)
+        }
+    }
+
     @OptIn(ExperimentalTestApi::class)
     @org.junit.Test(timeout = 30000)
-    fun nativeChatShowsRealPermissionsActivityAndFormattedMessages() = runDesktopComposeUiTest(width = 1270, height = 800) {
-        val target = NativeChatTarget(null, "app", "C:test", "1")
-        val state = TerminalsState(
-            projects = mapOf(null to ProjectPage(listOf(ProjectRow("app", "AiMusic", "main")))),
-            chats = mapOf((null to "app") to ProjectPage(listOf(ProjectRow("1", "Home screen", ""),
-                ProjectRow("2", "Build for Pixel 9", ""), ProjectRow("3", "Album covers", ""))))
-        )
-        val id = "00000000-0000-0000-0000-000000000001"
-        val bytes = checkNotNull(DesktopControllerTest::class.java.getResourceAsStream("/ultima.png")).use { it.readBytes() }
-        val picture = "$id\\t100\\t1\\t$id\\tHome.png"
-        val response = """{"status":"RUNNING","active":"turn","revision":"rev","connected":true,
-            "approvalPolicy":"on-request","sandbox":"workspaceWrite","activity":"Running a command",
-            "approvals":[],"messages":[{"role":"USER","text":"Show me the latest Home screen."},
-            {"role":"ASSISTANT","text":"**Home screen** captured on `Pixel 9`.\n\n![Home](sandbox:/tmp/Home.png)",
-             "pictures":["$picture"]}]}"""
+    fun nativeChatLoadsHistoryAndSendsSelectedPermissionsOnlyOnSubmit() =
+        runDesktopComposeUiTest(width = 1080, height = 780) {
+            val submitted = java.util.concurrent.ConcurrentLinkedQueue<String>()
+            setContent {
+                WorkspaceTheme {
+                    NativeChatScreen(TerminalsState(), NativeChatTarget(null, "app", "C:test", "1"), {}) { _, query ->
+                        when (query) {
+                            "models" -> "[]"
+                            "list" -> ""
+                            "state" -> """{"status":"IDLE","revision":"r","connected":true,
+                                "earlier":true,"history":"page","accessPicker":true,"approvals":[],
+                                "tokens":500,"contextWindow":2000,"messages":[{"id":"2","role":"USER","text":"Latest"}]}"""
+                            "state r" -> "same"
+                            "history page" -> """{"earlier":false,"messages":[{"id":"1","role":"USER","text":"Previous"}]}"""
+                            "limits" -> """[{"minutes":300,"used":42}]"""
+                            else -> { submitted.add(query); "ok" }
+                        }
+                    }
+                }
+            }
+            onNodeWithText("Load earlier messages").performClick()
+            onNodeWithText("Previous").assertIsDisplayed()
+            onAllNodesWithText("Latest").onLast().assertIsDisplayed()
+            onNodeWithText("Load earlier messages").assertDoesNotExist()
+            onNodeWithText("Context 25%").performClick()
+            onNodeWithText("5 h · 42% used").assertIsDisplayed()
+            onNodeWithText("Done").performClick()
+            onNodeWithText("Permissions ·", substring = true).performClick()
+            onNodeWithText("Read only").performClick()
+            onNodeWithText("Next message · Read only").assertIsDisplayed()
+            assertTrue(submitted.isEmpty())
+            onNode(hasSetTextAction()).performTextInput("Review")
+            onNodeWithContentDescription("Send").performClick()
+            waitUntil(timeoutMillis = 5000) { submitted.isNotEmpty() }
+            assertTrue(submitted.single().contains(""""access":"readOnly""""))
+        }
+
+    private fun assistantMessage(text: String) = buildJsonObject {
+        put("role", "ASSISTANT")
+        put("text", text)
+    }
+
+    @OptIn(ExperimentalTestApi::class)
+    @org.junit.Test(timeout = 30000)
+    fun nativeChatShowsReadOnlyMarkdownTasksAndPreservesOrdinaryListsAndCode() =
+        runDesktopComposeUiTest(width = 575, height = 515) {
+            val text = """
+                ### Монетизация
+
+                - [ ] Реальное получение статуса подписки.
+                - [x] Получение **цен** в рублях.
+                * [X] Интеграция CloudPayments.
+                  + [ ] Восстановление покупок.
+                - [ ] Серверная проверка запрета покупки токенов без действующей подписки.
+
+                - Обычный пункт
+                - [ссылка](docs/test.md)
+
+                ```md
+                - [x] пример
+                ```
+            """.trimIndent()
+            setContent {
+                WorkspaceTheme {
+                    androidx.compose.material3.Surface {
+                        ChatMessage(assistantMessage(text), { error("Unexpected fetch") }, {})
+                    }
+                }
+            }
+            onNodeWithText("Реальное получение статуса подписки.").assertIsOff().assertHasNoClickAction()
+            onNodeWithText("Получение цен в рублях.").assertIsOn().assertHasNoClickAction()
+            onNodeWithText("Интеграция CloudPayments.").assertIsOn()
+            val nested = onNodeWithText("Восстановление покупок.").assertIsOff().fetchSemanticsNode().boundsInRoot
+            val wrapped = onNodeWithText("Серверная проверка", substring = true).assertIsOff().fetchSemanticsNode().boundsInRoot
+            assertTrue(nested.left > wrapped.left && wrapped.height > nested.height)
+            onNodeWithText("• Обычный пункт", substring = true).assertIsDisplayed()
+            onNodeWithText("• ссылка", substring = true).assertIsDisplayed()
+            onNodeWithText("- [x] пример").assertIsDisplayed()
+            java.io.File("build/reports/chat-tasks.png").apply {
+                parentFile.mkdirs()
+                writeBytes(org.jetbrains.skia.Image.makeFromBitmap(onRoot().captureToImage().asSkiaBitmap()).encodeToData()!!.bytes)
+            }
+        }
+
+    @OptIn(ExperimentalTestApi::class)
+    @org.junit.Test(timeout = 30000)
+    fun nativeChatLaysOutRussianTablesWithSharedColumnWidths() = runDesktopComposeUiTest(width = 790, height = 750) {
+        val text = """
+            ## 1. Что проверено на реальном бэкенде
+
+            | Функция | Статус |
+            |---|---|
+            | Авторизация и восстановление аккаунта | ✅ |
+            | Генерация песни по описанию | ✅ |
+            | Создание кавера с готовым голосом | ✅ |
+            | Visual Clip | ✅ |
+            | Воспроизведение и скачивание | ✅ |
+            | Списание кредитов | ✅ |
+
+            ## 2. Что ещё не проверено на реальном бэкенде
+
+            | Функция | Причина |
+            |:---|:---|
+            | 🔴 Клонирование голоса | Нужен **разрешённый** образец голоса |
+            | 🔴 Кавер с клонированным голосом | Для проверки сначала нужно завершить клонирование и получить идентификатор голоса. |
+
+            Осталось проверить два сценария.
+        """.trimIndent()
+        val message = assistantMessage(text)
         setContent {
             WorkspaceTheme {
-                NativeChatScreen(state, target, {}) { query ->
+                androidx.compose.material3.Surface {
+                    ChatMessage(message, { error("Tables must not access the host") }, {})
+                }
+            }
+        }
+        onAllNodesWithText("Функция").assertCountEquals(2)
+        onNodeWithText("|---|---|", substring = true).assertDoesNotExist()
+        onNodeWithText("Нужен разрешённый образец голоса").assertIsDisplayed()
+        val status = onNodeWithText("Статус").fetchSemanticsNode().boundsInRoot
+        val checks = onAllNodesWithText("✅").fetchSemanticsNodes()
+        assertEquals(6, checks.size)
+        assertTrue(checks.all { it.boundsInRoot.left == status.left && it.boundsInRoot.right == status.right })
+        assertEquals(status.left, onNodeWithText("Visual Clip").fetchSemanticsNode().boundsInRoot.right)
+        onNodeWithText("Осталось проверить два сценария.").assertIsDisplayed()
+        java.io.File("build/reports/chat-tables.png").apply {
+            parentFile.mkdirs()
+            writeBytes(org.jetbrains.skia.Image.makeFromBitmap(onRoot().captureToImage().asSkiaBitmap()).encodeToData()!!.bytes)
+        }
+    }
+
+    @Test
+    fun checklistBelowTableKeepsSectionsAndInlineExamplesSeparate() {
+        val content = "A|B\n---|---\n1|2\n\n### Status\n- [ ] One\nDone\n- [X] Two\n`- [x]`"
+        val blocks = answerBlocks(content)
+        assertIs<AnswerBlock.Table>(blocks.first())
+        assertEquals(AnswerBlock.Paragraph("\n### Status"), blocks[1])
+        assertFalse(assertIs<AnswerBlock.Checklist>(blocks[2]).entries.single().checked)
+        assertEquals(AnswerBlock.Paragraph("Done"), blocks[3])
+        assertTrue(assertIs<AnswerBlock.Checklist>(blocks[4]).entries.single().checked)
+        assertEquals(AnswerBlock.Paragraph("`- [x]`"), blocks.last())
+    }
+
+    @Test
+    fun tableBlocksPreserveSurroundingTextCodeEscapesAndIncompleteRows() {
+        val blocks = answerBlocks("Before\nName | Example | Count\n:--|:--:|--:\na\\|b | `x|y` | 4\nnext | partial")
+        val table = assertIs<AnswerBlock.Table>(blocks[1])
+        assertEquals(AnswerBlock.Paragraph("Before"), blocks.first())
+        assertEquals(listOf("a|b", "`x|y`", "4"), table.rows[1])
+        assertEquals(listOf(TextAlign.Start, TextAlign.Center, TextAlign.End), table.alignment)
+        assertEquals(AnswerBlock.Paragraph("next | partial"), blocks.last())
+        for (text in listOf("A | B\n---", "This | is\nnot | a table", "A | B\n---|---|---", "Text\n---")) {
+            assertEquals(listOf(AnswerBlock.Paragraph(text)), answerBlocks(text))
+        }
+        val emptyCell = assertIs<AnswerBlock.Table>(answerBlocks("|A|B|\r\n|---|---|\r\n|a||").single())
+        assertEquals(listOf("a", ""), emptyCell.rows.last())
+    }
+
+    @OptIn(ExperimentalTestApi::class)
+    @org.junit.Test(timeout = 30000)
+    fun nativeChatScrollsWideTablesAndLeavesFencedExamplesLiteral() =
+        runDesktopComposeUiTest(width = 370, height = 530) {
+            val text = "```md\n| literal | example |\n|---|---|\n```\n\nA|B|C|D|E|F\n---|---|---|---|---|---\n1|2|3|4|5|6"
+            val message = assistantMessage(text)
+            setContent {
+                androidx.compose.material3.MaterialTheme(colorScheme = androidx.compose.material3.darkColorScheme()) {
+                    androidx.compose.material3.Surface { ChatMessage(message, { error("Unexpected fetch") }, {}) }
+                }
+            }
+            onNodeWithText("| literal | example |\n|---|---|").assertIsDisplayed()
+            onNodeWithContentDescription("Scroll table").assertIsDisplayed()
+            onNodeWithText("F").performScrollTo().assertIsDisplayed()
+        }
+
+    @OptIn(ExperimentalTestApi::class)
+    @org.junit.Test(timeout = 30000)
+    fun scrollingToTheTopFetchesOnePageAndKeepsThePreviousMessageVisible() =
+        runDesktopComposeUiTest(width = 740, height = 650) {
+            fun page(start: Int): String {
+                val rows = (start..start + 19).joinToString(",") { """{"id":"$it","role":"USER","text":"Row $it"}""" }
+                return """{"status":"IDLE","connected":true,"revision":"r","history":"$start",
+                           "earlier":true,"approvals":[],"messages":[$rows]}"""
+            }
+            val requests = mutableListOf<String>()
+            setContent {
+                WorkspaceTheme {
+                    NativeChatScreen(TerminalsState(), NativeChatTarget(null, "app", "C:test", "1"), {}) { _, query ->
+                        when (query) {
+                            "models" -> "[]"
+                            "state" -> page(21)
+                            "state r" -> "same"
+                            "list" -> ""
+                            else -> { requests.add(query); page(1) }
+                        }
+                    }
+                }
+            }
+            onNodeWithText("Row 40").assertIsDisplayed()
+            assertTrue(requests.isEmpty())
+            onNode(hasScrollToIndexAction()).performScrollToIndex(0)
+            onNodeWithText("Row 22").assertIsDisplayed()
+            assertEquals(listOf("history 21"), requests)
+            onNodeWithContentDescription("Scroll to bottom").performClick()
+            onNodeWithText("Row 40").assertIsDisplayed()
+        }
+
+    @OptIn(ExperimentalTestApi::class)
+    @org.junit.Test(timeout = 30000)
+    fun nativeChatScrollsToTheLastLineAndPreservesReadingPosition() =
+        runDesktopComposeUiTest(width = 710, height = 560) {
+            val messages = (1..18).joinToString(",") { """{"role":"USER","text":"Message $it"}""" }
+            val updates = kotlinx.coroutines.channels.Channel<String>(1)
+            fun state(last: String) = """{"status":"IDLE","revision":"$last","connected":true,
+                "earlier":true,"approvals":[],"messages":[$messages,{"role":"ASSISTANT","text":"$last"}]}"""
+            setContent {
+                WorkspaceTheme {
+                    NativeChatScreen(TerminalsState(), NativeChatTarget(null, "app", "C:test", "1"), {}) { _, query ->
+                        when (query) {
+                            "models" -> "[]"
+                            "state" -> state("Latest")
+                            "list" -> ""
+                            else -> updates.receive()
+                        }
+                    }
+                }
+            }
+            onNodeWithContentDescription("Chat scrollbar").assertIsDisplayed()
+            onNodeWithText("Latest").assertIsDisplayed()
+            onNodeWithContentDescription("Scroll to bottom").assertDoesNotExist()
+            onNode(hasScrollToIndexAction()).performScrollToIndex(0)
+            onNodeWithText("Message 2").assertIsDisplayed()
+            onNodeWithContentDescription("Scroll to bottom").assertIsDisplayed()
+            updates.trySend(state("Updated"))
+            mainClock.advanceTimeBy(2200)
+            onNodeWithText("Message 2").assertIsDisplayed()
+            onNodeWithContentDescription("Scroll to bottom").performClick()
+            onNodeWithText("Updated").assertIsDisplayed()
+            onNodeWithContentDescription("Scroll to bottom").assertDoesNotExist()
+        }
+
+    @OptIn(ExperimentalTestApi::class)
+    @org.junit.Test(timeout = 30000)
+    fun nativeChatShowsPastPublicationsAndRefreshesTheOpenPanel() = runDesktopComposeUiTest(width = 1230, height = 750) {
+        val target = NativeChatTarget(null, "app", "C:new-chat", "1")
+        val previous = "00000000-0000-0000-0000-000000000001"
+        val current = "00000000-0000-0000-0000-000000000002"
+        var published = "$previous\t10\t1\t$previous\tPrevious.pdf"
+        setContent {
+            WorkspaceTheme {
+                NativeChatScreen(TerminalsState(projectResults = null to "P:previous"), target, {}) { scope, query ->
                     when (query) {
+                        "list" -> if (scope == "P:app") published else ""
                         "models" -> "[]"
+                        "state" -> """{"status":"IDLE","revision":"rev","connected":true,"approvals":[],"messages":[]}"""
+                        else -> "same"
+                    }
+                }
+            }
+        }
+        onNodeWithText("What should we work on?").assertIsDisplayed()
+        onAllNodesWithText("Results").onLast().performClick()
+        onNodeWithText("Project results").assertIsDisplayed()
+        onNodeWithText("Previous.pdf").assertIsDisplayed()
+        published += "\n$current\t10\t2\t$current\tLatest.md"
+        mainClock.advanceTimeBy(4700)
+        onNodeWithText("Latest.md").assertIsDisplayed()
+        onNodeWithText("Previous.pdf").assertIsDisplayed()
+        onNodeWithText("2").assertIsDisplayed()
+    }
+
+    @OptIn(ExperimentalTestApi::class)
+    @org.junit.Test(timeout = 30000)
+    fun remoteChatRequestsProjectAccessOnlyOnOpen() = runDesktopComposeUiTest(width = 1230, height = 750) {
+        val target = NativeChatTarget("mac", "project", "C:chat", "thread")
+        val state = mutableStateOf(TerminalsState(nativeChat = target))
+        val id = "00000000-0000-0000-0000-000000000001"
+        val requests = mutableListOf<TerminalsIntent>()
+        setContent {
+            WorkspaceTheme {
+                NativeChatScreen(state.value, target, { requests.add(it) }) { scope, query ->
+                    when (query) {
+                        "list" -> {
+                            assertEquals("P:grant", scope)
+                            "$id\t10\t1\t$id\tRemote.pdf"
+                        }
+                        "models" -> "[]"
+                        "state" -> """{"status":"IDLE","revision":"rev","connected":true,"approvals":[],"messages":[]}"""
+                        else -> "same"
+                    }
+                }
+            }
+        }
+        onNodeWithText("What should we work on?").assertIsDisplayed()
+        assertTrue(requests.isEmpty())
+        onAllNodesWithText("Results").onLast().performClick()
+        val request = assertIs<TerminalsIntent.Project>(requests.single())
+        assertEquals(target, request.resultsForChat)
+        assertEquals(app.ultima.domain.ProjectRequest(app.ultima.domain.ProjectOp.RESULTS, target.project), request.request)
+        state.value = state.value.copy(chatResultsScope = "P:grant")
+        onNodeWithText("Remote.pdf").assertIsDisplayed()
+        mainClock.advanceTimeBy(4900)
+        assertEquals(1, requests.size)
+    }
+
+    @OptIn(ExperimentalTestApi::class)
+    @org.junit.Test(timeout = 30000)
+    fun nativeChatShowsRealPermissionsActivityAndFormattedMessages() = runDesktopComposeUiTest(width = 1440, height = 890) {
+        val target = NativeChatTarget(null, "app", "C:test", "1")
+        val now = java.time.Instant.now().epochSecond
+        val yesterday = java.time.ZonedDateTime.now().minusDays(1).toEpochSecond()
+        val actions = mutableListOf<TerminalsIntent>()
+        val state = TerminalsState(
+            chatPins = setOf(null to "1", null to "3"),
+            projects = mapOf(null to ProjectPage(listOf(ProjectRow("app", "AiMusic", "main")))),
+            chats = mapOf((null to "app") to ProjectPage(listOf(ProjectRow("1", "Home screen", ""),
+                ProjectRow("2", "Build for Pixel 9", now.toString()), ProjectRow("3", "Album covers", ""),
+                ProjectRow("4", "Import playlists", now.toString()), ProjectRow("5", "Sync library", yesterday.toString()))))
+        )
+        val id = "00000000-0000-0000-0000-000000000001"
+        fun preview(name: String): String {
+            val file = Path.of("../../../docs/design/$name.png")
+            val bytes = if (Files.isRegularFile(file)) Files.readAllBytes(file) else
+                checkNotNull(DesktopControllerTest::class.java.getResourceAsStream("/ultima.png")).use { it.readBytes() }
+            return java.util.Base64.getEncoder().encodeToString(bytes)
+        }
+        val picture = "$id\\t100\\t1\\t$id\\tHome.png"
+        val other = id.dropLast(1) + "2"
+        val second = "$other\\t100\\t1\\t$other\\tDark.png"
+        val response = """{"model":"gpt-5.4","effort":"medium","status":"RUNNING","active":"turn","revision":"rev","connected":true,
+            "approvalPolicy":"on-request","sandbox":"workspaceWrite","activity":"Running a command",
+            "approvals":[],"messages":[{"role":"USER","at":$now,"text":"Show the latest Home screen in both themes on Pixel 9."},
+            {"role":"ASSISTANT","at":$now,"text":"**Home screen** captured on `Pixel 9`.",
+             "edits":[{"file":"Player.kt","added":20,"removed":10},{"file":"Home.kt","added":8,"removed":2}],
+             "pictures":["$picture","$second"]}]}"""
+        setContent {
+            WorkspaceTheme {
+                NativeChatScreen(state, target, { actions.add(it) }) { scope, query ->
+                    assertEquals(if (query == "list") "P:app" else target.scope, scope)
+                    when (query) {
+                        "list" -> (picture + "\n" + second).replace("\\t", "\t")
+                        "models" -> """[{"id":"gpt-5.4","name":"GPT-5.4","efforts":["medium"]}]"""
                         "state" -> response
-                        "image-thumb $id 0" -> java.util.Base64.getEncoder().encodeToString(bytes)
+                        "image-thumb $id 0" -> preview("apple-mobile")
+                        "image-thumb $other 0" -> preview("terminals-mobile")
                         else -> awaitCancellation()
                     }
                 }
@@ -58,12 +395,27 @@ class DesktopControllerTest {
         onNodeWithText("Permissions · On request · Workspace write").assertIsDisplayed()
         onNodeWithText("Codex · Running a command").assertIsDisplayed()
         onNodeWithText("Home screen captured on Pixel 9.", substring = true).assertExists()
-        onNodeWithText("Home.png").assertIsDisplayed()
+        onNodeWithText("2 images").assertIsDisplayed()
+        onNodeWithText("GPT-5.4").assertIsDisplayed()
+        onNodeWithText("Medium").assertIsDisplayed()
+        onNodeWithText("Pinned").assertIsDisplayed()
+        onNodeWithText("Yesterday").assertIsDisplayed()
+        waitUntil(timeoutMillis = 3000) {
+            listOf("Home.png", "Dark.png").all { onAllNodesWithContentDescription(it).fetchSemanticsNodes().isNotEmpty() }
+        }
+        val home = onNodeWithContentDescription("Home.png").fetchSemanticsNode().boundsInRoot
+        val dark = onNodeWithContentDescription("Dark.png").fetchSemanticsNode().boundsInRoot
+        assertTrue(home.right < dark.left && home.top == dark.top)
         onNodeWithText("Dark theme").assertExists()
         java.io.File("build/reports/native-chat.png").apply {
             parentFile.mkdirs()
             writeBytes(org.jetbrains.skia.Image.makeFromBitmap(onRoot().captureToImage().asSkiaBitmap()).encodeToData()!!.bytes)
         }
+        onNodeWithText("+28", useUnmergedTree = true).assertIsDisplayed()
+        onNodeWithContentDescription("Pin Import playlists").performClick()
+        assertEquals(TerminalsIntent.PinChat(null, "app", "4", true), actions.single())
+        onNodeWithText("Changed 2 files").performClick()
+        onNodeWithText("Player.kt").assertIsDisplayed()
         onNodeWithText("Dark theme").performClick()
         onNodeWithText("Light theme").assertExists()
     }
@@ -109,6 +461,100 @@ class DesktopControllerTest {
             waitUntil(timeoutMillis = 3000) { counts[1] == 0 }
             onNodeWithText("Results").assertIsDisplayed()
             assertEquals(4, counts[4])
+        }
+
+    @Test
+    fun chatImageFragmentsReassembleWithUtf8AndOnlyOneFinalAction() = runBlocking {
+        val action = buildJsonObject {
+            put("op", "send")
+            put("text", "Проверь скриншоты")
+            put("images", kotlinx.serialization.json.JsonArray(List(4) {
+                kotlinx.serialization.json.JsonPrimitive("A".repeat(512 * 1024))
+            }))
+        }
+        val payload = StringBuilder()
+        var id: String? = null
+        var done = false
+        sendChatAction(action) { query ->
+            assertFalse(done)
+            val (kind, token, offset, part) = query.split(' ')
+            if (id == null) id = token
+            assertEquals(id, token)
+            assertEquals(payload.length, offset.toInt())
+            assertTrue(part.length in 1..240_000)
+            payload.append(part)
+            done = kind == "last"
+            if (done) "ok" else "next"
+        }
+        assertTrue(done)
+        assertTrue(payload.length <= 4 * 1024 * 1024)
+        assertEquals(action.toString(), java.util.Base64.getDecoder().decode(payload.toString()).decodeToString())
+    }
+
+    @OptIn(ExperimentalTestApi::class)
+    @org.junit.Test(timeout = 30000)
+    fun nativeChatAttachesFilesAndClipboardSnapshotsAndClearsOnlyOnConfirmation() =
+        runDesktopComposeUiTest(width = 650, height = 330) {
+            val clipboard = Clipboard("chat")
+            val image = BufferedImage(126, 91, BufferedImage.TYPE_INT_ARGB)
+            image.setRGB(1, 1, 0xff3399aa.toInt())
+            clipboard.setContents(object : Transferable {
+                override fun getTransferDataFlavors() = arrayOf(DataFlavor.imageFlavor)
+                override fun isDataFlavorSupported(flavor: DataFlavor) = flavor == DataFlavor.imageFlavor
+                override fun getTransferData(flavor: DataFlavor) = image
+            }, null)
+            val file = Files.createTempFile("chat-shot", ".png")
+            try {
+                ImageIO.write(image, "png", file.toFile())
+                var sent: kotlinx.serialization.json.JsonObject? = null
+                var confirm: (() -> Unit)? = null
+                setContent {
+                    WorkspaceTheme {
+                        Composer(emptyList(), null, null, null, true, { message, done ->
+                            sent = message
+                            confirm = done
+                        }, true, clipboard) { file }
+                    }
+                }
+                fun attached(count: Int) = waitUntil(timeoutMillis = 5000) {
+                    onAllNodesWithContentDescription("Attached image $count").fetchSemanticsNodes().isNotEmpty()
+                }
+                onNodeWithText("Ask Codex…").performClick()
+                for (key in listOf(Key.CtrlLeft, Key.MetaLeft)) {
+                    onNode(hasSetTextAction()).assertIsFocused()
+                    onRoot().performKeyInput {
+                        keyDown(key)
+                        pressKey(Key.V)
+                        keyUp(key)
+                    }
+                    attached(1)
+                    onNodeWithContentDescription("Send").assertIsEnabled()
+                    onNodeWithContentDescription("Remove image 1").performClick()
+                    onNodeWithContentDescription("Send").assertIsNotEnabled()
+                }
+                onNodeWithContentDescription("Add attachment or text").performClick()
+                onNodeWithText("Attach image…").performClick()
+                attached(1)
+                onNodeWithContentDescription("Add attachment or text").performClick()
+                onNodeWithText("Paste image").performClick()
+                attached(2)
+                clipboard.setContents(StringSelection("no image"), null)
+                image.setRGB(1, 1, 0)
+                onNode(hasSetTextAction()).performTextInput("Check")
+                onNodeWithContentDescription("Send").performClick()
+                onNodeWithContentDescription("Attached image 2").assertIsDisplayed()
+                val action = assertNotNull(sent)
+                assertEquals("Check", action["text"]?.jsonPrimitive?.content)
+                val images = action.getValue("images").jsonArray
+                assertEquals(2, images.size)
+                for (item in images) {
+                    val bytes = java.util.Base64.getDecoder().decode(item.jsonPrimitive.content)
+                    assertEquals(0xff3399aa.toInt(), ImageIO.read(bytes.inputStream()).getRGB(1, 1))
+                }
+                runOnIdle { assertNotNull(confirm).invoke() }
+                onNodeWithContentDescription("Attached image 1").assertDoesNotExist()
+                onNodeWithContentDescription("Send").assertIsNotEnabled()
+            } finally { Files.deleteIfExists(file) }
         }
 
     @OptIn(ExperimentalTestApi::class)

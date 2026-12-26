@@ -10,6 +10,17 @@ import kotlinx.coroutines.flow.*
 import kotlinx.serialization.json.*
 
 class CodexConversationTest {
+    @Test
+    fun onlySuccessfulFileChangesContributeToTheChatSummary() {
+        val changes = """{"type":"fileChange","status":"completed","changes":[
+            {"path":"/tmp/Home.kt","kind":{"type":"update"},"diff":"--- a/Home.kt\n+++ b/Home.kt\n@@\n-old\n+new\n+extra\n"},
+            {"path":"App.kt","kind":{"type":"add"},"diff":"first\nsecond\n"},
+            {"path":"Old.kt","kind":{"type":"delete"},"diff":"last\n"}]}"""
+        assertEquals(listOf(CodexEdit("/tmp/Home.kt", 2, 1), CodexEdit("App.kt", 2, 0), CodexEdit("Old.kt", 0, 1)),
+            Json.parseToJsonElement(changes).jsonObject.completedEdits())
+        assertTrue(Json.parseToJsonElement(changes.replace("completed", "failed")).jsonObject.completedEdits().isEmpty())
+    }
+
     private val thread = UUID.randomUUID().toString()
 
     private fun fixture(mode: String, test: suspend (DesktopProjects, String, Path) -> Unit) = runBlocking {
@@ -22,7 +33,11 @@ class CodexConversationTest {
                 root = pathlib.Path(__file__).parent
                 cwd = str(root/'Projects/App')
                 mode = '$mode'
-                tid = '$thread'
+                if mode == 'capacity':
+                    import uuid
+                    tid = str(uuid.uuid4())
+                else:
+                    tid = '$thread'
                 thread = dict(id=tid, cwd=cwd, status=dict(type='idle'))
                 def write(**data):
                     print(json.dumps(data), flush=True)
@@ -62,22 +77,47 @@ class CodexConversationTest {
                         with (root/'created').open('a') as log: print('start', file=log)
                         if mode == 'lostStart': sys.exit(0)
                         reply(thread=thread)
+                    elif method == 'account/rateLimits/read':
+                        reply(rateLimits=dict(primary=dict(usedPercent=28, windowDurationMins=300, resetsAt=150),
+                              planType='private', credits=dict(balance='private')), accountId='private')
                     elif method == 'model/list':
                         assert p['includeHidden'] == False
                         reply(data=[dict(model='fixture', displayName='Test', defaultReasoningEffort='low',
                               supportedReasoningEfforts=[dict(reasoningEffort='low')])])
                     elif method == 'turn/start':
-                        assert p['threadId'] == tid and p['input'] == [dict(type='text', text='Hello')]
+                        assert p['threadId'] == tid
+                        if mode == 'attachments':
+                            import base64
+                            content = p['input']
+                            assert len(content) == 1 and content[0]['type'] == 'image'
+                            photo = content[0]
+                            event('item/started', turnId='t', item=dict(type='userMessage', id='u', content=[
+                                  dict(type='image', url='data:image/png;base64,' + 'A'*300000)]))
+                            assert photo['url'].startswith('data:image/png;base64,')
+                            assert base64.b64decode(photo['url'].split(',')[1]) == (root/'shot.png').read_bytes()
+                        else:
+                            assert p['input'] == [dict(type='text', text='Hello')]
                         with (root/'sent').open('a') as log: print('sent', file=log)
                         if mode == 'lostSend': sys.exit(0)
                         if mode == 'hang': sys.stdin.read(); break
                         if mode == 'stream':
                             assert p['model'] == 'fixture' and p['effort'] == 'low'
                             event('item/agentMessage/delta', turnId='t', itemId='agent', delta='Ответ')
-                        if mode == 'command':
+                        if mode in ('command', 'capacity'):
                             approval(rid, 'commandExecution', command='pwd', cwd=cwd)
                         reply(turn=dict(id='t', status='inProgress'))
                         event('turn/started', turn=dict(id='t', status='inProgress'))
+                        if mode == 'access':
+                            assert p['sandboxPolicy'] == dict(type='readOnly',networkAccess=False)
+                            assert p['approvalPolicy'] == 'on-request'
+                            event('thread/tokenUsage/updated',tokenUsage=dict(last=dict(totalTokens=4321), modelContextWindow=100000))
+                            finish('failed')
+                        if mode == 'edits':
+                            event('item/completed',turnId='t',item=dict(type='fileChange', id='f', status='completed',
+                                  changes=[dict(path='/private/one/Home.kt', diff='test', kind=dict(type='add')),
+                                           dict(path='/private/two/Home.kt', diff='test', kind=dict(type='delete'))]))
+                            event('item/completed',turnId='t',item=dict(type='agentMessage', id='a', text='Done'))
+                            finish()
                         if mode == 'picture':
                             path = (root/'link').read_text()
                             event('item/agentMessage/delta',turnId='t',itemId='a',delta='![Home](sandbox:'+path+')')
@@ -92,7 +132,9 @@ class CodexConversationTest {
                                   params=dict(threadId='other',turnId='t',itemId='x',command='hidden'))
                             approval('new','commandExecution', command='ls', kind='humanCommand')
                     elif method == 'turn/steer':
-                        assert p == dict(threadId=tid, expectedTurnId='t', input=[dict(type='text', text='More')])
+                        items = [dict(type='text', text='More')]
+                        if mode == 'attachments': items = [photo, photo] + items
+                        assert p == dict(threadId=tid, expectedTurnId='t', input=items)
                         reply(turnId='t')
                         event('item/agentMessage/delta', turnId='t',itemId='agent',delta='!')
                     elif method == 'turn/interrupt':
@@ -114,6 +156,69 @@ class CodexConversationTest {
     }
 
     private fun answers(work: Path) = Files.readAllLines(work.resolve("answers")).map { Json.parseToJsonElement(it).jsonObject }
+
+    @Test
+    fun permissionsUsageAndLocalFileLinksAreScopedToTheChat() = fixture("access") { projects, project, work ->
+        val row = projects.page(ProjectRequest(ProjectOp.CODEX, project), true).rows.single()
+        suspend fun request(query: String, grant: String = "remote") = projects.exchange(row.id, grant, query) { true }
+        val file = Files.writeString(work.resolve("Projects/App/notes.md"), "hello")
+        assertFails { request("local-link notes.md") }
+        assertEquals(file.toString(), request("local-link notes.md", "C:" + row.id))
+        assertFails { request("local-link ../../codex", "C:" + row.id) }
+        val data = request("limits")
+        assertFalse("private" in data)
+        assertEquals(28, Json.parseToJsonElement(data).jsonArray.single().jsonObject.getValue("used").jsonPrimitive.int)
+        assertFails { request("""{"op":"send","text":"Hello","access":"dangerFullAccess"}""") }
+        assertEquals("ok", request("""{"op":"send","text":"Hello","access":"readOnly"}"""))
+        val view = projects.activeNativeChats(project).single().state.first { it.outcome != null }
+        assertEquals(4321L, view.tokens)
+        assertEquals(100000L, view.contextWindow)
+        assertEquals("readOnly", view.sandbox)
+        assertEquals(ChatPhase.FAILED, projects.activity().single().phase)
+    }
+
+    @Test
+    fun chatSummaryDistinguishesNamesAndDoesNotDisclosePaths() = fixture("edits") { projects, project, _ ->
+        val row = projects.page(ProjectRequest(ProjectOp.CODEX, project), true).rows.single()
+        val chat = projects.activeNativeChats(project).single()
+        chat.send("Hello")
+        chat.state.first { it.outcome == "completed" }
+        val state = projects.exchange(row.id, "viewer", "state") { true }
+        val badge = projects.activity().single()
+        assertEquals(ChatPhase.OPEN, badge.phase)
+        assertEquals(assertNotNull(badge.reply), Json.parseToJsonElement(state).jsonObject.getValue("reply").jsonPrimitive.content)
+        assertEquals(listOf(badge), ProjectChatActivity.decode(badge.encode()))
+        assertFalse("/private" in state)
+        val message = Json.parseToJsonElement(state).jsonObject.getValue("messages").jsonArray.last().jsonObject
+        assertTrue(message.getValue("at").jsonPrimitive.long > 0)
+        val edits = message.getValue("edits").jsonArray.map { it.jsonObject }
+        assertEquals(listOf("Home.kt", "Home.kt"), edits.map { it.getValue("file").jsonPrimitive.content })
+        assertEquals(2, edits.map { it.getValue("fileId") }.distinct().size)
+    }
+
+    @Test
+    fun openingSeventhChatReleasesOnlyAnIdleUnwatchedSession() = fixture("capacity") { projects, project, _ ->
+        val open = ProjectRequest(ProjectOp.CODEX, project)
+        val rows = List(TERMINAL_SESSION_LIMIT) { projects.page(open, remote = false).rows.single() }
+        val waiting = projects.activeNativeChats(project).first()
+        waiting.send("Hello")
+        waiting.state.first { it.approvals.isNotEmpty() }
+        projects.exchange(rows[1].id, "viewer", "state") { true }
+        assertEquals(rows[1], projects.page(open.copy(argument = rows[1].name), true).rows.single())
+        assertFailsWith<SyncFailure> { projects.page(open.copy(argument = thread), true) }
+        assertEquals(TERMINAL_SESSION_LIMIT, projects.activeNativeChats(project).size)
+        val next = projects.page(open, remote = false).rows.single()
+        val active = projects.activeNativeChats(project)
+        assertEquals(TERMINAL_SESSION_LIMIT, active.size)
+        assertTrue(active.any { it.key == next.id })
+        assertTrue(waiting in active && waiting.state.value.approvals.isNotEmpty())
+        assertTrue(active.any { it.key == rows[1].id })
+        assertFalse(active.any { it.key == rows[2].id })
+        assertFailsWith<SyncFailure> { projects.exchange(rows[2].id, "viewer", "state") { true } }
+        for (chat in active) projects.exchange(chat.key, "viewer", "state") { true }
+        assertFailsWith<SyncFailure> { projects.page(open, remote = true) }
+        assertEquals(active, projects.activeNativeChats(project))
+    }
 
     @Test
     fun assistantImageLinkProvidesThumbnailAndVerifiedOriginal() = fixture("picture") { projects, project, work ->
@@ -163,6 +268,55 @@ class CodexConversationTest {
     }
 
     @Test
+    fun largeScreenshotIsResizedAndAcceptedAsAJpegWithoutChangingTheFile() = runBlocking {
+        val original = java.awt.image.BufferedImage(2600, 900, java.awt.image.BufferedImage.TYPE_INT_RGB)
+        val noise = java.util.Random(1)
+        val pixels = (original.raster.dataBuffer as java.awt.image.DataBufferInt).data
+        for (index in pixels.indices) pixels[index] = noise.nextInt()
+        val path = Files.createTempFile("large-shot", ".png")
+        try {
+            javax.imageio.ImageIO.write(original, "png", path.toFile())
+            val before = Files.size(path)
+            val snapshot = ChatImages.fromFile(path)
+            assertEquals(before, Files.size(path))
+            assertTrue(snapshot.size <= 384 * 1024)
+            val encoded = java.util.Base64.getEncoder().encodeToString(snapshot)
+            assertTrue(ChatImages.dataUrl(encoded).startsWith("data:image/jpeg;base64,"))
+            assertTrue(javax.imageio.ImageIO.read(snapshot.inputStream()).width <= 2048)
+        } finally { Files.deleteIfExists(path) }
+    }
+
+    @Test
+    fun chatAcceptsOnlyBoundedImagesAndForwardsPixelsOnSendAndSteer() = fixture("attachments") { projects, project, work ->
+        val row = projects.page(ProjectRequest(ProjectOp.CODEX, project), true).rows.single()
+        suspend fun exchange(query: String) = projects.exchange(row.id, "viewer", query) { true }
+        assertTrue(Json.parseToJsonElement(exchange("state")).jsonObject.getValue("imageInput").jsonPrimitive.boolean)
+        val file = work.resolve("shot.png")
+        val picture = java.awt.image.BufferedImage(48, 32, java.awt.image.BufferedImage.TYPE_INT_ARGB)
+        picture.setRGB(1, 1, 0xff3399aa.toInt())
+        javax.imageio.ImageIO.write(picture, "png", file.toFile())
+        val bytes = ChatImages.fromFile(file)
+        Files.write(file, bytes)
+        val png = java.util.Base64.getEncoder().encodeToString(bytes)
+        for (invalid in listOf("https://example.com/image.jpg", "file:///tmp/x", "YWJj", "A".repeat(530000))) {
+            assertFails { exchange("""{"op":"send","text":"Hello","images":["$invalid"]}""") }
+        }
+        assertFails { exchange("""{"op":"send","text":"","images":["$png","$png","$png","$png","$png"]}""") }
+        assertFalse(Files.exists(work.resolve("sent")))
+        assertEquals("ok", exchange("""{"op":"send","text":"","images":["$png"]}"""))
+        assertEquals("ok", exchange("""{"op":"steer","turn":"t","text":"More","images":["$png","$png"]}"""))
+        val state = exchange("state")
+        assertFalse(state.contains(png))
+        val users = Json.parseToJsonElement(state).jsonObject.getValue("messages").jsonArray.map { it.jsonObject }
+            .filter { it.getValue("role").jsonPrimitive.content == "USER" }
+        assertEquals(listOf(1, 2), users.map { it.getValue("images").jsonPrimitive.int })
+        val photo = users.first().getValue("photos").jsonArray.single().jsonPrimitive.content.substringBefore('\t')
+        assertEquals(png, exchange("photo-read $photo 0"))
+        assertFails { exchange("photo-read $photo 1") }
+        assertFails { exchange("photo-read unknown 0") }
+    }
+
+    @Test
     fun projectViewerAttachesToOneSessionAndCannotReuseAClosedGrant() = fixture("command") { projects, project, _ ->
         val request = ProjectRequest(ProjectOp.CODEX, project)
         assertFalse(request.copy(argument = "../other").valid())
@@ -186,6 +340,7 @@ class CodexConversationTest {
         assertFails { exchange(last) }
         val chat = projects.activeNativeChats(project).single()
         val token = chat.state.first { it.approvals.isNotEmpty() }.approvals.single().token
+        assertEquals(ChatPhase.APPROVAL, projects.activity().single().phase)
         assertTrue(token in exchange("state $revision"))
         val decline = """{"op":"decide","token":"$token","decision":"DECLINE"}"""
         assertFailsWith<SyncFailure> { projects.exchange(row.id, "viewer", decline) { false } }
@@ -208,6 +363,8 @@ class CodexConversationTest {
         val view = active.state.first { it.turns.lastOrNull()?.messages?.lastOrNull()?.text == "Ответ" }
         assertEquals("t", view.activeTurn)
         assertEquals("Writing a response", view.activity)
+        assertEquals("fixture", view.model)
+        assertEquals("low", view.effort)
         assertEquals("workspaceWrite", view.sandbox)
         assertEquals("on-request", view.approvalPolicy)
         assertFailsWith<SyncFailure> { active.send("Hello") }

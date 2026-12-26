@@ -104,7 +104,7 @@ fun TerminalsScreen(
     workspaceSidebarVisible: Boolean = false,
 ) {
     if (state.projectsOpen) {
-        state.projectResults?.let { (device, scope) ->
+        if (LocalProjectGallery.current == null) state.projectResults?.let { (device, scope) ->
             LocalResults.current?.invoke(device, scope) { onIntent(TerminalsIntent.CloseResults) }
         }
         // Remove the native terminal surface while browsing, but keep the shell itself alive.

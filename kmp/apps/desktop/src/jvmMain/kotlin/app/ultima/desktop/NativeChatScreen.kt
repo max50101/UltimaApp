@@ -17,11 +17,22 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.platform.LocalWindowInfo
 import androidx.compose.ui.semantics.*
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.text.BasicTextField
 import app.ultima.domain.*
+import app.ultima.platform.desktop.ChatImages
+import app.ultima.platform.desktop.chooseTransferFile
+import app.ultima.platform.desktop.pasteTransferImage
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.graphics.ImageBitmap
+import java.awt.Toolkit
+import java.awt.datatransfer.Clipboard
+import java.awt.datatransfer.DataFlavor
 import app.ultima.presentation.*
 import java.util.Base64
 import java.util.UUID
@@ -33,25 +44,27 @@ import kotlinx.serialization.json.*
 private fun JsonObject.value(key: String) = this[key]?.jsonPrimitive?.contentOrNull
 private fun JsonObject.rows(key: String) = getValue(key).jsonArray.map { it.jsonObject }
 
-internal suspend fun sendChatAction(payload: String, fetch: suspend (String) -> String) {
+internal suspend fun sendChatAction(action: JsonObject, fetch: suspend (String) -> String) {
+    val payload = action.toString()
     val bytes = payload.encodeToByteArray()
     if (bytes.size <= 960) {
         check(fetch(payload) == "ok")
         return
     }
     val id = UUID.randomUUID().toString()
-    val parts = Base64.getEncoder().encodeToString(bytes).chunked(880)
+    val size = if ("images" in action) 240_000 else 880
+    val parts = Base64.getEncoder().encodeToString(bytes).chunked(size)
     parts.forEachIndexed { index, part ->
         val last = index == parts.lastIndex
         val prefix = if (last) "last" else "part"
-        check(fetch("$prefix $id " + index * 880 + " $part") == if (last) "ok" else "next")
+        check(fetch("$prefix $id " + index * size + " $part") == if (last) "ok" else "next")
     }
 }
 
 @Composable
 internal fun NativeChatScreen(
     state: TerminalsState, target: NativeChatTarget, send: (TerminalsIntent) -> Unit,
-    theme: MutableState<Boolean> = remember { mutableStateOf(false) }, fetch: suspend (String) -> String,
+    theme: MutableState<Boolean> = remember { mutableStateOf(false) }, exchange: suspend (String, String) -> String,
 ) {
     var dark by theme
     val palette = if (dark) darkColorScheme(
@@ -66,20 +79,29 @@ internal fun NativeChatScreen(
     )
     MaterialTheme(colorScheme = palette) {
         Surface(Modifier.fillMaxSize()) {
-            ChatWorkspace(state, target, send, fetch, dark) { dark = !dark }
+            // Only project gallery operations use the independent history grant. Inline images,
+            // messages and chat actions always belong to the live chat.
+            val resultsScope = if (target.device == null) "P:" + target.project else state.chatResultsScope
+            ChatWorkspace(state, target, send, resultsScope, { query ->
+                // Before a project grant is requested, a clicked link can only
+                // resolve against publications of this exact chat session.
+                exchange(if (isGalleryQuery(query) && resultsScope != null) resultsScope else target.scope, query)
+            }, dark) { dark = !dark }
         }
     }
 }
 
 @Composable
 private fun ChatWorkspace(
-    state: TerminalsState, target: NativeChatTarget, send: (TerminalsIntent) -> Unit, fetch: suspend (String) -> String,
+    state: TerminalsState, target: NativeChatTarget, send: (TerminalsIntent) -> Unit,
+    resultsScope: String?, fetch: suspend (String) -> String,
     dark: Boolean, toggleTheme: () -> Unit,
 ) {
     val colors = MaterialTheme.colorScheme
     val jobs = rememberCoroutineScope()
     val gate = remember { Mutex() }
     var view by remember { mutableStateOf<JsonObject?>(null) }
+    var access by remember { mutableStateOf<String?>(null) }
     var models by remember { mutableStateOf(listOf<JsonObject>()) }
     var failure by remember { mutableStateOf<String?>(null) }
     var busy by remember { mutableStateOf(false) }
@@ -88,6 +110,11 @@ private fun ChatWorkspace(
     var inspector by remember { mutableStateOf(false) }
     var ending by remember { mutableStateOf(false) }
     var collapsed by remember { mutableStateOf(false) }
+    var files by remember { mutableStateOf<List<PublishedFile>?>(null) }
+    var unavailable by remember { mutableStateOf(false) }
+    var refreshResults by remember { mutableStateOf(0) }
+    var changes by remember { mutableStateOf(false) }
+    val edits = remember(view) { chatEdits(view?.rows("messages").orEmpty()) }
     val project = state.projects[target.device]?.rows?.find { it.id == target.project }
     val chats = state.chats[target.device to target.project]?.rows.orEmpty()
     val host = state.sharing.starters.find { it.deviceId == target.device }?.name
@@ -104,6 +131,17 @@ private fun ChatWorkspace(
     fun request(op: ProjectOp, arg: String = "") {
         if (!state.busy) send(TerminalsIntent.Project(target.device, ProjectRequest(op, target.project, arg)))
     }
+    fun openResults(sidePanel: Boolean = false) {
+        if (state.busy && resultsScope == null) return
+        if (sidePanel) inspector = true else gallery = true
+        // A remote chat alone grants no project history. Only an explicit open or retry
+        // may request it, using the same password and cooldown as Projects → Results.
+        if (target.device != null && (resultsScope == null || unavailable) && !state.busy) {
+            send(TerminalsIntent.Project(target.device, ProjectRequest(ProjectOp.RESULTS, target.project),
+                resultsForChat = target))
+        }
+        refreshResults++
+    }
     fun back() {
         send(TerminalsIntent.CloseChat)
         request(ProjectOp.CHATS)
@@ -119,7 +157,13 @@ private fun ChatWorkspace(
         jobs.launch {
             try {
                 gate.withLock {
-                    sendChatAction(action.toString(), fetch)
+                    val sending = action.value("op") == "send"
+                    val request = if (sending && access != null) buildJsonObject {
+                        action.forEach { (k, v) -> put(k, v) }
+                        put("access", access)
+                    } else action
+                    withContext(Dispatchers.IO) { sendChatAction(request, fetch) }
+                    if (sending) access = null
                     success()
                     if (action.value("op") != "close") refresh()
                 }
@@ -130,8 +174,8 @@ private fun ChatWorkspace(
             } finally { busy = false }
         }
     }
-    LaunchedEffect(paused, gallery, state.projectResults, view?.value("active")) {
-        if (paused || gallery || state.projectResults != null) return@LaunchedEffect
+    LaunchedEffect(paused, gallery, view?.value("active")) {
+        if (paused || gallery) return@LaunchedEffect
         while (isActive) {
             try {
                 gate.withLock { refresh() }
@@ -150,6 +194,35 @@ private fun ChatWorkspace(
         catch (e: CancellationException) { throw e }
         catch (_: Exception) { /* Default model remains available. */ }
     }
+    LaunchedEffect(resultsScope, view?.value("active"), gallery, inspector, refreshResults) {
+        if (resultsScope == null || gallery) return@LaunchedEffect
+        while (isActive) {
+            try {
+                val listed = PublishedFile.parse(fetch("list"))
+                ensureActive()
+                files = listed
+                unavailable = false
+            } catch (e: CancellationException) { throw e }
+            catch (_: Exception) {
+                files = null
+                unavailable = true
+                break
+            }
+            delay(if (inspector) 4500L else 15000L)
+        }
+    }
+    LaunchedEffect(gallery, resultsScope, state.error) {
+        if (gallery && resultsScope == null && state.error != null) gallery = false
+    }
+    if (changes) AlertDialog(onDismissRequest = { changes = false },
+        title = { Text("Changes in this chat") },
+        text = {
+            Column {
+                Text("Completed file edits reported by Codex in the loaded messages.", color = colors.onSurfaceVariant)
+                LazyColumn(Modifier.padding(top = 12.dp)) { items(edits.size) { ChangeRow(edits[it]) } }
+            }
+        },
+        confirmButton = { TextButton({ changes = false }) { Text("Done") } })
     if (ending) AlertDialog(onDismissRequest = { ending = false },
         title = { Text("End this chat session?") },
         text = { Text("This stops Codex on $host for everyone viewing this chat. Saved history stays in Projects.") },
@@ -158,7 +231,10 @@ private fun ChatWorkspace(
             act(buildJsonObject { put("op", "close") }, ::back)
         }) { Text("End session") } },
         dismissButton = { TextButton({ ending = false }) { Text("Cancel") } })
-    if (gallery) ResultsButton({ gallery = false }, null, null, remote = target.device != null, fetch = fetch)
+    if (gallery && resultsScope != null) key(resultsScope) {
+        ResultsButton({ gallery = false }, null, null, remote = target.device != null,
+            onCount = { unavailable = it == null }, fetch = fetch)
+    }
     BoxWithConstraints(Modifier.fillMaxSize().background(colors.background)) {
         val spacious = maxWidth >= 820.dp
         val wide = spacious && !collapsed
@@ -166,74 +242,17 @@ private fun ChatWorkspace(
         val panel = inspector && canInspect
         Row(Modifier.fillMaxSize()) {
             if (wide) {
-                Column(Modifier.width(256.dp).fillMaxHeight().background(colors.surfaceVariant)
-                    .padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        TextButton(::back, enabled = !busy && !state.busy) { Text("‹  Projects", fontSize = 14.sp) }
-                        Spacer(Modifier.weight(1f))
-                        IconButton({ collapsed = true }) {
-                            Text("◫", Modifier.semantics { contentDescription = "Hide sidebar" }, fontSize = 22.sp)
-                        }
-                    }
-                    Row(Modifier.padding(6.dp), verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                        Box(Modifier.size(42.dp).background(Brush.linearGradient(listOf(Color(0xFF9974FA),
-                            Color(0xFF4F36CE))), RoundedCornerShape(13.dp)), Alignment.Center) {
-                            Text(project?.name?.take(1)?.uppercase() ?: "C", color = Color.White,
-                                fontWeight = FontWeight.Bold, fontSize = 20.sp)
-                        }
-                        Column {
-                            Text(project?.name ?: "Codex", style = MaterialTheme.typography.titleLarge,
-                                maxLines = 1, overflow = TextOverflow.Ellipsis)
-                            Text(host, style = MaterialTheme.typography.bodyMedium, color = colors.onSurfaceVariant,
-                                maxLines = 1, overflow = TextOverflow.Ellipsis)
-                        }
-                    }
-                    OutlinedButton({ request(ProjectOp.CODEX) }, Modifier.fillMaxWidth(), enabled = !state.busy && !busy,
-                        colors = ButtonDefaults.outlinedButtonColors(containerColor = colors.surface),
-                        border = BorderStroke(1.dp, colors.outlineVariant), shape = RoundedCornerShape(10.dp)) {
-                        Text("＋   New chat", Modifier.fillMaxWidth(), fontSize = 14.sp)
-                    }
-                    Text("Recent chats", Modifier.padding(start = 11.dp, top = 10.dp), fontSize = 13.sp,
-                        color = colors.onSurfaceVariant)
-                    LazyColumn(Modifier.weight(1f)) {
-                        items(chats.size) { i ->
-                            val chat = chats[i]
-                            val selected = chat.id == target.thread
-                            Surface(shape = RoundedCornerShape(10.dp),
-                                color = if (selected) colors.primary.copy(alpha = .12f) else Color.Transparent) {
-                                Row(Modifier.fillMaxWidth().clickable(!selected && !state.busy && !busy) {
-                                    request(ProjectOp.CODEX, chat.id)
-                                }.padding(12.dp), horizontalArrangement = Arrangement.spacedBy(9.dp),
-                                    verticalAlignment = Alignment.CenterVertically) {
-                                    val tint = if (selected) colors.primary else colors.onSurfaceVariant
-                                    Canvas(Modifier.size(15.dp)) {
-                                        val stroke = 1.4.dp.toPx()
-                                        drawOval(tint, size = size.copy(height = size.height * .8f),
-                                            style = androidx.compose.ui.graphics.drawscope.Stroke(stroke))
-                                        drawLine(tint, androidx.compose.ui.geometry.Offset(size.width * .2f, size.height * .73f),
-                                            androidx.compose.ui.geometry.Offset(0f, size.height), stroke)
-                                    }
-                                    Text(if (selected) heading else chat.name, fontSize = 14.sp, maxLines = 2,
-                                        color = if (selected) colors.primary else colors.onSurface,
-                                        fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
-                                        overflow = TextOverflow.Ellipsis)
-                                }
-                            }
-                        }
-                    }
-                    HorizontalDivider()
-                    TextButton({ request(ProjectOp.RESULTS) }, enabled = !state.busy) { Text("Project results") }
-                    TextButton({ request(ProjectOp.SHELL) }, enabled = !busy && !state.busy) { Text("Open terminal") }
-                    TextButton(toggleTheme) { Text(if (dark) "Light theme" else "Dark theme", color = colors.onSurfaceVariant) }
-                }
+                ChatSidebar(state, target, heading, host, signal, busy || state.busy,
+                    view?.rows("approvals").orEmpty().size, files?.size, edits.size, dark,
+                    ::back, { collapsed = true }, toggleTheme, { changes = true }, { openResults() }, send, ::request)
                 VerticalDivider()
             }
             Column(Modifier.weight(1f).fillMaxHeight()) {
                 Row(Modifier.fillMaxWidth().padding(horizontal = 18.dp, vertical = 10.dp),
                     verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    if (!wide && spacious) IconButton({ collapsed = false }) {
-                        Text("◫", Modifier.semantics { contentDescription = "Show sidebar" }, fontSize = 22.sp)
+                    if (!wide && spacious) IconButton({ collapsed = false },
+                        Modifier.semantics { contentDescription = "Show sidebar" }) {
+                        Glyph(ChatGlyph.PANEL, colors.onSurfaceVariant, 21)
                     }
                     if (!spacious) TextButton(::back, enabled = !busy && !state.busy) { Text("‹ Projects") }
                     Column(Modifier.weight(1f)) {
@@ -250,20 +269,36 @@ private fun ChatWorkspace(
                         .border(1.dp, colors.outlineVariant, RoundedCornerShape(12.dp)).padding(4.dp),
                         verticalAlignment = Alignment.CenterVertically) {
                         if (spacious) Surface(shape = RoundedCornerShape(9.dp), shadowElevation = 1.dp) {
-                            Text("Chat", Modifier.padding(horizontal = 15.dp, vertical = 7.dp), fontWeight = FontWeight.SemiBold)
+                            Row(Modifier.padding(horizontal = 13.dp, vertical = 7.dp),
+                                verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(7.dp)) {
+                                Glyph(ChatGlyph.CHAT, size = 17)
+                                Text("Chat", fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
+                            }
                         }
-                        Text("Terminal", Modifier.clickable(enabled = !busy && !state.busy) { request(ProjectOp.SHELL) }
-                            .padding(horizontal = 12.dp, vertical = 7.dp), color = colors.onSurfaceVariant)
+                        Row(Modifier.clickable(enabled = !busy && !state.busy) { request(ProjectOp.SHELL) }
+                            .padding(horizontal = 12.dp, vertical = 7.dp), verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(7.dp)) {
+                            Glyph(ChatGlyph.TERM, colors.onSurfaceVariant, 17)
+                            Text("Terminal", fontSize = 14.sp, color = colors.onSurfaceVariant)
+                        }
                     }
-                    TextButton({ if (canInspect) inspector = !inspector else gallery = true }) {
-                        Text("Results", color = if (panel) colors.primary else colors.onSurface, fontWeight = FontWeight.SemiBold)
+                    if (spacious) VerticalDivider(Modifier.padding(horizontal = 6.dp).height(24.dp))
+                    TextButton({ if (panel) inspector = false else openResults(sidePanel = canInspect) },
+                        enabled = !state.busy || panel,
+                        colors = ButtonDefaults.textButtonColors(contentColor = if (panel) colors.primary else colors.onSurface)) {
+                        Glyph(ChatGlyph.IMAGES)
+                        Spacer(Modifier.width(7.dp))
+                        Text("Results", fontWeight = FontWeight.SemiBold)
                     }
                     var menu by remember { mutableStateOf(false) }
                     Box {
-                        IconButton({ menu = true }) { Text("•••", Modifier.semantics { contentDescription = "Chat options" }) }
+                        IconButton({ menu = true }, Modifier.semantics { contentDescription = "Chat options" }) {
+                            Glyph(ChatGlyph.MORE, size = 21)
+                        }
                         DropdownMenu(menu, { menu = false }) {
                             DropdownMenuItem({ Text(if (dark) "Light theme" else "Dark theme") }, { menu = false; toggleTheme() })
-                            DropdownMenuItem({ Text("Project results") }, { menu = false; request(ProjectOp.RESULTS) })
+                            DropdownMenuItem({ Text("Changes") }, { menu = false; changes = true }, enabled = edits.isNotEmpty())
+                            DropdownMenuItem({ Text("Project results") }, { menu = false; openResults() }, enabled = !state.busy)
                             DropdownMenuItem({ Text("End session", color = colors.error) },
                                 { menu = false; ending = true }, enabled = !paused && !busy)
                         }
@@ -281,7 +316,8 @@ private fun ChatWorkspace(
                 Box(Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) {
                     val current = view
                     if (current == null && !paused) CircularProgressIndicator()
-                    if (current != null) Conversation(current, enabled, fetch, { gallery = true }) { act(it) }
+                    if (current != null) Conversation(current, enabled, fetch, target.device == null, { openResults() },
+                        { send(TerminalsIntent.SawReply(target, it)) }) { act(it) }
                 }
                 Column(Modifier.align(Alignment.CenterHorizontally).widthIn(max = 810.dp).fillMaxWidth()
                     .padding(horizontal = 22.dp, vertical = 9.dp)) {
@@ -297,35 +333,37 @@ private fun ChatWorkspace(
                             Text(status, fontSize = 14.sp, color = colors.primary)
                         }
                     }
-                    Composer(models, active, enabled && (active != null || view?.value("status") == "IDLE"), ::act)
-                    PermissionLine(view, project?.detail)
+                    Composer(models, view?.value("model"), view?.value("effort"), active,
+                        enabled && (active != null || view?.value("status") == "IDLE"), ::act,
+                        imagesSupported = view?.value("imageInput") == "true")
+                    PermissionLine(view, project?.detail, enabled && active == null, target.device == null,
+                        access, { access = it }, fetch)
                 }
             }
             if (panel) {
                 VerticalDivider()
                 Column(Modifier.width(276.dp).fillMaxHeight().padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                    Text("Chat results", style = MaterialTheme.typography.titleMedium)
-                    var files by remember { mutableStateOf<List<PublishedFile>?>(null) }
-                    var unavailable by remember { mutableStateOf(false) }
-                    LaunchedEffect(view?.value("active"), gallery) {
-                        if (!gallery) try { files = PublishedFile.parse(fetch("list")); unavailable = false }
-                        catch (e: CancellationException) { throw e }
-                        catch (_: Exception) { unavailable = true }
+                    Text("Project results", style = MaterialTheme.typography.titleMedium)
+                    when {
+                        state.busy && target.device != null -> LinearProgressIndicator(Modifier.fillMaxWidth())
+                        unavailable || resultsScope == null -> Text("Project results unavailable. Check access and refresh.")
+                        files == null -> LinearProgressIndicator(Modifier.fillMaxWidth())
+                        files?.isEmpty() == true -> Text("No files published in this project.")
                     }
-                    if (unavailable) Text("Results unavailable")
-                    else if (files?.isEmpty() == true) Text("No files published in this session.")
                     LazyColumn(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(12.dp)) {
                         val listed = files.orEmpty()
-                        items(listed.size) { i ->
+                        items(listed.size, key = { listed[it].id }) { i ->
                             val file = listed[i]
-                            Column(Modifier.fillMaxWidth().clickable { gallery = true }) {
+                            Column(Modifier.fillMaxWidth().clickable { openResults() }) {
                                 if (file.image) ResultPicture(file, true, fetch, Modifier.fillMaxWidth().height(132.dp))
                                 Text(file.name, maxLines = 2, overflow = TextOverflow.Ellipsis)
                             }
                         }
                     }
-                    Button({ gallery = true }, Modifier.fillMaxWidth()) { Text("Open gallery") }
-                    TextButton({ request(ProjectOp.RESULTS) }) { Text("All project results") }
+                    Button({ openResults() }, Modifier.fillMaxWidth(), enabled = !state.busy && resultsScope != null && !unavailable) {
+                        Text("Open gallery")
+                    }
+                    TextButton({ openResults(sidePanel = true) }, enabled = !state.busy) { Text("Refresh") }
                 }
             }
         }
@@ -333,32 +371,94 @@ private fun ChatWorkspace(
 }
 
 @Composable
-private fun Conversation(view: JsonObject, enabled: Boolean, fetch: suspend (String) -> String,
-                         openResults: () -> Unit, action: (JsonObject) -> Unit) {
-    val messages = view.rows("messages")
+private fun BoxScope.Conversation(
+    view: JsonObject, enabled: Boolean, fetch: suspend (String) -> String, local: Boolean,
+    openResults: () -> Unit, sawReply: (String) -> Unit, action: (JsonObject) -> Unit,
+) {
+    var older by remember { mutableStateOf<List<JsonObject>>(emptyList()) }
+    var page by remember { mutableStateOf<JsonObject?>(null) }
+    var loading by remember { mutableStateOf(false) }
+    var retry by remember { mutableStateOf(false) }
+    val cursor = (page ?: view).value("history")
+    val messages = remember(older, view) {
+        val recent = view.rows("messages")
+        val ids = recent.mapNotNull { it.value("id") }.toSet()
+        older.filterNot { it.value("id") in ids } + recent
+    }
     val approvals = view.rows("approvals")
     val list = rememberLazyListState()
     val colors = MaterialTheme.colorScheme
     val end = messages.size + approvals.size
-    var follow by remember { mutableStateOf(true) }
-    LaunchedEffect(list) {
-        snapshotFlow { list.isScrollInProgress }.collect { scrolling ->
-            if (!scrolling) follow = !list.canScrollForward
+    val earlier = (page ?: view).value("earlier") == "true"
+    var requested by remember { mutableStateOf(false) }
+    var anchor by remember { mutableStateOf<Pair<Int, Int>?>(null) }
+    LaunchedEffect(page) {
+        // Wait for LazyColumn to have the new item count before restoring the position.
+        anchor?.let { (index, offset) -> list.scrollToItem(index, offset) }
+        anchor = null
+    }
+    val atTop by remember { derivedStateOf { !list.canScrollBackward && list.canScrollForward } }
+    // Loading a page changes the cursor while the header is still on screen.
+    // Wait for a new scroll to the top instead of fetching the whole history.
+    LaunchedEffect(atTop, requested) {
+        if (cursor == null || (!requested && (!atTop || retry))) return@LaunchedEffect
+        loading = true
+        try {
+            val result = Json.parseToJsonElement(fetch("history $cursor")).jsonObject
+            val rows = result.rows("messages")
+            val known = messages.mapNotNull { it.value("id") }.toSet()
+            val added = rows.filterNot { it.value("id") in known }
+            if (atTop && added.isNotEmpty()) {
+                // Keep the first previously visible message near its old position.
+                val header = if (result.value("earlier") == "true") 1 else 0
+                val offset = list.layoutInfo.visibleItemsInfo.firstOrNull { it.index == 1 }?.offset ?: 0
+                anchor = added.size + header to -offset.coerceAtLeast(0)
+            }
+            older = added + older
+            page = result
+            retry = false
+        } catch (e: CancellationException) { throw e }
+        catch (_: Exception) { retry = true }
+        finally { loading = false; requested = false }
+    }
+    // The final spacer is a stable target even when the last answer is taller than the viewport.
+    val bottom = end + if (earlier) 1 else 0
+    // Read the previous layout before the new text is measured. A scrollbar drag or a wheel
+    // movement away from the bottom must take precedence over streaming updates.
+    val follow = remember(view) { !list.canScrollForward && !list.isScrollInProgress }
+    LaunchedEffect(view) {
+        if (follow && end > 0 && !list.isScrollInProgress) list.scrollToItem(bottom)
+    }
+    val reply = view.value("reply")
+    val focused = LocalWindowInfo.current.isWindowFocused
+    LaunchedEffect(reply, focused, list.canScrollForward, bottom) {
+        if (focused && reply != null && !list.canScrollForward && messages.lastOrNull()?.value("role") == "ASSISTANT") {
+            withFrameNanos { }
+            if (!list.canScrollForward && list.layoutInfo.visibleItemsInfo.lastOrNull()?.index == bottom) sawReply(reply)
         }
     }
-    val earlier = view.value("earlier") == "true"
-    LaunchedEffect(view) {
-        if (follow && end > 0) list.scrollToItem(if (earlier) end + 1 else end)
-    }
-    if (end == 0 && view.value("earlier") != "true") {
+    if (end == 0 && !earlier) {
         Text("What should we work on?", style = MaterialTheme.typography.headlineSmall)
         return
     }
     LazyColumn(Modifier.widthIn(max = 810.dp).fillMaxSize(), state = list,
         contentPadding = PaddingValues(22.dp), verticalArrangement = Arrangement.spacedBy(18.dp)) {
-        if (earlier) item { Text("Showing recent messages only", color = colors.onSurfaceVariant) }
-        items(messages.size) { i ->
-            ChatMessage(messages[i], fetch, openResults)
+        if (earlier) item(key = "history") {
+            if (cursor == null) Text("Showing recent messages only", color = colors.onSurfaceVariant)
+            else TextButton({ requested = true }, enabled = !loading) {
+                Text(if (loading) "Loading…" else if (retry) "Retry loading earlier messages" else "Load earlier messages")
+            }
+        }
+        items(messages.size, key = { "msg:" + (messages[it].value("id") ?: it) }) { i ->
+            val time = chatTime(messages[i].value("at"))
+            Column(Modifier.fillMaxWidth()) {
+                if (time != null && time.toLocalDate() != chatTime(messages.getOrNull(i - 1)?.value("at"))?.toLocalDate()) {
+                    Text(chatDay(time.toLocalDate()) + ", " + time.format(chatClock),
+                        Modifier.align(Alignment.CenterHorizontally).padding(bottom = 20.dp),
+                        fontSize = 12.sp, color = colors.onSurfaceVariant)
+                }
+                ChatMessage(messages[i], fetch, openResults, local)
+            }
         }
         items(approvals.size, key = { approvals[it].value("token")!! }) { i ->
             val approval = approvals[i]
@@ -401,10 +501,43 @@ private fun Conversation(view: JsonObject, enabled: Boolean, fetch: suspend (Str
         }
         item { Spacer(Modifier.height(1.dp)) }
     }
+    VerticalScrollbar(
+        adapter = rememberScrollbarAdapter(list),
+        modifier = Modifier.align(Alignment.CenterEnd).fillMaxHeight().padding(vertical = 4.dp, horizontal = 3.dp)
+            .semantics { contentDescription = "Chat scrollbar" },
+        style = LocalScrollbarStyle.current.copy(
+            thickness = 9.dp,
+            unhoverColor = colors.onSurface.copy(alpha = .30f),
+            hoverColor = colors.onSurface.copy(alpha = .56f),
+        ),
+    )
+    if (list.canScrollForward) {
+        val scope = rememberCoroutineScope()
+        FilledTonalIconButton(
+            onClick = { scope.launch { list.scrollToItem(bottom) } },
+            modifier = Modifier.align(Alignment.BottomEnd).padding(end = 22.dp, bottom = 12.dp)
+                .size(42.dp).semantics { contentDescription = "Scroll to bottom" },
+            colors = IconButtonDefaults.filledTonalIconButtonColors(
+                containerColor = colors.primaryContainer, contentColor = colors.primary,
+            ),
+        ) {
+            Text("↓", fontSize = 23.sp)
+        }
+    }
 }
 
 @Composable
-private fun PermissionLine(view: JsonObject?, branch: String?) {
+private fun PermissionLine(view: JsonObject?, branch: String?, enabled: Boolean, local: Boolean,
+                           selected: String?, select: (String?) -> Unit, fetch: suspend (String) -> String) {
+    var menu by remember { mutableStateOf(false) }
+    var warning by remember { mutableStateOf(false) }
+    var usage by remember { mutableStateOf(false) }
+    if (usage) UsageDialog(view, fetch) { usage = false }
+    if (warning) AlertDialog(onDismissRequest = { warning = false },
+        title = { Text("Allow full access on this computer?") },
+        text = { Text("Codex may run commands outside the project, access the network and change files without asking. This applies to this chat, including remote viewers, until changed.") },
+        confirmButton = { TextButton({ select("dangerFullAccess"); warning = false }) { Text("Allow full access") } },
+        dismissButton = { TextButton({ warning = false }) { Text("Cancel") } })
     val colors = MaterialTheme.colorScheme
     val policy = when (val mode = view?.value("approvalPolicy")) {
         "on-request" -> "On request"
@@ -413,7 +546,7 @@ private fun PermissionLine(view: JsonObject?, branch: String?) {
         "never" -> "Never ask"
         else -> mode ?: "Unknown"
     }
-    val sandbox = when (val mode = view?.value("sandbox")) {
+    val sandbox = when (val mode = selected ?: view?.value("sandbox")) {
         "workspaceWrite" -> "Workspace write"
         "readOnly" -> "Read only"
         "dangerFullAccess" -> "Full access"
@@ -422,48 +555,167 @@ private fun PermissionLine(view: JsonObject?, branch: String?) {
     }
     Row(Modifier.fillMaxWidth().padding(top = 8.dp, start = 6.dp, end = 6.dp),
         verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(7.dp)) {
-        Canvas(Modifier.size(14.dp)) {
-            val w = size.width
-            val h = size.height
-            drawPath(androidx.compose.ui.graphics.Path().apply {
-                moveTo(w * .5f, 0f)
-                lineTo(w * .93f, h * .18f)
-                quadraticTo(w * .94f, h * .78f, w * .5f, h)
-                quadraticTo(w * .06f, h * .78f, w * .07f, h * .18f)
-                close()
-            }, colors.onSurfaceVariant, style = androidx.compose.ui.graphics.drawscope.Stroke(1.35.dp.toPx()))
+        Box(Modifier.weight(1f)) {
+            Row(Modifier.clickable(enabled = enabled && view?.value("accessPicker") == "true") { menu = true }
+                .padding(vertical = 5.dp), verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                Glyph(ChatGlyph.SHIELD, colors.onSurfaceVariant, 16)
+                val label = if (selected == null) "Permissions · $policy" else "Next message"
+                Text("$label · $sandbox", Modifier.weight(1f, fill = false), fontSize = 12.sp,
+                    color = if (sandbox == "Full access") colors.error else colors.onSurfaceVariant)
+                if (enabled && view?.value("accessPicker") == "true") Glyph(ChatGlyph.DOWN, size = 13)
+            }
+            DropdownMenu(menu, { menu = false }) {
+                Text("Applies from your next message", Modifier.padding(12.dp), style = MaterialTheme.typography.labelSmall)
+                DropdownMenuItem({ Text("Keep current permissions") }, { select(null); menu = false })
+                DropdownMenuItem({ Text("Read only") }, { select("readOnly"); menu = false })
+                DropdownMenuItem({ Text("Workspace write · On request") }, { select("workspaceWrite"); menu = false })
+                if (local) DropdownMenuItem({ Text("Full access…", color = colors.error) }, { warning = true; menu = false })
+            }
         }
-        Text("Permissions · $policy · $sandbox", Modifier.weight(1f), fontSize = 12.sp,
-            color = if (sandbox == "Full access") colors.error else colors.onSurfaceVariant)
-        if (!branch.isNullOrBlank()) Text(branch, Modifier.widthIn(max = 140.dp), fontSize = 12.sp,
-            color = colors.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
+        Text(contextLabel(view), Modifier.clickable { usage = true }.padding(5.dp),
+            color = colors.primary, fontSize = 12.sp)
+        if (!branch.isNullOrBlank()) {
+            Glyph(ChatGlyph.GIT, colors.onSurfaceVariant, 15)
+            Text(branch, Modifier.widthIn(max = 140.dp), fontSize = 12.sp,
+                color = colors.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
+        }
+    }
+}
+
+private fun contextLabel(view: JsonObject?): String {
+    val tokens = view?.value("tokens")?.toLongOrNull() ?: return "Usage"
+    val limit = view.value("contextWindow")?.toLongOrNull()?.takeIf { it > 0 } ?: return "$tokens tokens"
+    return "Context " + (tokens.toDouble() * 100 / limit).toInt() + "%"
+}
+
+@Composable
+private fun UsageDialog(view: JsonObject?, fetch: suspend (String) -> String, close: () -> Unit) {
+    var limits by remember { mutableStateOf<List<JsonObject>?>(null) }
+    LaunchedEffect(Unit) {
+        try { limits = Json.parseToJsonElement(fetch("limits")).jsonArray.map { it.jsonObject } }
+        catch (e: CancellationException) { throw e }
+        catch (_: Exception) { limits = emptyList() }
+    }
+    AlertDialog(onDismissRequest = close, title = { Text("Codex usage") }, text = {
+        Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+            val tokens = view?.value("tokens")
+            Text(if (tokens == null) "Waiting for context data from Codex." else
+                "Context · $tokens / " + (view.value("contextWindow") ?: "unknown") + " tokens")
+            if (limits == null) LinearProgressIndicator()
+            if (limits?.isEmpty() == true) Text("Usage limits unavailable for this account.")
+            for (window in limits.orEmpty()) {
+                val minutes = window.value("minutes")?.toLongOrNull()
+                val period = when {
+                    minutes == null -> "Limit"
+                    minutes % 1440 == 0L -> (minutes / 1440).toString() + " days"
+                    minutes % 60 == 0L -> (minutes / 60).toString() + " h"
+                    else -> "$minutes min"
+                }
+                Text("$period · " + window.value("used") + "% used")
+                chatTime(window.value("reset"))?.let { Text("Resets " + it.format(java.time.format.DateTimeFormatter.ofPattern("MMM d, HH:mm"))) }
+            }
+        }
+    }, confirmButton = { TextButton(close) { Text("Done") } })
+}
+
+private class DraftPicture(val bytes: ByteArray, val bitmap: ImageBitmap, val encoded: String)
+
+@Composable
+private fun DraftPictures(pictures: List<DraftPicture>, remove: (DraftPicture) -> Unit) {
+    var preview by remember { mutableStateOf<DraftPicture?>(null) }
+    preview?.let { picture -> ImageViewer("Attached image", { preview = null }) { picture.bytes } }
+    Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(start = 6.dp)) {
+        pictures.forEachIndexed { index, picture ->
+            Box {
+                Image(picture.bitmap, "Attached image " + (index + 1),
+                    Modifier.padding(6.dp).size(88.dp, 72.dp).clip(RoundedCornerShape(10.dp))
+                        .background(MaterialTheme.colorScheme.surfaceVariant).clickable { preview = picture })
+                IconButton({ remove(picture) }, Modifier.align(Alignment.TopEnd).size(25.dp)
+                    .semantics { contentDescription = "Remove image " + (index + 1) },
+                    colors = IconButtonDefaults.iconButtonColors(containerColor = MaterialTheme.colorScheme.onSurface,
+                        contentColor = MaterialTheme.colorScheme.surface)) { Text("×", fontSize = 17.sp) }
+            }
+        }
     }
 }
 
 @Composable
-private fun Composer(
-    models: List<JsonObject>, active: String?, enabled: Boolean, act: (JsonObject, () -> Unit) -> Unit,
+internal fun Composer(
+    models: List<JsonObject>, currentModel: String?, currentEffort: String?,
+    active: String?, enabled: Boolean, act: (JsonObject, () -> Unit) -> Unit,
+    imagesSupported: Boolean, imageClipboard: Clipboard? = null,
+    pickImage: suspend () -> java.nio.file.Path? = { chooseTransferFile(save = false, imagesOnly = true) },
 ) {
     var draft by remember { mutableStateOf("") }
     var model by remember { mutableStateOf<JsonObject?>(null) }
     var effort by remember { mutableStateOf<String?>(null) }
+    val colors = MaterialTheme.colorScheme
+    val selected = model ?: models.find { it.value("id") == currentModel }
+    val level = effort ?: if (model == null) currentEffort else null
+    @Suppress("DEPRECATION")
+    val clipboard = LocalClipboardManager.current
+    val jobs = rememberCoroutineScope()
+    val focus = remember { FocusRequester() }
+    val pictures = remember { mutableStateListOf<DraftPicture>() }
+    var reading by remember { mutableStateOf(false) }
+    var problem by remember { mutableStateOf<String?>(null) }
+    fun attach(paste: Boolean) {
+        if (reading) return
+        if (!imagesSupported || pictures.size >= ChatImages.LIMIT) {
+            problem = if (!imagesSupported) "Update Ultima on the host to send images." else "Up to 4 images per message."
+            return
+        }
+        reading = true
+        problem = null
+        jobs.launch {
+            try {
+                val bytes = if (paste) ChatImages.prepare(pasteTransferImage(imageClipboard))
+                    else ChatImages.fromFile(pickImage() ?: return@launch)
+                pictures.add(withContext(Dispatchers.Default) {
+                    DraftPicture(bytes, decodePicture(bytes), Base64.getEncoder().encodeToString(bytes))
+                })
+                focus.requestFocus()
+            } catch (e: CancellationException) { throw e }
+            catch (e: SyncFailure) { problem = e.message }
+            catch (_: Exception) { problem = "Couldn't read this image. Try a PNG or JPEG." }
+            finally { reading = false }
+        }
+    }
+    val canSend = enabled && !reading && (draft.isNotBlank() || pictures.isNotEmpty()) &&
+        draft.length <= 65536 && (pictures.isEmpty() || imagesSupported)
     fun submit() {
+        if (!canSend) return
         val text = draft
-        if (!enabled || text.isBlank() || text.length > 65536) return
+        val attached = pictures.toList()
         act(buildJsonObject {
             put("op", if (active == null) "send" else "steer")
             put("text", text)
+            if (attached.isNotEmpty()) putJsonArray("images") { attached.forEach { add(it.encoded) } }
             if (active != null) put("turn", active) else {
                 model?.let { put("model", it.value("id")) }
                 effort?.let { put("effort", it) }
             }
-        }) { if (draft == text) draft = "" }
+        }) {
+            if (draft == text) draft = ""
+            pictures.removeAll(attached)
+            problem = null
+        }
     }
     Surface(Modifier.fillMaxWidth(), shape = RoundedCornerShape(20.dp),
         border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant), shadowElevation = 4.dp) {
         Column(Modifier.padding(8.dp)) {
-            BasicTextField(draft, { draft = it }, Modifier.fillMaxWidth().padding(11.dp).onPreviewKeyEvent {
-                if (it.key != Key.Enter || it.isShiftPressed) false else {
+            if (pictures.isNotEmpty()) DraftPictures(pictures) { pictures.remove(it); problem = null; focus.requestFocus() }
+            if (reading) LinearProgressIndicator(Modifier.fillMaxWidth())
+            problem?.let { Text(it, Modifier.padding(8.dp), color = colors.error, fontSize = 13.sp) }
+            BasicTextField(draft, { draft = it }, Modifier.fillMaxWidth().padding(11.dp).focusRequester(focus).onPreviewKeyEvent {
+                if (it.key == Key.V && (it.isCtrlPressed || it.isMetaPressed) && !it.isShiftPressed && !it.isAltPressed &&
+                    it.type == KeyEventType.KeyDown && runCatching {
+                        (imageClipboard ?: Toolkit.getDefaultToolkit().systemClipboard).isDataFlavorAvailable(DataFlavor.imageFlavor)
+                    }.getOrDefault(false)) {
+                    attach(paste = true)
+                    true
+                } else if (it.key != Key.Enter || it.isShiftPressed) false else {
                     if (it.type == KeyEventType.KeyDown) submit()
                     true
                 }
@@ -478,30 +730,64 @@ private fun Composer(
                 })
             if (draft.length > 65536) Text("Message too long", color = MaterialTheme.colorScheme.error)
             Row(verticalAlignment = Alignment.CenterVertically) {
-                Box(Modifier.weight(1f)) {
-                    var choosing by remember { mutableStateOf(false) }
-                    TextButton({ choosing = true }, enabled = models.isNotEmpty() && active == null) {
-                        Text(model?.value("name") ?: "Codex default", maxLines = 1, overflow = TextOverflow.Ellipsis)
+                var adding by remember { mutableStateOf(false) }
+                Box {
+                    IconButton({ adding = true }, Modifier.semantics { contentDescription = "Add attachment or text" },
+                        colors = IconButtonDefaults.iconButtonColors(containerColor = colors.surfaceVariant)) {
+                        Glyph(ChatGlyph.PLUS, size = 22)
                     }
-                    DropdownMenu(choosing, { choosing = false }) {
-                        DropdownMenuItem({ Text("Codex default") }, { model = null; effort = null; choosing = false })
-                        for (option in models) DropdownMenuItem({ Text(option.value("name").orEmpty()) }, {
-                            model = option
-                            effort = option.value("defaultEffort")
-                            choosing = false
+                    DropdownMenu(adding, { adding = false }) {
+                        DropdownMenuItem({ Text("Attach image…") }, { adding = false; attach(paste = false) },
+                            enabled = !reading, leadingIcon = { Glyph(ChatGlyph.IMAGES) })
+                        DropdownMenuItem({ Text("Paste image") }, { adding = false; attach(paste = true) }, enabled = !reading)
+                        HorizontalDivider()
+                        DropdownMenuItem({ Text("Paste text") }, {
+                            draft += clipboard.getText()?.text.orEmpty()
+                            adding = false
+                        })
+                        DropdownMenuItem({ Text("Insert code from clipboard") }, {
+                            val code = clipboard.getText()?.text.orEmpty()
+                            val fence = "`".repeat(maxOf(3, (Regex("`+").findAll(code).maxOfOrNull { it.value.length } ?: 0) + 1))
+                            draft += "\n$fence\n$code\n$fence\n"
+                            adding = false
                         })
                     }
                 }
-                val efforts = model?.get("efforts")?.jsonArray.orEmpty()
-                if (efforts.isNotEmpty() && active == null) {
-                    var choosing by remember { mutableStateOf(false) }
-                    Box {
-                        TextButton({ choosing = true }) { Text(effort ?: "Reasoning") }
+                Row(Modifier.weight(1f), verticalAlignment = Alignment.CenterVertically) {
+                    Box(Modifier.widthIn(max = 210.dp).weight(1.5f, fill = false)) {
+                        var choosing by remember { mutableStateOf(false) }
+                        TextButton({ choosing = true }, enabled = models.isNotEmpty() && active == null,
+                            colors = ButtonDefaults.textButtonColors(contentColor = colors.onSurface, disabledContentColor = colors.onSurface)) {
+                            Text(selected?.value("name") ?: currentModel ?: "Codex default", Modifier.weight(1f, fill = false),
+                                fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            if (models.isNotEmpty() && active == null) Glyph(ChatGlyph.DOWN, size = 15)
+                        }
                         DropdownMenu(choosing, { choosing = false }) {
-                            for (level in efforts) DropdownMenuItem({ Text(level.jsonPrimitive.content) }, {
-                                effort = level.jsonPrimitive.content
+                            DropdownMenuItem({ Text("Codex default") }, { model = null; effort = null; choosing = false })
+                            for (option in models) DropdownMenuItem({ Text(option.value("name").orEmpty()) }, {
+                                model = option
+                                effort = option.value("defaultEffort")
                                 choosing = false
                             })
+                        }
+                    }
+                    val efforts = selected?.get("efforts")?.jsonArray.orEmpty()
+                    if (efforts.isNotEmpty() || level != null) {
+                        var choosing by remember { mutableStateOf(false) }
+                        Box(Modifier.weight(1f, fill = false)) {
+                            TextButton({ choosing = true }, enabled = efforts.isNotEmpty() && active == null,
+                                colors = ButtonDefaults.textButtonColors(contentColor = colors.onSurfaceVariant,
+                                    disabledContentColor = colors.onSurfaceVariant)) {
+                                Text(level?.replaceFirstChar { it.uppercase() } ?: "Reasoning", maxLines = 1)
+                                if (efforts.isNotEmpty() && active == null) Glyph(ChatGlyph.DOWN, size = 15)
+                            }
+                            DropdownMenu(choosing, { choosing = false }) {
+                                for (option in efforts) DropdownMenuItem({ Text(option.jsonPrimitive.content) }, {
+                                    model = selected
+                                    effort = option.jsonPrimitive.content
+                                    choosing = false
+                                })
+                            }
                         }
                     }
                 }
@@ -509,9 +795,11 @@ private fun Composer(
                     put("op", "interrupt")
                     put("turn", active)
                 }) {} }, enabled = enabled) { Text("Stop") }
-                Button(::submit, enabled = enabled && draft.isNotBlank() && draft.length <= 65536,
-                    contentPadding = PaddingValues(0.dp), modifier = Modifier.size(37.dp), shape = CircleShape) {
-                    Text("↑", Modifier.semantics { contentDescription = if (active == null) "Send" else "Steer" }, fontSize = 21.sp)
+                Button(::submit, enabled = canSend,
+                    contentPadding = PaddingValues(0.dp), modifier = Modifier.size(37.dp).semantics {
+                        contentDescription = if (active == null) "Send" else "Steer"
+                    }, shape = CircleShape) {
+                    Glyph(ChatGlyph.UP, size = 22)
                 }
             }
         }

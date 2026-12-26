@@ -1,5 +1,29 @@
 package app.ultima.domain
 
+// No titles, paths, prompts or action capabilities cross the activity channel.
+enum class ChatPhase { OPEN, WORKING, APPROVAL, INPUT, FAILED }
+data class ProjectChatActivity(val project: String, val thread: String, val phase: ChatPhase, val reply: String?) {
+    fun encode() = "$project $thread $phase " + (reply ?: "-")
+
+    companion object {
+        const val SCOPE = "A:" + ProjectRequest.ROOT
+
+        fun decode(value: String): List<ProjectChatActivity> {
+            if (value.isEmpty()) return emptyList()
+            require(value.length <= 160 * TERMINAL_SESSION_LIMIT)
+            val threads = mutableSetOf<String>()
+            return value.lines().also { require(it.size <= TERMINAL_SESSION_LIMIT) }.map { row ->
+                val fields = row.split(' ')
+                require(fields.size == 4 && ProjectRequest.uuid.matches(fields[0]) && ProjectRequest.uuid.matches(fields[1]))
+                require(threads.add(fields[1]))
+                val reply = fields[3].takeUnless { it == "-" }
+                require(reply == null || ProjectRequest.uuid.matches(reply))
+                ProjectChatActivity(fields[0], fields[1], ChatPhase.valueOf(fields[2]), reply)
+            }
+        }
+    }
+}
+
 data class ProjectSession(val id: String, val reused: Boolean = false)
 
 enum class ProjectOp {
@@ -48,7 +72,8 @@ data class ProjectRequest(val op: ProjectOp, val id: String = ROOT, val argument
     }
 }
 
-data class ProjectRow(val id: String, val name: String, val detail: String)
+// Local preview text is never included in the three-field remote catalog.
+data class ProjectRow(val id: String, val name: String, val detail: String, val preview: String? = null)
 data class ProjectPage(val rows: List<ProjectRow>, val more: Boolean = false) {
     // Limit the entire encrypted reply to the existing exchange frame budget.
     fun encode(): String = buildString {

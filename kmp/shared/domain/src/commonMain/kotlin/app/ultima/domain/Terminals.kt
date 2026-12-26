@@ -36,6 +36,9 @@ interface TerminalSettings {
     /** Local sidebar order, keyed by source computer (null for this computer) and project. */
     suspend fun loadProjectPins(): Set<Pair<String?, String>>
     suspend fun saveProjectPins(pins: Set<Pair<String?, String>>)
+
+    suspend fun loadChatPins(): Set<Pair<String?, String>>
+    suspend fun saveChatPins(pins: Set<Pair<String?, String>>)
 }
 
 /** One authenticated inbound stream. No shell output, commands or window titles. */
@@ -127,6 +130,7 @@ fun isGalleryQuery(query: String) = query == "list" || query.startsWith("thumb "
 
 /** Shell sessions started and owned by this application; nothing here uses the network. */
 interface TerminalHost {
+    fun projectActivity(): List<ProjectChatActivity> = emptyList()
     suspend fun codex(thread: String, grant: String, query: String, allowed: suspend () -> Boolean): String =
         throw SyncFailure("Native Codex is unavailable on this computer.")
 

@@ -239,6 +239,7 @@ class TerminalsScreenTest {
             ))
             setContent { WorkspaceTheme { ProjectsWorkspace(state, events::add) } }
             onNodeWithText("Pinned").assertDoesNotExist()
+            onNodeWithContentDescription("Choose computer").performClick()
             onNodeWithText("MacBook Air").performClick()
             onNodeWithText("Loading more projects…").assertIsDisplayed()
             mainClock.advanceTimeBy(REMOTE_PROJECT_INTERVAL_MS + 100)
@@ -311,11 +312,106 @@ class TerminalsScreenTest {
                 state = state.copy(projectsOpen = true)
                 shell.assertDoesNotExist()
                 onNodeWithTag("project-${project.id}").assertIsDisplayed()
-                onNodeWithText("Back to terminals").performClick()
+                onNodeWithContentDescription("Back to terminals").performClick()
                 assertEquals(TerminalsIntent.CloseProjects, events.last())
                 state = state.copy(projectsOpen = false)
                 shell.assertIsDisplayed()
             }
+        }
+
+    @org.junit.Test(timeout = 30000)
+    fun nativeProjectWorkspaceShowsLiveBadgesAndKeepsActionsAboveScrollingContent() =
+        runDesktopComposeUiTest(width = 1360, height = 825) {
+            val events = mutableListOf<TerminalsIntent>()
+            val names = listOf("claudeFork", "AiMusic", "10017-AuraAI", "10015-OrionAI", "10014-IskraAI",
+                "10013-SferaAI", "10012-NikaAI", "10011-VegaAI", "10010-MiraAI", "AiPhoto", "AiVideo")
+            val projects = names.mapIndexed { i, name -> ProjectRow("project-$i", name, "main") }
+            val key = null to projects.first().id
+            val rows = listOf(
+                ProjectRow("live", "Лимиты бесплатных сообщений", ""),
+                ProjectRow("review", "RuStore release blockers review", "1", "Проверить сборку и требования к публикации"),
+                ProjectRow("price", "Цены подписки и A/B-тесты", "2", "Управление тарифами через CRM"),
+                ProjectRow("paywall", "Пейвол после шестого сообщения", "3", "Проверить переходы и аналитику конверсии"),
+                ProjectRow("onboarding", "Онбординг и локализация", "4", "Обновить тексты для русской и английской версии"),
+            ) + List(10) { ProjectRow("item-$it", "Saved chat $it", "5") }
+            val signals = listOf(ProjectChatActivity("project-0", "live", ChatPhase.WORKING, null),
+                ProjectChatActivity("project-1", "b", ChatPhase.APPROVAL, null),
+                ProjectChatActivity("project-2", "c", ChatPhase.OPEN, "reply"))
+            var state by mutableStateOf(library().copy(
+                projects = mapOf(null to ProjectPage(projects)),
+                projectPins = projects.take(3).map { null to it.id }.toSet(),
+                chats = mapOf(key to ProjectPage(rows)), projectActivity = signals,
+                gitReports = mapOf(key to ProjectGitReport("main", "Local snapshot · 1 local change · origin/main")),
+                projectSessions = mapOf(key to ProjectPage(listOf(ProjectRow("t1", "Terminal 1", "shell"))))))
+            setContent {
+                CompositionLocalProvider(LocalCodex provides { _, _, _ -> },
+                    LocalProjectGallery provides { _, _, _ -> Text("Embedded gallery") },
+                    LocalProjectCount provides { 6 },
+                    LocalProjectDate provides { when (it) {
+                        "1" -> "Today" to "14:32"
+                        "2" -> "Today" to "11:08"
+                        "3", "4" -> "Yesterday" to "16:09"
+                        else -> "Earlier" to "10:00"
+                    } }) {
+                    DesktopWorkspaceScreen(TaskBoardState(loading = false),
+                        ActivityState(destination = WorkspaceDestination.TERMINALS, loading = false), {}, {},
+                        terminals = state, onTerminals = events::add, fileBrowser = { _, _ -> })
+                }
+            }
+            onNodeWithContentDescription("Approval needed").assertIsDisplayed()
+            onNodeWithContentDescription("Working").assertIsDisplayed()
+            onNodeWithContentDescription("New reply").assertIsDisplayed()
+            saveProjects("native")
+            onNodeWithText("Overview").performClick()
+            onNodeWithText("Needs attention").assertIsDisplayed()
+            onNodeWithText("Review").performClick()
+            assertEquals(ProjectRequest(ProjectOp.CODEX, "project-1", "b"),
+                assertIs<TerminalsIntent.Project>(events.last()).request)
+            saveProjects("overview")
+            onNodeWithText("Results").performScrollTo().performClick()
+            assertEquals(ProjectRequest(ProjectOp.RESULTS, "project-2"),
+                assertIs<TerminalsIntent.Project>(events.last()).request)
+            state = state.copy(projectResultsFor = "project-2", projectResults = null to "P:second")
+            onNodeWithText("Embedded gallery").assertIsDisplayed()
+            onAllNodesWithText("claudeFork").onFirst().performClick()
+            state = state.copy(seenReplies = mapOf((null to "c") to "reply"))
+            onNodeWithContentDescription("New reply").assertDoesNotExist()
+            onNodeWithText("Saved chat 9").performScrollTo()
+            onNodeWithText("New chat").assertIsDisplayed()
+            onNodeWithText("Terminals").performClick()
+            onNodeWithText("Shell · Running").assertIsDisplayed()
+            onNodeWithText("Results").performClick()
+            assertEquals(ProjectOp.RESULTS, assertIs<TerminalsIntent.Project>(events.last()).request.op)
+            state = state.copy(projectResultsFor = "project-1", projectResults = null to "P:other")
+            onNodeWithText("Embedded gallery").assertDoesNotExist()
+            state = state.copy(projectResultsFor = "project-0", projectResults = null to "P:first")
+            onNodeWithText("Embedded gallery").assertIsDisplayed()
+            onNodeWithText("Chats").performClick()
+            onNodeWithContentDescription("Search chats").performClick()
+            onNodeWithText("Search chats").performTextInput("RuStore")
+            onNodeWithText("RuStore release blockers review").assertIsDisplayed()
+            onNodeWithText("Онбординг и локализация").assertDoesNotExist()
+        }
+
+    @org.junit.Test(timeout = 30000)
+    fun nativeProjectSessionAppearsOnceAndOpensItsExistingThread() =
+        runDesktopComposeUiTest(width = 1200, height = 1000) {
+            val events = mutableListOf<TerminalsIntent>()
+            val chat = ProjectRow("20000000-0000-0000-0000-000000000001", "In progress", "")
+            val state = library().copy(
+                projectSessions = mapOf((null to app.id) to ProjectPage(emptyList())),
+                chats = mapOf((null to app.id) to ProjectPage(listOf(chat))),
+            )
+            setContent {
+                CompositionLocalProvider(LocalCodex provides { _, _, _ -> }) {
+                    WorkspaceTheme { ProjectsWorkspace(state, events::add) }
+                }
+            }
+            onNodeWithText("No active sessions in this project.").assertDoesNotExist()
+            onNodeWithText("Codex · Open on This computer").assertIsDisplayed()
+            onNodeWithText("In progress").performClick()
+            assertEquals(ProjectRequest(ProjectOp.CODEX, app.id, chat.id),
+                (events.single() as TerminalsIntent.Project).request)
         }
 
     @org.junit.Test(timeout = 30000)
@@ -366,11 +462,13 @@ class TerminalsScreenTest {
                 RemoteStarter("mac", "Mac", password = true),
             )))
             setContent { WorkspaceTheme { ProjectsWorkspace(state, events::add) } }
+            onNodeWithContentDescription("Choose computer").performClick()
             onNodeWithText("PC").performClick()
             onNodeWithText("Remote start password").assertDoesNotExist()
             val request = assertIs<TerminalsIntent.Project>(events.single())
             assertEquals("pc", request.device)
             assertEquals("", request.password)
+            onNodeWithContentDescription("Choose computer").performClick()
             onNodeWithText("Mac").performClick()
             onNodeWithText("Remote start password").assertExists()
             assertEquals(1, events.size)
@@ -386,6 +484,7 @@ class TerminalsScreenTest {
                 sharing = TerminalSharingStatus(starters = listOf(RemoteStarter("pc", "PC", password = true, remembered = true))),
                 projects = mapOf("pc" to ProjectPage(listOf(project)))))
             setContent { WorkspaceTheme { ProjectsWorkspace(state, events::add) } }
+            onNodeWithContentDescription("Choose computer").performClick()
             onNodeWithText("PC").performClick()
             onNodeWithTag("project-${project.id}").performClick()
             onNodeWithText("Git").performClick()
@@ -415,8 +514,10 @@ class TerminalsScreenTest {
                 projects = mapOf("pc" to ProjectPage(listOf(project))),
                 chats = mapOf(("pc" to project.id) to ProjectPage(listOf(chat))))
             setContent { WorkspaceTheme { ProjectsWorkspace(state, events::add) } }
+            onNodeWithContentDescription("Choose computer").performClick()
             onNodeWithText("PC").performClick()
             onNodeWithTag("project-${project.id}").performClick()
+            onNodeWithText("Chats").performClick()
             onNodeWithText("Project chat").performClick()
             val resume = assertIs<TerminalsIntent.Project>(events.last())
             assertEquals("pc", resume.device)

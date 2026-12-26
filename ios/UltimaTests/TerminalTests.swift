@@ -3,6 +3,41 @@ import CryptoKit
 import XCTest
 
 final class TerminalTests: XCTestCase {
+    func testProjectOverviewGroupsAndRejectsBadActivity() throws {
+        let project = UUID().wireID, thread = UUID().wireID, reply = UUID().wireID
+        let first = "\(project) \(thread) FAILED -"
+        let second = "\(project) \(UUID().wireID) OPEN \(reply)"
+        let rows = try ProjectPulse.decode(first + "\n" + second)
+        XCTAssertEqual(rows.map(\.section), ["Needs attention", "Completed"])
+        XCTAssertEqual(rows.last?.reply, reply)
+        XCTAssertThrowsError(try ProjectPulse.decode(first + "\n" + first))
+        XCTAssertThrowsError(try ProjectPulse.decode("\(project) \(thread) WORKING invalid"))
+    }
+
+    func testChatAttachmentRequiresTheRightTicketAndRejectsDuplicateRequests() throws {
+        let desktop = Curve25519.Signing.PrivateKey(), phone = Curve25519.Signing.PrivateKey()
+        func peer(_ key: Curve25519.Signing.PrivateKey) -> PeerKeys {
+            PeerKeys(deviceId: UUID(), signingKey: key.publicKey.rawRepresentation,
+                     agreementKey: Curve25519.KeyAgreement.PrivateKey().publicKey.rawRepresentation)
+        }
+        let own = peer(phone), remote = peer(desktop), account = UUID(), ticket = UUID().wireID
+        let part = "last \(UUID().wireID) 0 " + String(repeating: "A", count: 240000)
+        for token in [UUID().wireID, ticket] {
+            var exchange = try StartExchange(action: .terminal, account: account, own: remote, peer: own,
+                                             signer: desktop, fileRequest: "chat-fragment " + token)
+            var upload = try ChatFragmentReply(host: own.deviceId.wireID, viewer: remote.deviceId.wireID,
+                                               ticket: ticket, part: part, grant: UUID())
+            XCTAssertThrowsError(try upload.receive(exchange.offer, account: UUID(), own: own, peer: remote, signer: phone))
+            let answer = try upload.receive(exchange.offer, account: account, own: own, peer: remote, signer: phone)
+            let request = try exchange.request(after: answer)
+            if token == ticket {
+                let reply = try upload.receive(request, account: account, own: own, peer: remote, signer: phone)
+                XCTAssertEqual(try exchange.finish(reply), [part])
+            }
+            XCTAssertThrowsError(try upload.receive(request, account: account, own: own, peer: remote, signer: phone))
+        }
+    }
+
     func testDesktopLockNeedsAnUnambiguousSignedInReport() throws {
         XCTAssertEqual(HostDesktopStatus.rustDeskID(in: ["DESKTOP_GREETER", "RUSTDESK_123456789"]), "123456789")
         XCTAssertNil(HostDesktopStatus.rustDeskID(in: ["RUSTDESK_123456?password=x"]))

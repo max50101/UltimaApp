@@ -621,6 +621,34 @@ class TerminalSharingTest {
         } finally { watch.cancelAndJoin() }
     }
 
+    private suspend fun checkComputerCommands(
+        viewer: DesktopTerminalSharing, device: String, secret: String, requests: List<ComputerCommand>,
+    ) {
+        val status = viewer.computer(device, "", ComputerCommand.STATUS, ProjectRequest.ROOT)
+        val report = assertNotNull(ComputerReport.parse(status))
+        assertEquals(DesktopStatus.SIGNED_IN, report.desktop)
+        assertEquals(listOf(ComputerCommand.LOCK_DESKTOP, ComputerCommand.RESTART_SERVER), report.actions)
+        assertFailsWith<SyncFailure> { viewer.computer(device, "", ComputerCommand.RESTART_SERVER, report.token) }
+        delay(5_200)
+        assertEquals("scheduled", viewer.computer(device, secret, ComputerCommand.RESTART_SERVER, report.token))
+        delay(5_200)
+        assertFailsWith<SyncFailure> { viewer.computer(device, secret, ComputerCommand.LOCK_DESKTOP, report.token) }
+        assertEquals(listOf(ComputerCommand.STATUS, ComputerCommand.RESTART_SERVER), requests)
+        delay(5_200)
+    }
+
+    private suspend fun checkChatUpload(
+        sender: DesktopTerminalSharing, viewer: DesktopTerminalSharing, source: String, laptop: String,
+        sessionId: String, projectId: String, chunk: String,
+    ) {
+        val chat = viewer.projects(source, "", ProjectRequest(ProjectOp.CODEX, projectId)).rows.single()
+        val attachment = "part $projectId 0 " + chunk.take(240_000)
+        assertFailsWith<SyncFailure> { viewer.results(source, "C:$sessionId", attachment) }
+        assertEquals("next", viewer.results(source, "C:" + chat.id, attachment))
+        assertFailsWith<SyncFailure> { sender.results(laptop, "chat-fragment", projectId) }
+        delay(5_200)
+    }
+
     private suspend fun checkSharedShellHistory(
         sender: DesktopTerminalSharing, viewer: DesktopTerminalSharing, base: Host,
         device: String, peer: String, tabs: Map<String, String>, policy: TerminalPreferences,
@@ -691,6 +719,7 @@ class TerminalSharingTest {
                         val sessionId = UUID.randomUUID().toString()
                         val hiddenId = UUID.randomUUID().toString()
                         val projectId = project.id
+                        val activity = ProjectChatActivity(projectId, sessionId, ChatPhase.APPROVAL, null)
                         val tabs = linkedMapOf(hiddenId to projectId).apply {
                             repeat(3) { put(UUID.randomUUID().toString(), UUID.randomUUID().toString()) }
                         }
@@ -729,8 +758,15 @@ class TerminalSharingTest {
                                 }
                                 return if (query == "list") "private.png" else chunk
                             }
+                            override fun projectActivity() = listOf(activity, activity.copy(project = hiddenId))
+                            override suspend fun codex(thread: String, grant: String, query: String, allowed: suspend () -> Boolean): String {
+                                check(thread == sessionId && allowed())
+                                check(query == "part $projectId 0 " + chunk.take(240_000))
+                                return "next"
+                            }
                             override suspend fun projects(request: ProjectRequest, remote: Boolean, allowed: suspend () -> Boolean): ProjectPage {
                                 check(remote && allowed())
+                                if (request.op == ProjectOp.CODEX) return ProjectPage(listOf(ProjectRow(sessionId, sessionId, "")))
                                 if (request.op == ProjectOp.SESSIONS) {
                                     return ProjectPage(listOf(ProjectRow(sessionId, "Shared", "new"), ProjectRow(hiddenId, "Hidden", "new")))
                                 }
@@ -807,21 +843,16 @@ class TerminalSharingTest {
                             line.inject(request)
                             assertFailsWith<SyncFailure> { viewer.startRemote(source.deviceId, secret) }
                             delay(5_200)
+                            suspend fun statuses() = ProjectChatActivity.decode(
+                                viewer.results(source.deviceId, ProjectChatActivity.SCOPE, "overview"))
+                            assertFailsWith<SyncFailure> { statuses() }
                             val page = viewer.projects(source.deviceId, "", ProjectRequest(ProjectOp.LIST))
                             assertEquals(listOf(project), page.rows)
+                            assertEquals(listOf(activity), statuses())
                             assertEquals(1, launches.get())
                             delay(5_200)
-                            val status = viewer.computer(source.deviceId, "", ComputerCommand.STATUS, ProjectRequest.ROOT)
-                            val report = assertNotNull(ComputerReport.parse(status))
-                            assertEquals(DesktopStatus.SIGNED_IN, report.desktop)
-                            assertEquals(listOf(ComputerCommand.LOCK_DESKTOP, ComputerCommand.RESTART_SERVER), report.actions)
-                            assertFailsWith<SyncFailure> { viewer.computer(source.deviceId, "", ComputerCommand.RESTART_SERVER, report.token) }
-                            delay(5_200)
-                            assertEquals("scheduled", viewer.computer(source.deviceId, secret, ComputerCommand.RESTART_SERVER, report.token))
-                            delay(5_200)
-                            assertFailsWith<SyncFailure> { viewer.computer(source.deviceId, secret, ComputerCommand.LOCK_DESKTOP, report.token) }
-                            assertEquals(listOf(ComputerCommand.STATUS, ComputerCommand.RESTART_SERVER), requests)
-                            delay(5_200)
+                            checkChatUpload(sender, viewer, source.deviceId, laptop.deviceId, sessionId, project.id, chunk)
+                            checkComputerCommands(viewer, source.deviceId, secret, requests)
                             val opened = viewer.startProject(source.deviceId, "", ProjectRequest(ProjectOp.SHELL, project.id))
                             assertEquals(sessionId, opened.id)
                             assertEquals(listOf(laptop.deviceId), sender.status.value.shares.getValue(opened.id).recipients)
@@ -877,6 +908,7 @@ class TerminalSharingTest {
                             assertFailsWith<SyncFailure> { viewer.startRemote(source.deviceId, secret) }
                             sender.configureStarts(policy.copy(startNew = false))
                             until("withdrawn") { viewer.status.value.starters.isEmpty() }
+                            assertFailsWith<SyncFailure> { statuses() }
                             assertFailsWith<SyncFailure> { viewer.projects(source.deviceId, secret, ProjectRequest(ProjectOp.LIST)) }
                             assertEquals(2, launches.get())
                         } finally {
