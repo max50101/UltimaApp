@@ -806,7 +806,8 @@ class TerminalSharingTest {
                                 return id
                             }
                         }
-                        val access = RemoteStartAccess(first.driver, Dispatchers.IO, Vault(), "test")
+                        val startVault = Vault()
+                        val access = RemoteStartAccess(first.driver, Dispatchers.IO, startVault, "test")
                         val audit = Log()
                         // Simulate a fresh terminal-only process, before any inbox worker has run.
                         app.ultima.data.db.UltimaDatabase(first.driver).inboxQueries.clearDevices(source.accountId)
@@ -844,6 +845,15 @@ class TerminalSharingTest {
                             sender.configureStarts(policy, secret, reenable = true)
                             until("offered") { viewer.status.value.starters.singleOrNull()?.password == true }
                             assertTrue(viewer.status.value.starters.single().needsPassword)
+                            val entry = remoteStartEntry("test")
+                            val record = assertNotNull(startVault.values.remove(entry))
+                            val unavailable = assertFailsWith<SyncFailure> { viewer.startRemote(source.deviceId, secret) }
+                            assertContains(unavailable.message.orEmpty(), "password store")
+                            assertFalse(access.enabled)
+                            assertTrue(viewer.status.value.starters.single().needsPassword)
+                            assertEquals(0, launches.get())
+                            startVault.values[entry] = record
+                            delay(5_200)
                             val remote = viewer.startRemote(source.deviceId, secret)
                             assertFalse(viewer.status.value.starters.single().needsPassword)
                             assertFalse(viewer.status.value.toString().contains(secret))

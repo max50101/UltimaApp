@@ -108,7 +108,17 @@ fun TerminalsScreen(
         }
         // Remove the native terminal surface while browsing, but keep the shell itself alive.
         WorkspaceTheme {
-            Surface(Modifier.fillMaxSize()) { ProjectsWorkspace(state, onIntent) }
+            Surface(Modifier.fillMaxSize()) {
+                Column {
+                    if (!embedded && terminalFullscreen) {
+                        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
+                            if (toggleWindow != null) TextButton(toggleWindow) { Text("Dock in Ultima") }
+                            TextButton(toggleTerminalFullscreen) { Text("Exit fullscreen") }
+                        }
+                    }
+                    ProjectsWorkspace(state, onIntent)
+                }
+            }
         }
         return
     }

@@ -66,10 +66,10 @@ class TerminalSettingsTest {
     private class Vault : CredentialStore {
         val records = mutableMapOf<String, String>()
         var available = true
-        var missNextRead = false
+        var missedReads = 0
         override suspend fun read(key: String): String? {
-            if (missNextRead) {
-                missNextRead = false
+            if (missedReads > 0) {
+                missedReads--
                 return null
             }
             return if (available) records[key] else null
@@ -177,17 +177,36 @@ class TerminalSettingsTest {
             val access = RemoteStartAccess(driver, Dispatchers.Unconfined, store, path.toString())
             access.configure(guarded, "local test", reenable = true)
             settings.save(guarded)
-            store.missNextRead = true
+            store.missedReads = 1
             assertFalse(access.verify("wrong"))
             assertEquals(1, settings.failedStarts())
             assertTrue(access.enabled)
             assertTrue(settings.load().startNew)
-            store.missNextRead = true
+            store.missedReads = 2
             assertTrue(access.verify("local test"))
+            assertTrue(settings.load().startNew)
+            assertEquals(0, settings.failedStarts())
             store.available = false
             assertFalse(access.verify("local test"))
             assertFalse(access.enabled)
-            assertFalse(settings.load().startNew)
+            assertTrue(settings.load().startNew)
+            assertEquals(0, settings.failedStarts())
+
+            // A restart while the store is locked must neither forget the user's switch
+            // nor let an empty password through. Only a new request can resume access.
+            val restored = RemoteStartAccess(driver, Dispatchers.Unconfined, store, path.toString())
+            restored.configure(settings.load(), null)
+            assertFalse(restored.enabled)
+            store.available = true
+            assertFalse(restored.verify(""))
+            assertEquals(1, settings.failedStarts())
+            assertTrue(restored.verify("local test"))
+            assertTrue(restored.enabled)
+            store.available = false
+            assertFalse(restored.verify("local test"))
+            restored.configure(guarded.copy(startNew = false), null)
+            store.available = true
+            assertFalse(restored.verify("local test"))
         }
     }
 
@@ -242,7 +261,7 @@ class TerminalSettingsTest {
             })
             assertTrue(access.verify(password))
             val other = RemoteStartAccess(driver, Dispatchers.Unconfined, store, "another workspace")
-            assertFailsWith<SyncFailure> { other.configure(guarded, null) }
+            assertFailsWith<SyncFailure> { other.configure(guarded, null, reenable = true) }
             assertFalse(other.enabled)
             repeat(4) { assertFalse(access.verify("wrong")) }
             assertTrue(access.enabled)
@@ -269,9 +288,12 @@ class TerminalSettingsTest {
             settings.save(guarded)
             store.available = false
             assertFalse(reopened.verify(password))
-            assertFalse(settings.load().startNew)
+            assertTrue(settings.load().startNew)
             assertFalse(reopened.enabled)
             assertFailsWith<SyncFailure> { reopened.configure(guarded, password, reenable = true) }
+            assertFalse(settings.load().startNew)
+            store.available = true
+            assertFalse(reopened.verify(password))
             assertFalse(reopened.enabled)
             assertEquals(0L, UltimaDatabase(driver).outboxQueries.changedRows().executeAsOne())
         }

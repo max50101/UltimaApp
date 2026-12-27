@@ -539,7 +539,8 @@ final class TerminalTests: XCTestCase {
         for response in ["ok/", "ok/" + String(repeating: "x", count: 65), "ok", "unknown"] {
             XCTAssertThrowsError(try StartAction.terminal.result(response))
         }
-        for (response, reason) in [("limit", StartError.limit), ("busy", .busy), ("not_allowed", .denied)] {
+        for (response, reason) in [("limit", StartError.limit), ("busy", .busy), ("not_allowed", .denied),
+                                   ("start_locked", .denied), ("start_unavailable", .denied)] {
             XCTAssertThrowsError(try StartAction.terminal.result(response)) { XCTAssertEqual($0 as? StartError, reason) }
         }
     }

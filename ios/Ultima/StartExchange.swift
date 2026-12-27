@@ -477,7 +477,7 @@ enum StartAction: Equatable {
             case "project_active": throw StartError.projectActive
             case "limit": throw StartError.limit
             case "busy": throw StartError.busy
-            case "not_allowed": throw StartError.denied
+            case "not_allowed", "start_locked", "start_unavailable": throw StartError.denied
             default:
                 if case .computer(let command, _) = self {
                     guard value.hasPrefix("computer/") else { throw StartError.unavailable }

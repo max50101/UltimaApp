@@ -279,6 +279,28 @@ class SecureRelayTest {
     }
 
     @Test
+    fun unavailableHostKeyStoreClearsRememberedPasswordAndExplainsHowToRestoreAccess() = runBlocking {
+        withTimeout(5000) {
+            val requests = Channel<StartExchange>(4)
+            val replies = Channel<StartExchange>(4)
+            val client = SecureStarts(one.account, one.identity(host)) { requests.trySend(it) }
+            val server = SecureStarts(host.account, host.identity(one)) { replies.trySend(it) }
+            var cleared = false
+            val result = async {
+                assertFailsWith<app.ultima.domain.SyncFailure> {
+                    client.request(host.id, "test") { cleared = true }
+                }
+            }
+            repeat(2) {
+                server.receive(requests.receive()) { _, _, _ -> "start_unavailable" }
+                client.reply(replies.receive())
+            }
+            assertContains(result.await().message.orEmpty(), "Settings → Privacy")
+            assertTrue(cleared)
+        }
+    }
+
+    @Test
     fun projectOperationsUseAuthenticatedManagementAndKeepTitlesPrivate() = runBlocking {
         withTimeout(5000) {
             val requests = Channel<StartExchange>(4)

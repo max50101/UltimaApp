@@ -171,7 +171,7 @@ internal fun ProjectsWorkspace(state: TerminalsState, send: (TerminalsIntent) ->
                             Spacer(Modifier.height(16.dp))
                             Text(when {
                                 locked -> "Password required"
-                                offline -> "Computer offline"
+                                offline -> "Projects unavailable"
                                 state.busy -> "Loading projects…"
                                 rows.isNotEmpty() -> "Choose a folder on $name"
                                 else -> "No projects yet"
@@ -254,9 +254,12 @@ private fun ProjectLibrary(
                 fun pick(id: String?) { choosing = false; switch(id) }
                 DropdownMenuItem({ Text("This computer") }, { pick(null) })
                 for (host in state.sharing.starters) DropdownMenuItem({ Text(host.name) }, { pick(host.deviceId) })
-                for (host in state.sharing.devices.filter { it.id in state.projects && !it.revoked }) {
-                    if (state.sharing.starters.none { it.deviceId == host.id })
-                        DropdownMenuItem({ Text(host.name + " · Offline") }, { pick(host.id) })
+                // A computer can still be sharing a terminal or emulator after remote starts stop.
+                for (host in state.sharing.devices) {
+                    if (host.revoked || state.sharing.starters.any { it.deviceId == host.id }) continue
+                    if (host.id in state.projects || host.id in state.sharing.emulatorHosts ||
+                        state.sharing.remote.any { it.sourceDeviceId == host.id })
+                        DropdownMenuItem({ Text(host.name + " · Unavailable") }, { pick(host.id) })
                 }
             }
         }
@@ -278,7 +281,7 @@ private fun ProjectLibrary(
                         ProjectSymbol(Symbol.REFRESH, colors.onSurfaceVariant)
                     }
                 }
-                if (offline) Text("Offline or remote starts disabled. Showing saved names.",
+                if (offline) Text("Check the connection and enable “Let my devices start terminals on this computer” in Settings → Privacy on the other computer.",
                     Modifier.padding(8.dp), style = type.bodyMedium, color = colors.onSurfaceVariant)
             }
             if (target?.needsPassword == true) {

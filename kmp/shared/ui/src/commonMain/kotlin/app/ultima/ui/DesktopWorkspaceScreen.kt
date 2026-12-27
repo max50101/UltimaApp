@@ -93,6 +93,14 @@ fun DesktopWorkspaceScreen(
                             onTerminals(TerminalsIntent.CloseProjects)
                         onActivity(intent)
                     }
+                    val onProjects: (() -> Unit)? = if (detached) null else ({
+                        if (projectsOpen) expandProjects = false
+                        else if (!terminals.busy) {
+                            onActivity(ActivityIntent.Navigate(WorkspaceDestination.TERMINALS))
+                            if (!terminals.projectsOpen) onTerminals(openProjects())
+                        }
+                    })
+                    val showNavigation = !immersive || projectsOpen
                     val terminalContent: @Composable () -> Unit = {
                         TerminalsScreen(
                             terminals, onTerminals, terminalSurface, remoteTerminalSurface,
@@ -111,9 +119,9 @@ fun DesktopWorkspaceScreen(
                     }
                     terminalWindow?.invoke(terminalContent)
                     Row(Modifier.fillMaxSize()) {
-                        if (compactProjects && !immersive)
+                        if (compactProjects)
                             ProjectRail(activity.hidden, navigate, browseFiles) { expandProjects = true }
-                        else if (wide && !immersive)
+                        else if (wide && showNavigation)
                             WorkspaceSidebar(
                                 activity.destination,
                                 navigate,
@@ -128,13 +136,7 @@ fun DesktopWorkspaceScreen(
                                 filesOpen = browsing && activity.destination == WorkspaceDestination.INBOX,
                                 onFiles = browseFiles,
                                 projectsOpen = projectsOpen,
-                                onProjects = if (detached) null else ({
-                                    if (projectsOpen) expandProjects = false
-                                    else if (!terminals.busy) {
-                                        onActivity(ActivityIntent.Navigate(WorkspaceDestination.TERMINALS))
-                                        if (!terminals.projectsOpen) onTerminals(openProjects())
-                                    }
-                                }),
+                                onProjects = onProjects,
                                 sharedApps = {
                                     SharedAppsSection(terminals, onTerminals, showEmulatorWindow, workspace = true)
                                 },
@@ -145,8 +147,8 @@ fun DesktopWorkspaceScreen(
                                 server,
                                 if (wide) ({}) else workspaceActions,
                             )
-                            if (!wide && !immersive)
-                                WorkspaceNavigation(navigate, activity.destination, activity.hidden, browseFiles)
+                            if (!wide && showNavigation)
+                                WorkspaceNavigation(navigate, activity.destination, activity.hidden, browseFiles, onProjects, projectsOpen)
                             if (!immersive) WorkspaceStatus(activity, onActivity, server, onServer)
                             Box(Modifier.weight(1f)) {
                                 when (activity.destination) {

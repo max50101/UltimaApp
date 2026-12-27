@@ -47,6 +47,8 @@ import kotlinx.serialization.json.*
 private fun JsonObject.value(key: String) = this[key]?.jsonPrimitive?.contentOrNull
 private fun JsonObject.rows(key: String) = getValue(key).jsonArray.map { it.jsonObject }
 
+private class UploadInterrupted(cause: Exception) : Exception(cause)
+
 internal suspend fun sendChatAction(action: JsonObject, fetch: suspend (String) -> String) {
     val payload = action.toString()
     val bytes = payload.encodeToByteArray()
@@ -55,18 +57,37 @@ internal suspend fun sendChatAction(action: JsonObject, fetch: suspend (String) 
         return
     }
     val id = UUID.randomUUID().toString()
+    val encoded = Base64.getEncoder().encodeToString(bytes)
     val size = if ("images" in action) 240_000 else 880
-    val parts = Base64.getEncoder().encodeToString(bytes).chunked(size)
-    parts.forEachIndexed { index, part ->
-        val last = index == parts.lastIndex
-        val prefix = if (last) "last" else "part"
-        check(fetch("$prefix $id " + index * size + " $part") == if (last) "ok" else "next")
+    var offset = 0
+    // Keep the only executable fragment small enough for a direct request. Large fragments
+    // require a reverse transfer, which can be busy or lose its acknowledgement.
+    while (encoded.length - offset > 880) {
+        val end = minOf(offset + size, encoded.length - 4)
+        val query = "part $id $offset " + encoded.substring(offset, end)
+        for (attempt in 0..2) {
+            try {
+                check(fetch(query) == "next")
+                break
+            } catch (e: SyncFailure) {
+                if (attempt == 2) throw UploadInterrupted(e)
+                delay(500L * (attempt + 1))
+            }
+        }
+        offset = end
+    }
+    try {
+        check(fetch("last $id $offset " + encoded.substring(offset)) == "ok")
+    } catch (e: SyncFailure) {
+        // Never replay a send or steer. A newer host can confirm it without executing it again.
+        if (fetch("receipt $id") != "ok") throw e
     }
 }
 
 @Composable
 internal fun NativeChatScreen(
     state: TerminalsState, target: NativeChatTarget, send: (TerminalsIntent) -> Unit,
+    chatDraft: ChatDraft = key(target) { rememberChatDraft() },
     exchange: suspend (String, String) -> String,
 ) {
     val appearance = LocalAppearance.current
@@ -91,7 +112,7 @@ internal fun NativeChatScreen(
                 // Before a project grant is requested, a clicked link can only
                 // resolve against publications of this exact chat session.
                 exchange(if (isGalleryQuery(query) && resultsScope != null) resultsScope else target.scope, query)
-            }, dark) {
+            }, dark, chatDraft) {
                 change?.invoke(appearance.copy(workspace = if (dark) ThemeMode.LIGHT else ThemeMode.DARK))
             }
         }
@@ -102,17 +123,18 @@ internal fun NativeChatScreen(
 private fun ChatWorkspace(
     state: TerminalsState, target: NativeChatTarget, send: (TerminalsIntent) -> Unit,
     resultsScope: String?, fetch: suspend (String) -> String,
-    dark: Boolean, toggleTheme: () -> Unit,
+    dark: Boolean, chatDraft: ChatDraft, toggleTheme: () -> Unit,
 ) {
     val colors = MaterialTheme.colorScheme
     val jobs = rememberCoroutineScope()
-    val gate = remember { Mutex() }
+    val gate = chatDraft.gate
     var view by remember { mutableStateOf<JsonObject?>(null) }
     var access by remember { mutableStateOf<String?>(null) }
     var models by remember { mutableStateOf(listOf<JsonObject>()) }
-    var failure by remember { mutableStateOf<String?>(null) }
-    var busy by remember { mutableStateOf(false) }
+    var failure by chatDraft.failure
+    var busy by chatDraft.busy
     var paused by remember { mutableStateOf(false) }
+    var refreshAfterAction by chatDraft.refreshAfterAction
     var gallery by remember { mutableStateOf(false) }
     var inspector by remember { mutableStateOf(false) }
     val android = androidAvailable(target.device, target.project)
@@ -164,10 +186,14 @@ private fun ChatWorkspace(
     fun act(action: JsonObject, success: () -> Unit = {}) {
         if (busy || paused) return
         busy = true
-        jobs.launch {
+        failure = null
+        val op = action.value("op")
+        // A submitted message belongs to the chat even during a visit to Settings.
+        val scope = if (op == "send" || op == "steer") chatDraft.scope else jobs
+        scope.launch {
             try {
                 gate.withLock {
-                    val sending = action.value("op") == "send"
+                    val sending = op == "send"
                     val request = if (sending && access != null) buildJsonObject {
                         action.forEach { (k, v) -> put(k, v) }
                         put("access", access)
@@ -175,23 +201,32 @@ private fun ChatWorkspace(
                     withContext(Dispatchers.IO) { sendChatAction(request, fetch) }
                     if (sending) access = null
                     success()
-                    if (action.value("op") != "close") refresh()
                 }
             } catch (e: CancellationException) { throw e }
-            catch (_: Exception) {
-                paused = true
+            catch (_: UploadInterrupted) {
+                failure = "Upload interrupted. Message not sent. Your draft is ready to retry."
+            } catch (_: Exception) {
                 failure = "Could not confirm the action. Check the chat before retrying."
-            } finally { busy = false }
+            } finally {
+                busy = false
+                if (op != "close") refreshAfterAction++
+            }
         }
     }
-    LaunchedEffect(paused, gallery, view?.value("active")) {
+    // A failed read after a successful send must never be treated as a failed send.
+    LaunchedEffect(paused, gallery, view?.value("active"), refreshAfterAction) {
         if (paused || gallery) return@LaunchedEffect
+        var retries = 0
         while (isActive) {
             try {
                 gate.withLock { refresh() }
+                retries = 0
             } catch (e: CancellationException) { throw e }
             catch (_: Exception) {
-                failure = "Chat unavailable. Reopen from Projects if access expired."
+                if (target.device != null && retries++ < 2) {
+                    delay(750L * retries)
+                    continue
+                }
                 paused = true
                 break
             }
@@ -325,10 +360,12 @@ private fun ChatWorkspace(
                 if (state.busy || busy) LinearProgressIndicator(Modifier.fillMaxWidth())
                 val enabled = !busy && !state.busy && !paused && view?.value("connected") == "true"
                 val active = view?.value("active")
-                val error = failure ?: state.error ?: view?.value("error")
+                val error = failure ?: if (paused) "Chat unavailable. Reopen from Projects if access expired."
+                    else state.error ?: view?.value("error")
                 if (error != null) Row(Modifier.padding(12.dp), verticalAlignment = Alignment.CenterVertically) {
                     Text(error, Modifier.weight(1f), color = colors.error)
-                    if (paused) TextButton({ failure = null; paused = false }) { Text("Reconnect") }
+                    if (paused) TextButton({ paused = false }) { Text("Reconnect") }
+                    else if (failure != null) TextButton({ failure = null }) { Text("Dismiss") }
                 }
                 Box(Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) {
                     val current = view
@@ -353,7 +390,7 @@ private fun ChatWorkspace(
                     Composer(models, view?.value("model"), view?.value("effort"), active,
                         enabled && (active != null || view?.value("status") == "IDLE"), ::act,
                         imagesSupported = view?.value("imageInput") == "true",
-                        screenshot = screenshot, consumed = { screenshot = null })
+                        screenshot = screenshot, consumed = { screenshot = null }, chatDraft = chatDraft)
                     PermissionLine(view, project?.detail, enabled && active == null, target.device == null,
                         access, { access = it }, fetch)
                 }
@@ -638,7 +675,25 @@ private fun UsageDialog(view: JsonObject?, fetch: suspend (String) -> String, cl
     }, confirmButton = { TextButton(close) { Text("Done") } })
 }
 
-private class DraftPicture(val bytes: ByteArray, val bitmap: ImageBitmap, val encoded: String)
+@Composable
+internal fun rememberChatDraft(): ChatDraft {
+    val scope = rememberCoroutineScope()
+    return remember { ChatDraft(scope) }
+}
+
+// Kept in memory only, scoped to the unlocked workspace and the current chat.
+internal class ChatDraft(val scope: CoroutineScope) {
+    val gate = Mutex()
+    val failure = mutableStateOf<String?>(null)
+    val busy = mutableStateOf(false)
+    val refreshAfterAction = mutableStateOf(0)
+    val text = mutableStateOf("")
+    val model = mutableStateOf<JsonObject?>(null)
+    val effort = mutableStateOf<String?>(null)
+    val pictures = mutableStateListOf<DraftPicture>()
+}
+
+internal class DraftPicture(val bytes: ByteArray, val bitmap: ImageBitmap, val encoded: String)
 
 @Composable
 private fun DraftPictures(pictures: List<DraftPicture>, remove: (DraftPicture) -> Unit) {
@@ -665,11 +720,12 @@ internal fun Composer(
     active: String?, enabled: Boolean, act: (JsonObject, () -> Unit) -> Unit,
     imagesSupported: Boolean, imageClipboard: Clipboard? = null,
     screenshot: ByteArray? = null, consumed: () -> Unit = {},
+    chatDraft: ChatDraft = rememberChatDraft(),
     pickImage: suspend () -> java.nio.file.Path? = { chooseTransferFile(save = false, imagesOnly = true) },
 ) {
-    var draft by remember { mutableStateOf("") }
-    var model by remember { mutableStateOf<JsonObject?>(null) }
-    var effort by remember { mutableStateOf<String?>(null) }
+    var draft by chatDraft.text
+    var model by chatDraft.model
+    var effort by chatDraft.effort
     val colors = MaterialTheme.colorScheme
     val selected = model ?: models.find { it.value("id") == currentModel }
     val level = effort ?: if (model == null) currentEffort else null
@@ -677,7 +733,7 @@ internal fun Composer(
     val clipboard = LocalClipboardManager.current
     val jobs = rememberCoroutineScope()
     val focus = remember { FocusRequester() }
-    val pictures = remember { mutableStateListOf<DraftPicture>() }
+    val pictures = chatDraft.pictures
     var reading by remember { mutableStateOf(false) }
     var problem by remember { mutableStateOf<String?>(null) }
     fun attach(paste: Boolean, captured: ByteArray? = null) {

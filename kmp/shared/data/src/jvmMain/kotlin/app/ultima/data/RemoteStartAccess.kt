@@ -12,6 +12,7 @@ import javax.crypto.spec.PBEKeySpec
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
@@ -30,8 +31,13 @@ class RemoteStartAccess(
     private val gate = Mutex()
     private val entry = remoteStartEntry(workspace)
 
-    @Volatile var enabled = false
+    // Keep an opted-in host discoverable while the store is locked. No operation
+    // or existing grant is authorized until a fresh request can be verified.
+    @Volatile internal var acceptingRequests = false
         private set
+    @Volatile internal var waitingForStore = false
+        private set
+    val enabled: Boolean get() = acceptingRequests && !waitingForStore
     @Volatile var passwordRequired = false
         private set
     @Volatile var locked = false
@@ -40,7 +46,8 @@ class RemoteStartAccess(
     /** [reenable] is set only by an explicit local switch-on, never when restoring the workspace. */
     suspend fun configure(preferences: TerminalPreferences, password: String?, reenable: Boolean = false) =
         gate.withLock {
-            enabled = false
+            acceptingRequests = false
+            waitingForStore = false
             locked = settings.failedStarts() >= SqlTerminalSettings.LIMIT
             val requested = preferences.shareNew && preferences.typeNew && preferences.startNew
             if (preferences.startPassword && password != null) {
@@ -53,7 +60,12 @@ class RemoteStartAccess(
                 val encoded = Hex.encode(salt + derive(password, salt))
                 if (!store.write(entry, encoded) || store.read(entry) != encoded) unavailable()
             } else if (preferences.startPassword && requested && (!locked || reenable)) {
-                if (verifier() == null) unavailable()
+                if (verifier() == null) {
+                    // Only a previously saved password-protected policy may wait for recovery.
+                    val saved = settings.load()
+                    if (reenable || !saved.startNew || !saved.startPassword) unavailable()
+                    waitingForStore = true
+                }
             } else if (passwordRequired && !preferences.startPassword) {
                 store.remove(entry)
             }
@@ -64,16 +76,15 @@ class RemoteStartAccess(
                 settings.recordFailures(0)
                 locked = false
             }
-            enabled = true
+            acceptingRequests = true
         }
 
     suspend fun verify(password: String): Boolean = gate.withLock {
-        if (!enabled || locked) return@withLock false
+        if (!acceptingRequests || locked) return@withLock false
         if (!passwordRequired) return@withLock password.isEmpty()
         val record = verifier()
         if (record == null) {
-            enabled = false
-            settings.disarm()
+            waitingForStore = true
             return@withLock false
         }
         // Once checking has begun, a disconnect must not roll back a failed attempt.
@@ -85,13 +96,15 @@ class RemoteStartAccess(
             try {
                 val count = if (matches) 0 else settings.failedStarts() + 1
                 if (count >= SqlTerminalSettings.LIMIT) {
-                    enabled = false
+                    acceptingRequests = false
                     locked = true
                 }
                 settings.recordFailures(count)
+                waitingForStore = false
             } catch (failure: Exception) {
                 // Refuse further requests if attempts cannot be counted durably.
-                enabled = false
+                acceptingRequests = false
+                waitingForStore = false
                 throw failure
             }
             matches
@@ -105,8 +118,15 @@ class RemoteStartAccess(
     private suspend fun verifier(): ByteArray? {
         // A temporary keyring failure and a missing entry can both return null.
         // Retry only the local read, never the password check or the remote command.
-        val record = store.read(entry) ?: store.read(entry) ?: return null
-        return Hex.decode(record, 32)
+        val started = System.nanoTime()
+        store.read(entry)?.let { return Hex.decode(it, 32) }
+        delay(250)
+        store.read(entry)?.let { return Hex.decode(it, 32) }
+        // Only add a third lookup after fast failures. A slow keyring may
+        // already have consumed most of the signed request window.
+        if (System.nanoTime() - started >= 4_000_000_000L) return null
+        delay(750)
+        return store.read(entry)?.let { Hex.decode(it, 32) }
     }
 
     private suspend fun derive(password: String, salt: ByteArray): ByteArray =

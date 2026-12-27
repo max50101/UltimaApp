@@ -114,9 +114,13 @@ internal class SecureStarts(
                     edit?.computer != null && value?.startsWith("computer/") == true -> value.drop(9)
                     value == "computer_unavailable" -> throw SyncFailure("Computer control unavailable. Check host settings or refresh the status.")
                     value == "limit" -> throw SyncFailure("Close a terminal on that computer first. Six are already open.")
-                    value == "not_allowed" -> {
+                    value == "not_allowed" || value == "start_locked" || value == "start_unavailable" -> {
                         onDenied()
-                        throw SyncFailure("Start refused. Check the password and the computer's settings.")
+                        throw SyncFailure(when (value) {
+                            "start_locked" -> "Remote starts locked after five incorrect passwords. Re-enable them in Settings → Privacy on the other computer."
+                            "start_unavailable" -> "The other computer could not read its password store. Try again in a few seconds. If this continues, unlock the store and check Settings → Privacy there."
+                            else -> "Start refused. Check the password and the computer's settings."
+                        })
                     }
                     value == "busy" -> throw SyncFailure("That computer is busy. Try again in five seconds.")
                     value != null && value.startsWith("ok/") && value.length in 4..67 -> value.drop(3)

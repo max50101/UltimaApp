@@ -335,8 +335,14 @@ class CodexConversationTest {
         assertEquals("next", exchange("part $id 0 " + parts.first()))
         assertFails { exchange("part $id 880 " + parts[1], "other") }
         assertEquals("next", exchange("part $id 880 " + parts[1]))
+        // The reply to a staged part may be lost. Only a byte-identical repeat is safe.
+        assertEquals("next", exchange("part $id 880 " + parts[1]))
+        assertFails { exchange("part $id 880 " + "X".repeat(880)) }
         val last = "last $id 1760 " + parts.last()
+        assertEquals("unknown", exchange("receipt $id"))
         assertEquals("ok", exchange(last))
+        assertEquals("ok", exchange("receipt $id"))
+        assertEquals("unknown", exchange("receipt $id", "other"))
         assertFails { exchange(last) }
         val chat = projects.activeNativeChats(project).single()
         val token = chat.state.first { it.approvals.isNotEmpty() }.approvals.single().token

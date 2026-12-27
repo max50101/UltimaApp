@@ -170,8 +170,8 @@ internal fun DesktopApplication(controller: DesktopController, exit: () -> Unit)
         }
         controller.sendTerminals(TerminalsIntent.DetachWorkspace(!detached))
     }
-    LaunchedEffect(available, inTerminals, detached, fullscreen) {
-        if (beforeFullscreen != null && fullscreen && (!available || (!detached && !inTerminals)))
+    LaunchedEffect(available, inTerminals, detached, fullscreen, terminals?.projectsOpen) {
+        if (beforeFullscreen != null && fullscreen && (!available || (!detached && !inTerminals && terminals?.projectsOpen != true)))
             toggleFullscreen()
         if (!fullscreen) beforeFullscreen = null
     }
@@ -208,6 +208,7 @@ internal fun DesktopApplication(controller: DesktopController, exit: () -> Unit)
                         val terminalState by session.terminalState.collectAsState()
                         // The native terminal widget cannot be drawn under a menu or dialog.
                         val terminalCovered = !detached && mainOverlay
+                        val chatDraft = key(session, terminalState.nativeChat) { rememberChatDraft() }
                         val widgets = remember(session) { TerminalWidgets() }
                         DisposableEffect(widgets) { onDispose { widgets.disposeAll() } }
                         SideEffect {
@@ -316,7 +317,7 @@ internal fun DesktopApplication(controller: DesktopController, exit: () -> Unit)
                                 },
                                 app.ultima.ui.LocalCodex provides { state, target, send ->
                                     key(session, target) {
-                                        NativeChatScreen(state, target, send) { scope, query ->
+                                        NativeChatScreen(state, target, send, chatDraft) { scope, query ->
                                             session.results(target.device, scope, query)
                                         }
                                     }

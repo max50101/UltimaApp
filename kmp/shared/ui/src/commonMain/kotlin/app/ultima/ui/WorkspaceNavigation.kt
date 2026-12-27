@@ -323,16 +323,22 @@ internal fun WorkspaceNavigation(
     selectedDestination: WorkspaceDestination = WorkspaceDestination.TASKS,
     hidden: Set<WorkspaceDestination> = emptySet(),
     browseFiles: (() -> Unit)? = null,
+    onProjects: (() -> Unit)? = null,
+    projectsOpen: Boolean = false,
 ) {
     FlowRow(Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 4.dp)) {
         if (browseFiles != null && WorkspaceDestination.INBOX !in hidden)
             TextButton(onClick = browseFiles) { Text("Files") }
         WorkspaceDestination.entries.filterNot { it in hidden }.forEach { destination ->
+            if (destination == WorkspaceDestination.TERMINALS && onProjects != null)
+                TextButton(onProjects, Modifier.testTag("navigation-PROJECTS").semantics { selected = projectsOpen }) {
+                    Text("Projects")
+                }
             TextButton(
                 onClick = { onActivity(ActivityIntent.Navigate(destination)) },
                 modifier =
                     Modifier.testTag("navigation-${destination.name}").semantics {
-                        selected = selectedDestination == destination
+                        selected = selectedDestination == destination && !projectsOpen
                     },
             ) {
                 Text(destination.label())

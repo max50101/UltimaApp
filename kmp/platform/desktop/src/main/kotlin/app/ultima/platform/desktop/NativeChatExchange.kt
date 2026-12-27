@@ -44,8 +44,11 @@ internal class NativeChatExchange(private val chat: CodexConversation) {
     private var models: List<CodexModel>? = null
     private class Upload(val id: String, val buffer: StringBuilder = StringBuilder()) {
         var touched = System.nanoTime()
+        var lastOffset = -1
     }
     private val uploads = linkedMapOf<String, Upload>()
+    // Last acknowledged multipart action per grant. Never retain message or image data here.
+    private val receipts = linkedMapOf<String, String>()
     // Opaque cursors are local to this conversation. The viewer never supplies a Codex cursor.
     private data class History(val cursor: String?, val before: String?)
     private val pages = linkedMapOf<String, History>()
@@ -75,6 +78,7 @@ internal class NativeChatExchange(private val chat: CodexConversation) {
                 return@withLock projects.results.read(chat.projectId, folder.fileName.toString(), query)
             }
             when (query.substringBefore(' ')) {
+                "receipt" -> if (receipts[grant] == query.substringAfter(' ')) "ok" else "unknown"
                 "local-link" -> {
                     require(grant == "C:" + chat.key)
                     val root = projects.resolve(chat.projectId)
@@ -151,6 +155,10 @@ internal class NativeChatExchange(private val chat: CodexConversation) {
                         "close" -> chat.close()
                         else -> throw SyncFailure("Unknown chat action.")
                     }
+                    if (query.startsWith("last ")) {
+                        receipts[grant] = query.substringAfter(' ').substringBefore(' ')
+                        if (receipts.size > 16) receipts.remove(receipts.keys.first())
+                    }
                     "ok"
                 }
             }
@@ -163,15 +171,25 @@ internal class NativeChatExchange(private val chat: CodexConversation) {
         require(ProjectRequest.uuid.matches(id) && part.length in 1..240_000)
         val now = System.nanoTime()
         uploads.values.removeAll { now - it.touched > 60_000_000_000L }
-        if (offset == "0") {
-            if (uploads.size >= 8) uploads.remove(uploads.keys.first())
+        val start = offset.toInt()
+        require(start >= 0 && receipts[grant] != id)
+        val current = uploads[grant]
+        if (kind == "part" && current?.id == id && current.lastOffset == start) {
+            require(current.buffer.length - start == part.length && current.buffer.endsWith(part))
+            current.touched = now
+            return null
+        }
+        if (start == 0) {
+            require(current?.id != id)
+            if (current == null && uploads.size >= 8) uploads.remove(uploads.keys.first())
             uploads[grant] = Upload(id)
         }
         val upload = checkNotNull(uploads[grant])
-        require(upload.id == id && upload.buffer.length == offset.toInt())
+        require(upload.id == id && upload.buffer.length == start)
         // One budget for all viewers, including abandoned transfers.
         require(uploads.values.sumOf { it.buffer.length } + part.length <= 4 * 1024 * 1024)
         upload.touched = now
+        upload.lastOffset = start
         upload.buffer.append(part)
         if (kind == "part") return null
         uploads.remove(grant)

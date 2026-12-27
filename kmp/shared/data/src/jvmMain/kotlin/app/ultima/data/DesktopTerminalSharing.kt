@@ -437,16 +437,16 @@ class DesktopTerminalSharing(
             try {
                 approvals.clear()
                 access.configure(preferences, password, reenable)
-                if (access.enabled) startPolicy = Any()
+                if (access.acceptingRequests) startPolicy = Any()
             } finally {
                 gate.withLock {
-                    startUnavailable = preferences.startNew && !access.enabled && !access.locked
+                    startUnavailable = preferences.startNew && !access.acceptingRequests && !access.locked
                     starts?.reset()
                     historyGrants.clear()
                     chatGrants.clear()
                     androidGrants.clear()
                     activityGrants.clear()
-                    outbound?.control(StartOffer(access.enabled, access.enabled && access.passwordRequired))
+                    outbound?.control(StartOffer(access.acceptingRequests, access.acceptingRequests && access.passwordRequired))
                     announce()
                 }
             }
@@ -627,7 +627,7 @@ class DesktopTerminalSharing(
         val access = startAccess ?: return
         startGate.withLock {
             val policy = startPolicy ?: return
-            if (!access.enabled) return
+            if (!access.acceptingRequests) return
             if (gate.withLock { devices.none { it.id == frame.viewerDeviceId && !it.revoked } }) return
             channel.receiveTerminal(frame) { viewer, password, created, edit ->
                 val at = System.nanoTime()
@@ -636,8 +636,19 @@ class DesktopTerminalSharing(
                 lastStart[viewer] = at
                 try {
                     fun current() = startPolicy === policy && System.nanoTime() - created in 0L..SecureStarts.START_WINDOW_NANOS
-                    if (!access.verify(password)) "not_allowed"
-                    else if (edit == null) startHere(viewer, identity, ::current)
+                    if (!access.verify(password)) {
+                        when {
+                            access.locked -> "start_locked"
+                            access.waitingForStore -> {
+                                // Expire old grants and pending computer commands without
+                                // withdrawing the password-protected offer from Projects.
+                                approvals.clear()
+                                if (startPolicy === policy) startPolicy = Any()
+                                "start_unavailable"
+                            }
+                            else -> "not_allowed"
+                        }
+                    } else if (edit == null) startHere(viewer, identity, ::current)
                     else if (edit.computer != null) {
                         val command = edit.computer
                         val grant = approvals.remove(viewer)
@@ -743,7 +754,7 @@ class DesktopTerminalSharing(
                     if (edit?.project != null) "project_error" else "busy"
                 }
             }
-            if (!access.enabled) {
+            if (!access.acceptingRequests) {
                 startPolicy = null
                 channel.reset()
                 change {
@@ -1199,7 +1210,7 @@ class DesktopTerminalSharing(
                     resultChannel = results
                     avdClient = avds
                     if (avds != null && avdPolicy != null) line.control(StartOffer(true, emulator = true))
-                    if (startAccess?.enabled == true) line.control(StartOffer(true, startAccess.passwordRequired))
+                    if (startAccess?.acceptingRequests == true) line.control(StartOffer(true, startAccess.passwordRequired))
                     val running = host.sessions.value.associateBy { it.id }
                     shares.forEach { (id, share) -> running[id]?.let { publish(it, share) } }
                     if (notice?.startsWith("This server") == true) notice = null

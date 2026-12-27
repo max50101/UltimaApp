@@ -463,6 +463,24 @@ class TerminalsScreenTest {
         }
 
     @org.junit.Test(timeout = 30000)
+    fun sharedComputerWithoutRemoteStartsRemainsVisibleAndShowsRecoverySteps() =
+        runDesktopComposeUiTest(width = 1200, height = 900) {
+            val events = mutableListOf<TerminalsIntent>()
+            val state = TerminalsState(projectsOpen = true, sharing = TerminalSharingStatus(
+                devices = listOf(PairedDevice("pc", "PC", false), PairedDevice("old", "Old", true)),
+                remote = listOf(RemoteTerminal("pc", "PC", "id", "Shell", 80, 24)),
+                emulatorHosts = mapOf("old" to "Old"),
+            ))
+            setContent { WorkspaceTheme { ProjectsWorkspace(state, events::add) } }
+            onNodeWithContentDescription("Choose computer").performClick()
+            onNodeWithText("Old", substring = true).assertDoesNotExist()
+            onNodeWithText("PC · Unavailable").performClick()
+            onNodeWithText("Settings → Privacy", substring = true).assertIsDisplayed()
+            onNodeWithText("Remote start password").assertDoesNotExist()
+            assertTrue(events.isEmpty())
+        }
+
+    @org.junit.Test(timeout = 30000)
     fun projectsUseTheRememberedPasswordOnlyForTheUnlockedHost() =
         runDesktopComposeUiTest(width = 1200, height = 900) {
             val events = mutableListOf<TerminalsIntent>()
@@ -709,6 +727,45 @@ class TerminalsScreenTest {
             assertEquals(TerminalsIntent.Zoom(0), events.last())
             onNodeWithText("Done").performClick()
             onNodeWithText("remote shell").assertExists()
+        }
+
+    @org.junit.Test(timeout = 30000)
+    fun narrowFullscreenCanReturnToProjectsFromSettings() =
+        runDesktopComposeUiTest(width = 900, height = 800) {
+            var activity by mutableStateOf(ActivityState(loading = false, destination = WorkspaceDestination.TERMINALS))
+            val state = library()
+            setContent {
+                DesktopWorkspaceScreen(TaskBoardState(loading = false), activity, {}, {
+                    if (it is ActivityIntent.Navigate) activity = activity.copy(destination = it.destination)
+                }, terminals = state, terminalFullscreen = true)
+            }
+            onNodeWithTag("navigation-SETTINGS").performClick()
+            onNodeWithTag("settings-screen").assertIsDisplayed()
+            onNodeWithTag("navigation-PROJECTS").performClick()
+            onNodeWithTag("navigation-PROJECTS").assertIsSelected()
+            onNodeWithTag("navigation-TERMINALS").assertIsNotSelected()
+        }
+
+    @org.junit.Test(timeout = 30000)
+    fun fullscreenProjectsKeepWorkspaceNavigationAndReturnToTheOpenProject() =
+        runDesktopComposeUiTest(width = 1396, height = 888) {
+            var activity by mutableStateOf(ActivityState(loading = false, destination = WorkspaceDestination.TERMINALS))
+            val events = mutableListOf<TerminalsIntent>()
+            val state = library()
+            setContent {
+                DesktopWorkspaceScreen(TaskBoardState(loading = false), activity, {}, {
+                    if (it is ActivityIntent.Navigate) activity = activity.copy(destination = it.destination)
+                }, terminals = state, onTerminals = events::add, terminalFullscreen = true)
+            }
+            onNodeWithText("Improve terminal rendering").assertIsDisplayed()
+            onNodeWithTag("navigation-SETTINGS").assertIsDisplayed()
+            onNodeWithContentDescription("Show workspace sidebar").performClick()
+            onNodeWithTag("navigation-TASKS").assertIsDisplayed()
+            onNodeWithTag("navigation-SETTINGS").performClick()
+            onNodeWithTag("settings-screen").assertIsDisplayed()
+            onNodeWithTag("navigation-PROJECTS").performClick()
+            onNodeWithText("Improve terminal rendering").assertIsDisplayed()
+            assertTrue(events.none { it is TerminalsIntent.CloseProjects })
         }
 
     @org.junit.Test(timeout = 30000)

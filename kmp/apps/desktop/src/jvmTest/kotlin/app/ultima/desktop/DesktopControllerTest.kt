@@ -433,6 +433,62 @@ class DesktopControllerTest {
 
     @OptIn(ExperimentalTestApi::class)
     @org.junit.Test(timeout = 30000)
+    fun fullscreenRemoteChatKeepsDraftAcrossSettingsAndRecoversAfterRefreshFailure() =
+        runDesktopComposeUiTest(width = 1396, height = 888) {
+            val activity = mutableStateOf(ActivityState(loading = false, destination = WorkspaceDestination.TERMINALS))
+            val target = NativeChatTarget("pc", "app", "C:test", "1")
+            lateinit var draft: ChatDraft
+            val confirm = CompletableDeferred<Unit>()
+            val sends = java.util.concurrent.atomic.AtomicInteger()
+            var failed = false
+            setContent {
+                draft = rememberChatDraft()
+                androidx.compose.runtime.CompositionLocalProvider(app.ultima.ui.LocalCodex provides { state, chat, send ->
+                    NativeChatScreen(state, chat, send, draft) { _, query ->
+                        when {
+                            query == "models" -> "[]"
+                            query.startsWith("{") -> { sends.incrementAndGet(); confirm.await(); "ok" }
+                            query == "state" -> """{"status":"IDLE","revision":"r","connected":true,"approvals":[],"messages":[]}"""
+                            query == "state r" && sends.get() == 0 -> "same"
+                            query == "state r" && !failed -> { failed = true; throw SyncFailure("Temporary outage") }
+                            query == "state r" -> """{"status":"IDLE","revision":"next","connected":true,"approvals":[],
+                                "messages":[{"role":"USER","text":"Check this"}]}"""
+                            else -> "same"
+                        }
+                    }
+                }) {
+                    DesktopWorkspaceScreen(TaskBoardState(loading = false), activity.value, {}, {
+                        if (it is ActivityIntent.Navigate) activity.value = activity.value.copy(destination = it.destination)
+                    }, terminals = TerminalsState(projectsOpen = true, nativeChat = target), terminalFullscreen = true)
+                }
+            }
+            onNode(hasSetTextAction()).performTextInput("Check this")
+            onNodeWithTag("navigation-SETTINGS").performClick()
+            onNodeWithTag("settings-screen").assertIsDisplayed()
+            onNodeWithTag("navigation-PROJECTS").performClick()
+            onNode(hasSetTextAction()).assertTextContains("Check this")
+            onNodeWithContentDescription("Send").performClick()
+            waitUntil(timeoutMillis = 3000) { sends.get() == 1 }
+            onNodeWithTag("navigation-SETTINGS").performClick()
+            onNodeWithTag("settings-screen").assertIsDisplayed()
+            confirm.complete(Unit)
+            waitUntil(timeoutMillis = 3000) { draft.text.value.isEmpty() }
+            onNodeWithTag("navigation-PROJECTS").performClick()
+            mainClock.advanceTimeBy(5000)
+            // The first user message is also used as the chat title.
+            onAllNodesWithText("Check this").onLast().assertIsDisplayed()
+            java.io.File("build/reports/fullscreen-chat.png").apply {
+                parentFile.mkdirs()
+                writeBytes(org.jetbrains.skia.Image.makeFromBitmap(onRoot().captureToImage().asSkiaBitmap()).encodeToData()!!.bytes)
+            }
+            onNodeWithText("Reconnect").assertDoesNotExist()
+            assertTrue(failed)
+            assertEquals("", draft.text.value)
+            assertEquals(1, sends.get())
+        }
+
+    @OptIn(ExperimentalTestApi::class)
+    @org.junit.Test(timeout = 30000)
     fun remoteChatRequestsProjectAccessOnlyOnOpen() = runDesktopComposeUiTest(width = 1230, height = 750) {
         val target = NativeChatTarget("mac", "project", "C:chat", "thread")
         val state = mutableStateOf(TerminalsState(nativeChat = target))
@@ -583,6 +639,42 @@ class DesktopControllerTest {
             onNodeWithText("Results").assertIsDisplayed()
             assertEquals(4, counts[4])
         }
+
+    @Test
+    fun screenshotRetriesOnlyStagingAndChecksReceiptAfterLostConfirmation() = runBlocking {
+        val action = buildJsonObject {
+            put("op", "send")
+            put("images", kotlinx.serialization.json.JsonArray(listOf(kotlinx.serialization.json.JsonPrimitive("A".repeat(10000)))))
+        }
+        val queries = mutableListOf<String>()
+        sendChatAction(action) { query ->
+            queries += query
+            when (query.substringBefore(' ')) {
+                "part" -> if (queries.size == 1) throw SyncFailure("Busy") else "next"
+                "last" -> throw SyncFailure("Reply lost")
+                "receipt" -> "ok"
+                else -> error("Unexpected query")
+            }
+        }
+        assertEquals(listOf("part", "part", "last", "receipt"), queries.map { it.substringBefore(' ') })
+        assertEquals(queries[0], queries[1])
+        assertTrue(queries[2].length <= 960)
+        assertEquals("receipt " + queries[2].split(' ')[1], queries[3])
+
+        queries.clear()
+        assertFailsWith<SyncFailure> {
+            sendChatAction(action) { query ->
+                queries += query
+                when (query.substringBefore(' ')) {
+                    "part" -> "next"
+                    "last" -> throw SyncFailure("Reply lost")
+                    "receipt" -> "unknown"
+                    else -> error("Unexpected query")
+                }
+            }
+        }
+        assertEquals(listOf("part", "last", "receipt"), queries.map { it.substringBefore(' ') })
+    }
 
     @Test
     fun chatImageFragmentsReassembleWithUtf8AndOnlyOneFinalAction() = runBlocking {
