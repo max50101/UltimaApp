@@ -116,10 +116,11 @@ class DesktopProjects(
 
     private val opening = Mutex()
 
-    internal suspend fun exchange(key: String, grant: String, query: String, viewer: String = grant, allowed: suspend () -> Boolean) =
+    internal suspend fun exchange(key: String, grant: String, query: String, viewer: String = grant,
+        queuedAllowed: (suspend () -> Boolean)? = null, allowed: suspend () -> Boolean) =
         withContext(Dispatchers.IO) {
             val chat = codex.find(key) ?: throw SyncFailure("Chat closed. Reopen it from Projects.")
-            chat.exchange.request(this@DesktopProjects, grant, query, viewer, allowed)
+            chat.exchange.request(this@DesktopProjects, grant, query, viewer, queuedAllowed, allowed)
         }
 
     private suspend fun attach(request: ProjectRequest, allowed: suspend () -> Boolean) = opening.withLock {

@@ -158,29 +158,60 @@ internal fun ProjectOverviewPanel(
             ChatPhase.OPEN -> if (it.reply != null) "Completed" else "Open"
         }
     }
+    val categories = listOf("Needs attention", "Working", "Completed", "Open")
+    var filter by remember(device) { mutableStateOf<String?>(null) }
     LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(22.dp),
-        verticalArrangement = Arrangement.spacedBy(10.dp)) {
+        verticalArrangement = Arrangement.spacedBy(8.dp)) {
         item {
-            Text("Overview", style = MaterialTheme.typography.headlineSmall)
-            Text(name, color = colors.onSurfaceVariant)
-            Row(Modifier.fillMaxWidth().padding(vertical = 14.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                val counts = listOf(projects.size to "Projects", groups["Working"].orEmpty().size to "Working",
-                    groups["Needs attention"].orEmpty().size to "Attention")
-                for ((count, label) in counts) {
-                    Column(Modifier.weight(1f).background(colors.surfaceVariant, RoundedCornerShape(14.dp)).padding(12.dp)) {
-                        Text(count.toString(), style = MaterialTheme.typography.headlineSmall,
-                            color = if (label == "Attention" && count > 0) ProjectIndicator.APPROVAL.tint else colors.primary)
-                        Text(label, style = MaterialTheme.typography.labelLarge)
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Column(Modifier.weight(1f)) {
+                    Text("Overview", style = MaterialTheme.typography.headlineSmall)
+                    Text(name, color = colors.onSurfaceVariant)
+                }
+                if (state.projectActivityStatus == ProjectActivityStatus.CURRENT)
+                    OutlinedButton({ send(TerminalsIntent.Project(device, ProjectRequest(ProjectOp.LIST))) },
+                        enabled = !state.busy) { Text("Refresh") }
+            }
+            Row(Modifier.padding(vertical = 14.dp).horizontalScroll(rememberScrollState())
+                .background(colors.surfaceVariant, RoundedCornerShape(12.dp)).padding(4.dp)) {
+                for (category in listOf(null) + categories) {
+                    val chosen = filter == category
+                    val count = if (category == null) sessions.size else groups[category].orEmpty().size
+                    Row(Modifier.clip(RoundedCornerShape(9.dp))
+                        .background(if (chosen) colors.surface else Color.Transparent)
+                        .clickable(role = Role.Tab) { filter = category }.semantics { selected = chosen }
+                        .padding(horizontal = 10.dp, vertical = 8.dp), horizontalArrangement = Arrangement.spacedBy(7.dp)) {
+                        Text(category ?: "All chats", style = MaterialTheme.typography.labelLarge,
+                            color = if (chosen) colors.primary else colors.onSurfaceVariant)
+                        Text(count.toString(), style = MaterialTheme.typography.labelLarge,
+                            color = if (category == "Needs attention" && count > 0) ProjectIndicator.APPROVAL.tint else colors.onSurfaceVariant)
                     }
                 }
             }
-            if (sessions.isEmpty()) Text("No live Codex chats reported. Open a project to start a chat.",
-                color = colors.onSurfaceVariant)
+            if (filter != null && groups[filter].isNullOrEmpty() && state.projectActivityStatus == ProjectActivityStatus.CURRENT)
+                Text("No chats in this category.", color = colors.onSurfaceVariant)
+            when (state.projectActivityStatus) {
+                ProjectActivityStatus.LOADING -> Text("Updating chats…", color = colors.onSurfaceVariant)
+                ProjectActivityStatus.CURRENT -> if (sessions.isEmpty())
+                    Text("No live Codex chats reported. Open a project to start a chat.", color = colors.onSurfaceVariant)
+                ProjectActivityStatus.STALE, ProjectActivityStatus.DENIED -> {
+                    val message = when {
+                        state.projectActivityStatus == ProjectActivityStatus.DENIED -> "Refresh Projects to verify access to chats."
+                        sessions.isEmpty() -> "Couldn’t update chats. Retrying…"
+                        else -> "Showing the last known chats. Retrying…"
+                    }
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text(message, Modifier.weight(1f), color = colors.onSurfaceVariant)
+                        TextButton({ send(TerminalsIntent.Project(device, ProjectRequest(ProjectOp.LIST))) },
+                            enabled = !state.busy) { Text("Refresh Projects") }
+                    }
+                }
+            }
         }
-        for (title in listOf("Needs attention", "Working", "Completed", "Open")) {
+        for (title in categories) {
+            if (filter != null && filter != title) continue
             val rows = groups[title] ?: continue
-            item { Text(title, style = MaterialTheme.typography.titleMedium, modifier = Modifier.padding(top = 8.dp)) }
-            items(rows.size, key = { rows[it].thread }) { index ->
+            items(rows.size, key = { rows[it].project to rows[it].thread }) { index ->
                 val chat = rows[index]
                 val project = known.getValue(chat.project)
                 val status = state.indicator(device, chat.project, chat.thread)
@@ -189,18 +220,28 @@ internal fun ProjectOverviewPanel(
                     send(TerminalsIntent.Project(device, ProjectRequest(op, project.id,
                         if (op == ProjectOp.CODEX) chat.thread else "")))
                 }
-                OutlinedCard(Modifier.fillMaxWidth(), shape = RoundedCornerShape(14.dp)) {
-                    Row(Modifier.fillMaxWidth().padding(12.dp), verticalAlignment = Alignment.CenterVertically,
+                HorizontalDivider(color = colors.outlineVariant)
+                BoxWithConstraints(Modifier.fillMaxWidth()) {
+                    val wide = maxWidth >= 540.dp
+                    Row(Modifier.fillMaxWidth().padding(vertical = 9.dp), verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                        if (status != null) IndicatorDot(status)
-                        Column(Modifier.weight(1f).clickable { choose(project.id) }) {
-                            Text(project.name, style = MaterialTheme.typography.titleMedium)
-                            Text((status?.label ?: title) + " · " + (label ?: chat.thread.take(8)),
-                                maxLines = 2, overflow = TextOverflow.Ellipsis, color = colors.onSurfaceVariant)
+                        Column(Modifier.weight(1f).clickable(enabled = !state.busy) { open(ProjectOp.CODEX) }) {
+                            Text(label ?: "Codex · " + chat.thread.take(8), style = MaterialTheme.typography.titleSmall,
+                                maxLines = 2, overflow = TextOverflow.Ellipsis)
+                            Text((if (wide) "" else project.name + " · ") + (status?.label ?: title),
+                                style = MaterialTheme.typography.bodySmall, color = status?.tint ?: colors.onSurfaceVariant,
+                                maxLines = 2, overflow = TextOverflow.Ellipsis)
+                        }
+                        if (wide) Row(Modifier.weight(.65f).clickable { choose(project.id) },
+                            horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                            ProjectBadge(project)
+                            Text(project.name, maxLines = 1, overflow = TextOverflow.Ellipsis,
+                                style = MaterialTheme.typography.labelLarge)
                         }
                         if (chat.phase == ChatPhase.OPEN && chat.reply != null)
-                            TextButton({ open(ProjectOp.RESULTS) }, enabled = !state.busy) { Text("Results") }
-                        TextButton({ open(ProjectOp.CODEX) }, enabled = !state.busy) {
+                            TextButton({ open(ProjectOp.RESULTS) }, Modifier.width(80.dp), enabled = !state.busy) { Text("Results") }
+                        else if (wide) Spacer(Modifier.width(80.dp))
+                        TextButton({ open(ProjectOp.CODEX) }, Modifier.width(98.dp), enabled = !state.busy) {
                             Text(when (chat.phase) {
                                 ChatPhase.APPROVAL -> "Review"
                                 ChatPhase.INPUT -> "Reply"
@@ -211,14 +252,18 @@ internal fun ProjectOverviewPanel(
                 }
             }
         }
-        item { Text("All projects", style = MaterialTheme.typography.titleMedium, modifier = Modifier.padding(top = 8.dp)) }
+        item {
+            HorizontalDivider(color = colors.outlineVariant)
+            Text("All projects", style = MaterialTheme.typography.titleMedium, modifier = Modifier.padding(top = 16.dp))
+        }
         items(projects.size, key = { "project-" + projects[it].id }) { index ->
             val row = projects[index]
-            Row(Modifier.fillMaxWidth().clickable { choose(row.id) }.padding(vertical = 8.dp),
-                horizontalArrangement = Arrangement.spacedBy(12.dp), verticalAlignment = Alignment.CenterVertically) {
-                ProjectMark(colors.primary)
-                Text(row.name, Modifier.weight(1f))
-                Text(row.detail, color = colors.onSurfaceVariant)
+            Row(Modifier.fillMaxWidth().clip(RoundedCornerShape(10.dp)).clickable { choose(row.id) }.padding(8.dp),
+                horizontalArrangement = Arrangement.spacedBy(10.dp), verticalAlignment = Alignment.CenterVertically) {
+                ProjectBadge(row)
+                Text(row.name, Modifier.weight(1f), maxLines = 1, overflow = TextOverflow.Ellipsis)
+                Text(row.detail, color = colors.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.widthIn(max = 160.dp))
             }
         }
     }

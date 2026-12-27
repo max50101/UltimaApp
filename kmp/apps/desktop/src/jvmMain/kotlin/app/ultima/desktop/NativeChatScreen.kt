@@ -160,7 +160,7 @@ private fun ChatWorkspace(
     var emulator by remember { mutableStateOf(false) }
     var screenshot by remember { mutableStateOf<ByteArray?>(null) }
     var ending by remember { mutableStateOf(false) }
-    var collapsed by remember { mutableStateOf(false) }
+    var collapsed by chatDraft.collapsed
     var files by remember { mutableStateOf<List<PublishedFile>?>(null) }
     var unavailable by remember { mutableStateOf(false) }
     var refreshResults by remember { mutableStateOf(0) }
@@ -236,8 +236,9 @@ private fun ChatWorkspace(
             val fresh = Json.parseToJsonElement(response).jsonObject
             view = fresh
             // Retain only the visible transcript, never a revision, cursor or actionable approval.
-            if (target.device != null) chatDraft.transcript = buildJsonObject {
+            chatDraft.transcript = buildJsonObject {
                 put("messages", fresh.getValue("messages"))
+                put("earlier", fresh.value("earlier") == "true")
                 put("approvals", JsonArray(emptyList()))
             }
         }
@@ -262,7 +263,7 @@ private fun ChatWorkspace(
         failure = null
         val op = action.value("op")
         // A submitted message belongs to the chat even during a visit to Settings.
-        val scope = if (op == "send" || op == "steer" || op == "queue") chatDraft.scope else jobs
+        val scope = if (op == "send" || op == "steer" || op == "queue" || op == "unqueue") chatDraft.scope else jobs
         scope.launch {
             try {
                 gate.withLock {
@@ -454,6 +455,11 @@ private fun ChatWorkspace(
                             DropdownMenuItem({ Text("Project results") }, { menu = false; openResults() }, enabled = !state.busy)
                             DropdownMenuItem({ Text("End session", color = colors.error) },
                                 { menu = false; ending = true }, enabled = connected && !busy)
+                            HorizontalDivider(Modifier.padding(horizontal = 12.dp), color = colors.outlineVariant)
+                            Column(Modifier.width(244.dp).padding(horizontal = 16.dp, vertical = 6.dp)) {
+                                if (connected) UsageLimits(fetch, inMenu = true)
+                                else Text("Codex limits · Offline", color = colors.onSurfaceVariant, fontSize = 13.sp)
+                            }
                         }
                     }
                 }
@@ -490,7 +496,7 @@ private fun ChatWorkspace(
                 Box(Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) {
                     val current = view ?: chatDraft.transcript
                     if (current == null && !paused) CircularProgressIndicator()
-                    if (current != null) Conversation(current, enabled, connected, fetch, target.device == null, { openResults() },
+                    if (current != null) Conversation(current, chatDraft, enabled, connected, fetch, target.device == null, { openResults() },
                         { send(TerminalsIntent.SawReply(target, it)) }) { act(it) }
                 }
                 Column(Modifier.align(Alignment.CenterHorizontally).widthIn(max = 810.dp).fillMaxWidth()
@@ -550,7 +556,7 @@ private fun ChatWorkspace(
 
 @Composable
 private fun BoxScope.Conversation(
-    view: JsonObject, enabled: Boolean, connected: Boolean, fetch: suspend (String) -> String, local: Boolean,
+    view: JsonObject, draft: ChatDraft, enabled: Boolean, connected: Boolean, fetch: suspend (String) -> String, local: Boolean,
     openResults: () -> Unit, sawReply: (String) -> Unit, action: (JsonObject) -> Unit,
 ) {
     var older by remember { mutableStateOf<List<JsonObject>>(emptyList()) }
@@ -564,7 +570,15 @@ private fun BoxScope.Conversation(
         older.filterNot { it.value("id") in ids } + recent
     }
     val approvals = view.rows("approvals")
-    val list = rememberLazyListState()
+    val saved = remember { draft.position }
+    val list = rememberLazyListState(saved?.first ?: 0, saved?.second ?: 0)
+    DisposableEffect(list) {
+        onDispose {
+            // History pages use cursors scoped to a single grant. Restore only the recent window.
+            draft.position = if (older.isEmpty() && list.canScrollForward)
+                list.firstVisibleItemIndex to list.firstVisibleItemScrollOffset else null
+        }
+    }
     val colors = MaterialTheme.colorScheme
     val end = messages.size + approvals.size
     val earlier = (page ?: view).value("earlier") == "true"
@@ -603,7 +617,9 @@ private fun BoxScope.Conversation(
     val bottom = end + if (earlier) 1 else 0
     // Read the previous layout before the new text is measured. A scrollbar drag or a wheel
     // movement away from the bottom must take precedence over streaming updates.
-    val follow = remember(view) { !list.canScrollForward && !list.isScrollInProgress }
+    val follow = remember(view) {
+        (saved == null || list.layoutInfo.totalItemsCount > 0) && !list.canScrollForward && !list.isScrollInProgress
+    }
     LaunchedEffect(view) {
         // The cached transcript can appear on the very first layout after navigation.
         // Schedule the scroll instead of forcing a nested measure of the lazy list.
@@ -771,40 +787,90 @@ private fun contextLabel(view: JsonObject?): String {
 
 @Composable
 private fun UsageDialog(view: JsonObject?, fetch: suspend (String) -> String, close: () -> Unit) {
-    var limits by remember { mutableStateOf<List<JsonObject>?>(null) }
-    LaunchedEffect(Unit) {
-        try { limits = Json.parseToJsonElement(fetch("limits")).jsonArray.map { it.jsonObject } }
-        catch (e: CancellationException) { throw e }
-        catch (_: Exception) { limits = emptyList() }
-    }
     AlertDialog(onDismissRequest = close, title = { Text("Codex usage") }, text = {
         Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
             val tokens = view?.value("tokens")
             Text(if (tokens == null) "Waiting for context data from Codex." else
                 "Context · $tokens / " + (view.value("contextWindow") ?: "unknown") + " tokens")
-            if (limits == null) LinearProgressIndicator()
-            if (limits?.isEmpty() == true) Text("Usage limits unavailable for this account.")
-            for (window in limits.orEmpty()) {
-                val minutes = window.value("minutes")?.toLongOrNull()
-                val period = when {
-                    minutes == null -> "Limit"
-                    minutes % 1440 == 0L -> (minutes / 1440).toString() + " days"
-                    minutes % 60 == 0L -> (minutes / 60).toString() + " h"
-                    else -> "$minutes min"
-                }
-                Text("$period · " + window.value("used") + "% used")
-                chatTime(window.value("reset"))?.let { Text("Resets " + it.format(java.time.format.DateTimeFormatter.ofPattern("MMM d, HH:mm"))) }
-            }
+            UsageLimits(fetch, inMenu = false)
         }
     }, confirmButton = { TextButton(close) { Text("Done") } })
 }
 
 @Composable
-internal fun rememberChatDraft(target: NativeChatTarget? = null): ChatDraft =
-    key(target?.device, target?.project, target?.thread) {
-        val scope = rememberCoroutineScope()
-        remember { ChatDraft(scope) }
+private fun UsageLimits(fetch: suspend (String) -> String, inMenu: Boolean) {
+    val colors = MaterialTheme.colorScheme
+    var request by remember { mutableIntStateOf(0) }
+    var limits by remember(request) { mutableStateOf<List<JsonObject>?>(null) }
+    var failed by remember(request) { mutableStateOf(false) }
+    LaunchedEffect(request) {
+        try {
+            limits = Json.parseToJsonElement(fetch("limits")).jsonArray.map { it.jsonObject }
+        } catch (e: CancellationException) { throw e }
+        catch (_: Exception) { failed = true }
     }
+    val loading = !failed && limits == null
+    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+        Text("Codex limits", Modifier.weight(1f), fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
+        TextButton({ request++ }, enabled = !loading, contentPadding = PaddingValues(horizontal = 4.dp)) {
+            Text("Refresh", fontSize = 12.sp)
+        }
+    }
+    when {
+        loading -> LinearProgressIndicator(Modifier.fillMaxWidth())
+        failed -> Text("Couldn’t load limits. Try refreshing.", color = colors.onSurfaceVariant, fontSize = 13.sp)
+        limits.isNullOrEmpty() -> Text("Usage limits unavailable for this account.", color = colors.onSurfaceVariant, fontSize = 13.sp)
+        else -> for (window in limits.orEmpty()) {
+            val minutes = window.value("minutes")?.toLongOrNull()
+            val period = when {
+                minutes == null || minutes <= 0 -> "Limit"
+                minutes == 1440L -> "1 day"
+                minutes % 1440 == 0L -> "${minutes / 1440} days"
+                minutes % 60 == 0L -> "${minutes / 60} h"
+                else -> "$minutes min"
+            }
+            val used = window.value("used")?.toIntOrNull()?.coerceIn(0, 100) ?: continue
+            Column(Modifier.fillMaxWidth().padding(bottom = 8.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                if (inMenu) {
+                    val remaining = 100 - used
+                    val tint = if (remaining <= 10) colors.error else colors.primary
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text(period, Modifier.weight(1f), fontSize = 13.sp)
+                        Text("$remaining% left", color = tint, fontSize = 13.sp, fontWeight = FontWeight.Medium)
+                    }
+                    Box(Modifier.fillMaxWidth().height(4.dp).clip(CircleShape).background(colors.outlineVariant)) {
+                        Box(Modifier.fillMaxHeight().fillMaxWidth(remaining / 100f).background(tint, CircleShape))
+                    }
+                } else Text("$period · $used% used")
+                chatTime(window.value("reset"))?.let {
+                    Text("Resets " + it.format(java.time.format.DateTimeFormatter.ofPattern("MMM d, HH:mm")),
+                        color = colors.onSurfaceVariant, fontSize = 12.sp)
+                }
+            }
+        }
+    }
+}
+
+@Composable
+internal fun rememberChatDraft(target: NativeChatTarget? = null): ChatDraft {
+    // DesktopApplication owns this scope until the workspace locks. Navigation must
+    // neither cancel an upload nor redirect its acknowledgement into a different draft.
+    val scope = rememberCoroutineScope()
+    val drafts = remember { linkedMapOf<Triple<String?, String, String>, ChatDraft>() }
+    return remember(target?.device, target?.project, target?.thread) {
+        if (target == null) return@remember ChatDraft(scope)
+        val key = Triple(target.device, target.project, target.thread)
+        val draft = drafts.remove(key) ?: ChatDraft(scope)
+        while (drafts.size >= 12) {
+            val idle = drafts.entries.firstOrNull { (_, old) ->
+                !old.busy.value && old.pending.value == null && old.text.value.isEmpty() && old.pictures.isEmpty()
+            } ?: break
+            drafts.remove(idle.key)
+        }
+        drafts[key] = draft
+        draft
+    }
+}
 
 private fun unconfirmedAction(op: String?) = when (op) {
     "send", "steer", "queue" -> "Delivery unconfirmed. Your draft is still here. Check the chat before sending again."
@@ -820,6 +886,8 @@ internal class PendingDelivery(val id: String, val op: String?, val success: () 
 // Kept in memory only, scoped to the unlocked workspace and the current chat.
 internal class ChatDraft(val scope: CoroutineScope) {
     var transcript: JsonObject? by mutableStateOf(null)
+    var position: Pair<Int, Int>? = null
+    val collapsed = mutableStateOf(false)
     val gate = Mutex()
     val failure = mutableStateOf<String?>(null)
     val pending = mutableStateOf<PendingDelivery?>(null)

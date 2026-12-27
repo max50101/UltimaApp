@@ -60,6 +60,7 @@ struct ProjectsPanel: View {
     let grant: TerminalStartGrant?
     let projects: ProjectResults
     let pulses: [ProjectPulse]
+    let pulseNotice: String?
     let chats: ProjectResults
     let gitReports: [String: ProjectGitReport]
     let sources: [SharedTerminal]
@@ -183,8 +184,8 @@ struct ProjectsPanel: View {
                 }
                 if grant == nil {
                     VStack(alignment: .leading, spacing: 8) {
-                        Label("Project access is off or offline", systemImage: "lock").font(.headline)
-                        Text("Open Ultima on \(host.name). In Settings → Privacy, enable terminal sharing, typing and “Let my devices start terminals on this computer”.")
+                        Label("Waiting for project access", systemImage: "network").font(.headline)
+                        Text("Projects will reload when \(host.name) responds. If this continues, check the connection and remote start settings on that computer.")
                             .font(.subheadline)
                         Button("Reconnect", systemImage: "arrow.clockwise", action: reconnect)
                             .buttonStyle(.bordered)
@@ -354,7 +355,14 @@ struct ProjectsPanel: View {
     }
 
     @ViewBuilder private var catalog: some View {
-        if allowed || !pulses.isEmpty { overview }
+        if let pulseNotice, grant != nil {
+            HStack {
+                Text(pulseNotice).font(.footnote).foregroundStyle(.secondary)
+                Spacer()
+                Button("Refresh Projects") { send(.list) }.disabled(!allowed)
+            }
+        }
+        if grant != nil || !pulses.isEmpty { overview }
         searchBox("Search projects", $search)
         HStack {
             Text(alphabetical ? "By name" : "Recent").font(.title2.bold())

@@ -13,6 +13,87 @@ import kotlinx.coroutines.withTimeout
 
 class TerminalsPresenterTest {
     @Test
+    fun projectListWaitsForTheRequestedComputerDuringDirectoryRecovery() = runBlocking {
+        val base = Sharing(listOf(PairedDevice("pc", "PC", false)))
+        var requests = 0
+        val relay = object : TerminalSharing by base {
+            override suspend fun projects(deviceId: String, password: String, request: ProjectRequest): ProjectPage {
+                assertEquals("pc", deviceId)
+                assertEquals(ProjectOp.LIST, request.op)
+                requests++
+                return ProjectPage(emptyList())
+            }
+        }
+        val presenter = TerminalsPresenter(Host(), relay)
+        val listing = launch(start = kotlinx.coroutines.CoroutineStart.UNDISPATCHED) {
+            presenter.handle(TerminalsIntent.Project("pc", ProjectRequest(ProjectOp.LIST)))
+        }
+        base.starters = listOf(RemoteStarter("other", "Other", false))
+        assertEquals(0, requests)
+        base.starters = listOf(RemoteStarter("pc", "PC", false))
+        withTimeout(2000) { listing.join() }
+        assertEquals(1, requests)
+        assertNull(presenter.state.value.error)
+    }
+
+    @Test
+    fun overviewSurvivesATimeoutButAcceptsAnAuthoritativeEmptyResponse() = runBlocking {
+        val project = ProjectRow("10000000-0000-0000-0000-000000000001", "App", "main")
+        val chat = ProjectChatActivity(project.id, "10000000-0000-0000-0000-000000000002", ChatPhase.OPEN, null)
+        var calls = 0
+        val host = object : TerminalHost by Host() {
+            override suspend fun projects(request: ProjectRequest, remote: Boolean, allowed: suspend () -> Boolean) =
+                ProjectPage(listOf(project))
+            override fun projectActivity(): List<ProjectChatActivity> = when (++calls) {
+                1 -> listOf(chat)
+                2 -> throw SyncFailure("Temporary failure")
+                else -> emptyList()
+            }
+        }
+        val presenter = TerminalsPresenter(host, null)
+        val running = launch { presenter.run() }
+        try {
+            presenter.handle(TerminalsIntent.Project(null, ProjectRequest(ProjectOp.LIST)))
+            withTimeout(3500) {
+                presenter.state.first { it.projectActivity == listOf(chat) }
+                val stale = presenter.state.first { it.projectActivityStatus == ProjectActivityStatus.STALE }
+                assertEquals(listOf(chat), stale.projectActivity)
+                presenter.state.first { it.projectActivityStatus == ProjectActivityStatus.CURRENT && it.projectActivity.isEmpty() }
+                assertEquals(3, calls)
+            }
+        } finally { running.cancelAndJoin() }
+    }
+
+    @Test
+    fun deniedOverviewClearsCachedChatsAndRefreshRestartsPolling() = runBlocking {
+        val project = ProjectRow("10000000-0000-0000-0000-000000000001", "App", "main")
+        val chat = ProjectChatActivity(project.id, "10000000-0000-0000-0000-000000000002", ChatPhase.OPEN, null)
+        var calls = 0
+        val host = object : TerminalHost by Host() {
+            override suspend fun projects(request: ProjectRequest, remote: Boolean, allowed: suspend () -> Boolean) =
+                ProjectPage(listOf(project))
+            override fun projectActivity(): List<ProjectChatActivity> {
+                if (++calls == 2) throw SyncFailure("Denied", accessDenied = true)
+                return listOf(chat)
+            }
+        }
+        val presenter = TerminalsPresenter(host, null)
+        val running = launch { presenter.run() }
+        val list = TerminalsIntent.Project(null, ProjectRequest(ProjectOp.LIST))
+        try {
+            withTimeout(3500) {
+                presenter.handle(list)
+                presenter.state.first { it.projectActivity == listOf(chat) }
+                val denied = presenter.state.first { it.projectActivityStatus == ProjectActivityStatus.DENIED }
+                assertTrue(denied.projectActivity.isEmpty())
+                presenter.handle(list)
+                presenter.state.first { it.projectActivity == listOf(chat) }
+                assertEquals(3, calls)
+            }
+        } finally { running.cancelAndJoin() }
+    }
+
+    @Test
     fun returningHostClearsOnlyItsOwnOfflineError() = runBlocking {
         val sharing = Sharing(emptyList())
         val presenter = TerminalsPresenter(Host(), sharing)
@@ -439,6 +520,38 @@ class TerminalsPresenterTest {
         assertTrue(missing.state.value.preferences.startPassword)
         assertFalse(sharing.startsEnabled)
         retry.cancelAndJoin()
+    }
+
+    @Test
+    fun returningToALiveRemoteTabReusesItsGrantButReconnectRenewsIt() = runBlocking {
+        val project = ProjectRow("10000000-0000-0000-0000-000000000001", "App", "main")
+        val chat = ProjectChatActivity(project.id, "10000000-0000-0000-0000-000000000002", ChatPhase.WORKING, null)
+        val base = Sharing(emptyList()).apply { starters = listOf(RemoteStarter("pc", "PC", password = false)) }
+        var opens = 0
+        val relay = object : TerminalSharing by base {
+            override suspend fun results(source: String, scope: String, query: String) = chat.encode()
+            override suspend fun projects(deviceId: String, password: String, request: ProjectRequest): ProjectPage {
+                if (request.op == ProjectOp.LIST) return ProjectPage(listOf(project))
+                assertEquals(ProjectRequest(ProjectOp.CODEX, project.id, chat.thread), request)
+                opens++
+                return ProjectPage(listOf(ProjectRow(project.id, chat.thread, "")))
+            }
+        }
+        val presenter = TerminalsPresenter(Host(), relay)
+        val running = launch { presenter.run() }
+        try {
+            presenter.handle(TerminalsIntent.Project("pc", ProjectRequest(ProjectOp.LIST)))
+            withTimeout(5000) { presenter.state.first { it.projectActivity == listOf(chat) } }
+            val open = TerminalsIntent.Project("pc", ProjectRequest(ProjectOp.CODEX, project.id, chat.thread))
+            presenter.handle(open)
+            val first = assertNotNull(presenter.state.value.nativeChat)
+            presenter.handle(TerminalsIntent.CloseChat)
+            presenter.handle(open)
+            assertEquals(first, presenter.state.value.nativeChat)
+            assertEquals(1, opens)
+            presenter.handle(TerminalsIntent.Project("pc", open.request, forChat = first))
+            assertEquals(2, opens)
+        } finally { running.cancelAndJoin() }
     }
 
     @Test

@@ -44,6 +44,7 @@ import app.ultima.domain.TerminalAuditKind
 import app.ultima.domain.TerminalPreferences
 import app.ultima.domain.TerminalSettings
 import app.ultima.domain.TerminalHost
+import app.ultima.domain.RelayState
 import app.ultima.domain.RemoteTerminal
 import app.ultima.domain.SyncFailure
 import app.ultima.domain.TerminalSession
@@ -154,7 +155,9 @@ class ComputerResult(val request: Long, val report: ComputerReport?)
 
 data class NativeChatTarget(val device: String?, val project: String, val scope: String, val thread: String)
 
-private const val HOST_UNAVAILABLE = "This computer is offline or remote starts are disabled."
+private const val HOST_UNAVAILABLE = "Project access is unavailable. The computer may be offline. Refresh Projects to try again."
+
+enum class ProjectActivityStatus { LOADING, CURRENT, STALE, DENIED }
 
 data class TerminalsState(
     val sessions: List<TerminalSession> = emptyList(),
@@ -184,6 +187,8 @@ data class TerminalsState(
     val projectsOpen: Boolean = false,
     val projectSource: String? = null,
     val projectActivity: List<ProjectChatActivity> = emptyList(),
+    val projectActivityStatus: ProjectActivityStatus = ProjectActivityStatus.LOADING,
+    val projectCatalogRevision: Long = 0,
     val seenReplies: Map<Pair<String?, String>, String> = emptyMap(),
     val nativeChat: NativeChatTarget? = null,
     val chatResultsScope: String? = null,
@@ -368,33 +373,42 @@ class TerminalsPresenter(
             state.map { snapshot ->
                 val source = snapshot.projectSource
                 val ready = source == null || snapshot.sharing.starters.any { it.deviceId == source && !it.needsPassword }
-                (snapshot.projectsOpen && ready && source in snapshot.projects) to source
-            }.distinctUntilChanged().collectLatest { (watch, source) ->
+                Triple(snapshot.projectsOpen && ready && source in snapshot.projects, source, snapshot.projectCatalogRevision)
+            }.distinctUntilChanged().collectLatest { (watch, source, revision) ->
                 if (!watch) {
-                    mutable.update { it.copy(projectActivity = emptyList()) }
+                    mutable.update { it.copy(projectActivity = emptyList(), projectActivityStatus = ProjectActivityStatus.LOADING) }
                     return@collectLatest
                 }
                 while (isActive) {
+                    var denied = false
                     val rows = try {
                         if (source == null) host.projectActivity()
                         else {
                             val channel = checkNotNull(sharing)
                             val data = try { channel.results(source, ProjectChatActivity.SCOPE, "overview") }
-                            catch (_: SyncFailure) { channel.results(source, ProjectChatActivity.SCOPE, "activity") }
+                            catch (e: SyncFailure) {
+                                if (e.accessDenied) throw e
+                                channel.results(source, ProjectChatActivity.SCOPE, "activity")
+                            }
                             ProjectChatActivity.decode(data)
                         }
                     } catch (e: CancellationException) { throw e }
-                    catch (_: Exception) { null }
+                    catch (e: Exception) {
+                        denied = e is SyncFailure && e.accessDenied
+                        null
+                    }
                     ensureActive()
                     mutable.update {
-                        if (it.projectSource != source || !it.projectsOpen) it
-                        else it.copy(projectActivity = rows.orEmpty())
+                        when {
+                            it.projectSource != source || !it.projectsOpen || it.projectCatalogRevision != revision -> it
+                            denied -> it.copy(projectActivity = emptyList(), projectActivityStatus = ProjectActivityStatus.DENIED)
+                            rows == null -> it.copy(projectActivityStatus = ProjectActivityStatus.STALE)
+                            else -> it.copy(projectActivity = rows, projectActivityStatus = ProjectActivityStatus.CURRENT)
+                        }
                     }
-                    delay(when {
-                        rows == null -> 15000L
-                        source == null -> 900L
-                        else -> 4000L
-                    })
+                    // A fresh catalog authorizes a new read. Never poll a denied grant.
+                    if (denied) return@collectLatest
+                    delay(if (source == null) 900L else 4000L)
                 }
             }
         }
@@ -895,6 +909,10 @@ class TerminalsPresenter(
         return copy(remoteSessionProjects = remoteSessionProjects + sessions.associate { (device to it) to row })
     }
 
+    // Accessed only under gate. A tab can reuse a recent grant for a confirmed live
+    // thread. Reconnect, password prompts and new chats always go through the host.
+    private val chatTargets = mutableMapOf<Pair<String, String>, Pair<NativeChatTarget, kotlin.time.TimeMark>>()
+
     private suspend fun project(intent: TerminalsIntent.Project) {
         val request = intent.request
         val device = intent.device
@@ -907,6 +925,20 @@ class TerminalsPresenter(
                 (request.op == ProjectOp.CODEX && request.argument.isNotEmpty() && request.argument == chat.thread))
             if (mutable.value.nativeChat != chat) return
         }
+        if (request.op == ProjectOp.LIST) chatTargets.clear()
+        if (request.op == ProjectOp.CODEX && device != null && chat == null &&
+            intent.password.isEmpty() && request.argument.isNotEmpty()) {
+            val state = mutable.value
+            val saved = chatTargets[device to request.argument]
+            if (saved != null && saved.first.project == request.id && saved.second.elapsedNow().inWholeMinutes < 14 &&
+                state.projectSource == device && state.projectActivityStatus == ProjectActivityStatus.CURRENT &&
+                state.projectActivity.any { it.project == request.id && it.thread == request.argument } &&
+                sharing?.status?.value?.starters?.any { it.deviceId == device && !it.needsPassword } == true) {
+                mutable.update { it.copy(nativeChat = saved.first, chatResultsScope = null,
+                    projectResults = null, projectResultsFor = null) }
+                return
+            }
+        }
         if (request.op.git) mutable.update {
             val invalidate = request.op in setOf(ProjectOp.GIT_SYNC, ProjectOp.GIT_COMMIT, ProjectOp.GIT_SWITCH,
                 ProjectOp.GIT_CREATE, ProjectOp.GIT_PULL)
@@ -916,6 +948,19 @@ class TerminalsPresenter(
             awaitRemoteRequest()
             if (chat != null && mutable.value.nativeChat != chat) return
             val connected = sharing ?: throw SyncFailure("Connect to the host computer.")
+            val status = connected.status.value
+            // A relay can be online before the first directory containing the remote starter.
+            // Wait only for a catalog read, never defer a launch, mutation or password submission.
+            if (request.op == ProjectOp.LIST && intent.password.isEmpty() && status.linked &&
+                status.starters.none { it.deviceId == device } && status.devices.any { it.id == device && !it.revoked }) {
+                if (status.relay != RelayState.ONLINE) connected.reconnectNow()
+                withTimeoutOrNull(5000L) {
+                    connected.status.first { next ->
+                        !next.linked || next.devices.none { it.id == device && !it.revoked } ||
+                            next.starters.any { it.deviceId == device }
+                    }
+                }
+            }
             val target = connected.status.value.starters.find { it.deviceId == device }
                 ?: throw SyncFailure(HOST_UNAVAILABLE)
             if (target.needsPassword != intent.password.isNotEmpty()) throw SyncFailure("Check the remote start password.")
@@ -943,12 +988,18 @@ class TerminalsPresenter(
                     else checkNotNull(relay).projects(device, intent.password, request)).rows.single()
                 require(ProjectRequest.uuid.matches(row.id) && ProjectRequest.uuid.matches(row.name))
                 require(request.argument.isEmpty() || row.name == request.argument)
+                val target = NativeChatTarget(device, request.id, "C:" + row.id, row.name)
+                if (device != null) {
+                    chatTargets.remove(device to row.name)
+                    if (chatTargets.size >= TERMINAL_SESSION_LIMIT) chatTargets.remove(chatTargets.keys.first())
+                    chatTargets[device to row.name] = target to kotlin.time.TimeSource.Monotonic.markNow()
+                }
                 mutable.update { state ->
                     if (chat != null && state.nativeChat != chat) return@update state
                     val saved = state.chats[key] ?: ProjectPage(emptyList())
                     val rows = if (saved.rows.any { it.id == row.name }) saved.rows else
                         listOf(app.ultima.domain.ProjectRow(row.name, "New chat", "")) + saved.rows
-                    state.copy(nativeChat = NativeChatTarget(device, request.id, "C:" + row.id, row.name),
+                    state.copy(nativeChat = target,
                         chatResultsScope = null, projectResults = null, projectResultsFor = null,
                         chats = state.chats + (key to saved.copy(rows = rows)))
                 }
@@ -1011,6 +1062,8 @@ class TerminalsPresenter(
                     state.copy(chats = state.chats + (key to merged(state.chats[key])))
                 } else state.copy(
                     projectSource = device,
+                    projectCatalogRevision = state.projectCatalogRevision + 1,
+                    projectActivityStatus = ProjectActivityStatus.LOADING,
                     projectActivity = if (state.projectSource == device) state.projectActivity else emptyList(),
                     projects = state.projects + (device to merged(state.projects[device])),
                     projectOffsets = when {
@@ -1336,6 +1389,7 @@ class TerminalsPresenter(
         }
         gate.withLock {
             if (staleChatRequest(intent)) return
+            if (!mutable.value.projectsOpen) chatTargets.clear()
             mutable.update { it.copy(busy = true, error = null, unavailableProjectHost = null, projectsOpen = it.projectsOpen || intent is TerminalsIntent.Project) }
             try {
                 when (intent) {

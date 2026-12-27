@@ -205,6 +205,49 @@ class DesktopControllerTest {
 
     @OptIn(ExperimentalTestApi::class)
     @org.junit.Test(timeout = 30000)
+    fun chatOptionsFetchHostLimitsOnDemandAndRecoverAfterRefreshFailure() =
+        runDesktopComposeUiTest(width = 1080, height = 780) {
+            var requests = 0
+            val target = NativeChatTarget("pc", "app", "C:test", "1")
+            setContent {
+                WorkspaceTheme {
+                    NativeChatScreen(TerminalsState(), target, {}) { scope, query ->
+                        when (query) {
+                            "models" -> "[]"
+                            "state" -> """{"status":"IDLE","revision":"r","connected":true,
+                                "approvals":[],"messages":[{"role":"USER","text":"Hello"}]}"""
+                            "state r" -> "same"
+                            "limits" -> {
+                                assertEquals("C:test", scope)
+                                when (++requests) {
+                                    1 -> """[{"minutes":300,"used":42,"reset":1900000000},{"minutes":10080,"used":100}]"""
+                                    2 -> throw SyncFailure("Offline")
+                                    else -> "[]"
+                                }
+                            }
+                            else -> ""
+                        }
+                    }
+                }
+            }
+            onNodeWithText("Usage").assertIsDisplayed()
+            runOnIdle { assertEquals(0, requests) }
+            onNodeWithContentDescription("Chat options").performClick()
+            onNodeWithText("5 h").assertIsDisplayed()
+            onNodeWithText("58% left").assertIsDisplayed()
+            onNodeWithText("7 days").assertIsDisplayed()
+            onNodeWithText("0% left").assertIsDisplayed()
+            onNodeWithText("Resets ", substring = true).assertIsDisplayed()
+            onNodeWithText("Refresh").performClick()
+            onNodeWithText("Couldn’t load limits. Try refreshing.").assertIsDisplayed()
+            onNodeWithText("Refresh").performClick()
+            onNodeWithText("Usage limits unavailable for this account.").assertIsDisplayed()
+            onNodeWithText("End session").assertIsEnabled()
+            runOnIdle { assertEquals(3, requests) }
+        }
+
+    @OptIn(ExperimentalTestApi::class)
+    @org.junit.Test(timeout = 30000)
     fun nativeChatShowsReadOnlyMarkdownTasksAndPreservesOrdinaryListsAndCode() =
         runDesktopComposeUiTest(width = 575, height = 515) {
             val text = """
@@ -371,13 +414,16 @@ class DesktopControllerTest {
     @org.junit.Test(timeout = 30000)
     fun nativeChatScrollsToTheLastLineAndPreservesReadingPosition() =
         runDesktopComposeUiTest(width = 710, height = 560) {
+            val shown = mutableStateOf(true)
             val messages = (1..18).joinToString(",") { """{"role":"USER","text":"Message $it"}""" }
             val updates = kotlinx.coroutines.channels.Channel<String>(1)
             fun state(last: String) = """{"status":"IDLE","revision":"$last","connected":true,
                 "earlier":true,"approvals":[],"messages":[$messages,{"role":"ASSISTANT","text":"$last"}]}"""
             setContent {
                 WorkspaceTheme {
-                    NativeChatScreen(TerminalsState(), NativeChatTarget(null, "app", "C:test", "1"), {}) { _, query ->
+                    val target = NativeChatTarget(null, "app", "C:test", "1")
+                    val draft = rememberChatDraft(target.takeIf { shown.value })
+                    if (shown.value) NativeChatScreen(TerminalsState(), target, {}, draft) { _, query ->
                         when (query) {
                             "models" -> "[]"
                             "state" -> state("Latest")
@@ -393,6 +439,10 @@ class DesktopControllerTest {
             onNode(hasScrollToIndexAction()).performScrollToIndex(0)
             onNodeWithText("Message 2").assertIsDisplayed()
             onNodeWithContentDescription("Scroll to bottom").assertIsDisplayed()
+            shown.value = false
+            waitForIdle()
+            shown.value = true
+            onNodeWithText("Message 2").assertIsDisplayed()
             updates.trySend(state("Updated"))
             mainClock.advanceTimeBy(2200)
             onNodeWithText("Message 2").assertIsDisplayed()
@@ -926,6 +976,60 @@ class DesktopControllerTest {
         assertTrue(payload.length <= 4 * 1024 * 1024)
         assertEquals(action.toString(), java.util.Base64.getDecoder().decode(payload.toString()).decodeToString())
     }
+
+    @OptIn(ExperimentalTestApi::class)
+    @org.junit.Test(timeout = 30000)
+    fun queuedMessageFinishesInOriginalChatAfterSwitchingProjects() =
+        runDesktopComposeUiTest(width = 1120, height = 800) {
+            val first = NativeChatTarget(null, "music", "C:first", "one")
+            val second = NativeChatTarget(null, "video", "C:second", "two")
+            val selected = mutableStateOf<NativeChatTarget?>(first)
+            val started = CompletableDeferred<String>()
+            val release = CompletableDeferred<Unit>()
+            val deliveries = java.util.concurrent.ConcurrentLinkedQueue<String>()
+            lateinit var draft: ChatDraft
+            setContent {
+                val chat = selected.value
+                draft = rememberChatDraft(chat)
+                if (chat != null) WorkspaceTheme {
+                    NativeChatScreen(TerminalsState(nativeChat = chat), chat, {}, draft) { scope, query ->
+                        when {
+                            query == "models" -> "[]"
+                            query == "list" -> ""
+                            query.startsWith("state") -> """{"revision":"r","status":"RUNNING","active":"t","queueLimit":5,
+                                "connected":true,"approvals":[],"messages":[]}"""
+                            else -> {
+                                started.complete(query)
+                                release.await()
+                                deliveries.add(scope)
+                                "ok"
+                            }
+                        }
+                    }
+                }
+            }
+            onNode(hasSetTextAction()).performTextInput("Later")
+            onNodeWithText("Queue · Tab").performClick()
+            waitUntil(timeoutMillis = 5000) { started.isCompleted }
+            assertTrue(runBlocking { started.await() }.contains("\"queue\""))
+            val original = runOnIdle { draft }
+            runOnIdle { selected.value = null }
+            waitForIdle()
+            runOnIdle { selected.value = second }
+            onNode(hasSetTextAction()).performTextInput("Other draft")
+            release.complete(Unit)
+            waitUntil(timeoutMillis = 5000) { !original.busy.value }
+            runOnIdle {
+                assertEquals(listOf(first.scope), deliveries.toList())
+                assertEquals("Other draft", draft.text.value)
+                selected.value = first
+            }
+            runOnIdle {
+                assertTrue(draft === original)
+                assertEquals("", draft.text.value)
+                assertEquals(null, draft.failure.value)
+            }
+        }
 
     @OptIn(ExperimentalTestApi::class)
     @org.junit.Test(timeout = 30000)

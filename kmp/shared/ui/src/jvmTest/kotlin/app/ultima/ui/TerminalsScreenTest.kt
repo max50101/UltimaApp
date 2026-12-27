@@ -360,6 +360,51 @@ class TerminalsScreenTest {
         }
 
     @org.junit.Test(timeout = 30000)
+    fun tabSwitcherOpensTheExactChatAndClosingTabsLeavesSessionsRunning() =
+        runDesktopComposeUiTest(width = 1120, height = 750) {
+            val a = ProjectRow("a", "AiMusic", "main")
+            val b = ProjectRow("b", "Ultima", "main")
+            val chats = mapOf((null as String? to b.id) to ProjectPage(listOf(ProjectRow("two", "Queue delivery", ""))))
+            var state by mutableStateOf(TerminalsState(projectsOpen = true, projects = mapOf(null to ProjectPage(listOf(a, b))),
+                nativeChat = NativeChatTarget(null, a.id, "C:first", "one"), chats = chats,
+                projectActivity = listOf(ProjectChatActivity(b.id, "two", ChatPhase.WORKING, null),
+                    ProjectChatActivity(b.id, "three", ChatPhase.APPROVAL, null))))
+            val events = mutableListOf<TerminalsIntent>()
+            setContent {
+                CompositionLocalProvider(LocalCodex provides { _, target, _ -> Text("Chat " + target.thread) }) {
+                    WorkspaceTheme {
+                        ProjectsWorkspace(state) { event ->
+                            events.add(event)
+                            if (event == TerminalsIntent.CloseChat) state = state.copy(nativeChat = null)
+                            if (event is TerminalsIntent.Project && event.request.op == ProjectOp.CODEX) {
+                                state = state.copy(nativeChat = NativeChatTarget(null, event.request.id, "C:new", event.request.argument))
+                            }
+                        }
+                    }
+                }
+            }
+            onNodeWithText("Search").performClick()
+            onNode(hasSetTextAction()).performTextInput("delivery")
+            onNodeWithText("Queue delivery").performClick()
+            onNodeWithText("Chat two").assertIsDisplayed()
+            onNodeWithText("AiMusic").performClick()
+            onNodeWithText("Chat one").assertIsDisplayed()
+            onNodeWithContentDescription("Close tab AiMusic").performClick()
+            onNodeWithText("Chat two").assertIsDisplayed()
+            onNodeWithText("Overview").performClick()
+            onNodeWithText("Needs attention").performClick()
+            onNodeWithText("Review").assertIsDisplayed()
+            onNodeWithText("Open chat").assertDoesNotExist()
+            onNodeWithText("Review").performClick()
+            onNodeWithText("Chat three").assertIsDisplayed()
+            onNodeWithContentDescription("Close tab Ultima").performClick()
+            onNodeWithText("All chats").assertIsDisplayed()
+            assertEquals(listOf("two", "one", "two", "three"),
+                events.filterIsInstance<TerminalsIntent.Project>().map { it.request.argument })
+            assertEquals(2, events.count { it == TerminalsIntent.CloseChat })
+        }
+
+    @org.junit.Test(timeout = 30000)
     fun nativeProjectWorkspaceShowsLiveBadgesAndKeepsActionsAboveScrollingContent() =
         runDesktopComposeUiTest(width = 1360, height = 825) {
             val events = mutableListOf<TerminalsIntent>()
@@ -506,9 +551,15 @@ class TerminalsScreenTest {
             onNodeWithContentDescription("Choose computer").performClick()
             onNodeWithText("Old", substring = true).assertDoesNotExist()
             onNodeWithText("PC · Unavailable").performClick()
-            onNodeWithText("Settings → Privacy", substring = true).assertIsDisplayed()
+            onNodeWithText("Waiting for project access", substring = true).assertIsDisplayed()
+            onNodeWithText("Settings → Privacy", substring = true).assertDoesNotExist()
             onNodeWithText("Remote start password").assertDoesNotExist()
             assertTrue(events.isEmpty())
+            onNodeWithText("Check connection").performClick()
+            val retry = assertIs<TerminalsIntent.Project>(events.single())
+            assertEquals("pc", retry.device)
+            assertEquals(ProjectRequest(ProjectOp.LIST), retry.request)
+            assertTrue(retry.password.isEmpty())
         }
 
     @org.junit.Test(timeout = 30000)

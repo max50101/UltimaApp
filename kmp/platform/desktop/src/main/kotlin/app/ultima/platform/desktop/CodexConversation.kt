@@ -99,7 +99,8 @@ internal class CodexConversation(val projectId: String, thread: String?, val out
         current.value = current.value.copy(queued = waiting.map { it.row })
     }
 
-    suspend fun enqueue(turnId: String, text: String, images: List<String>, allowed: suspend () -> Boolean) {
+    suspend fun enqueue(turnId: String, text: String, images: List<String>,
+        queuedAllowed: (suspend () -> Boolean)? = null, allowed: suspend () -> Boolean) {
         val urls = validateInput(text, images)
         act {
             if (current.value.activeTurn != turnId) throw SyncFailure("The active turn changed.")
@@ -107,7 +108,7 @@ internal class CodexConversation(val projectId: String, thread: String?, val out
             if (!allowed()) throw SyncFailure("Access changed.")
             val preview = text.trim().lineSequence().first().take(100).dropLastWhile { it.isHighSurrogate() }
             val row = QueuedMessage(java.util.UUID.randomUUID().toString(), preview, urls.size)
-            waiting.addLast(Pending(row, text, urls, allowed))
+            waiting.addLast(Pending(row, text, urls, queuedAllowed ?: allowed))
             refreshQueue()
         }
     }

@@ -3,6 +3,22 @@ import CryptoKit
 import XCTest
 
 final class TerminalTests: XCTestCase {
+    func testProjectOverviewRetainsChatsOnlyOnTransientFailures() throws {
+        let row = "\(UUID().wireID) \(UUID().wireID) OPEN -"
+        var feed = ProjectPulseFeed()
+        try feed.receive(row)
+        feed.failed(denied: false)
+        XCTAssertEqual(feed.rows.count, 1)
+        XCTAssertNotNil(feed.notice)
+        try feed.receive("")
+        XCTAssertTrue(feed.rows.isEmpty)
+        XCTAssertNil(feed.notice)
+        try feed.receive(row)
+        feed.failed(denied: true)
+        XCTAssertTrue(feed.rows.isEmpty)
+        XCTAssertNotNil(feed.notice)
+    }
+
     func testProjectOverviewGroupsAndRejectsBadActivity() throws {
         let project = UUID().wireID, thread = UUID().wireID, reply = UUID().wireID
         let first = "\(project) \(thread) FAILED -"

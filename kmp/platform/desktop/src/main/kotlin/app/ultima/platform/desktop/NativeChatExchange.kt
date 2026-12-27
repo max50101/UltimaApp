@@ -67,7 +67,8 @@ internal class NativeChatExchange(private val chat: CodexConversation) {
         return "$token\t$size\t0\t" + chat.key + "\tImage.$ext"
     }
 
-    suspend fun request(projects: DesktopProjects, grant: String, query: String, viewer: String, allowed: suspend () -> Boolean): String {
+    suspend fun request(projects: DesktopProjects, grant: String, query: String, viewer: String,
+        queuedAllowed: (suspend () -> Boolean)? = null, allowed: suspend () -> Boolean): String {
         if (!allowed()) throw SyncFailure("Access changed.")
         return gate.withLock {
             if (!allowed()) throw SyncFailure("Access changed.")
@@ -151,7 +152,7 @@ internal class NativeChatExchange(private val chat: CodexConversation) {
                             chat.send(field("text"), model, action["effort"]?.jsonPrimitive?.content, images(), access)
                         }
                         "steer" -> chat.steer(field("turn"), field("text"), images())
-                        "queue" -> chat.enqueue(field("turn"), field("text"), images(), allowed)
+                        "queue" -> chat.enqueue(field("turn"), field("text"), images(), queuedAllowed, allowed)
                         "unqueue" -> chat.unqueue(field("id"))
                         "interrupt" -> chat.interrupt(field("turn"))
                         "decide" -> chat.decide(field("token"), CodexDecision.valueOf(field("decision")))

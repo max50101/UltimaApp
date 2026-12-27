@@ -38,6 +38,25 @@ enum CodexPublishing {
     }
 }
 
+struct ProjectPulseFeed {
+    private(set) var rows: [ProjectPulse] = []
+    private(set) var notice: String?
+
+    mutating func receive(_ data: String) throws {
+        rows = try ProjectPulse.decode(data)
+        notice = nil
+    }
+
+    mutating func failed(denied: Bool) {
+        if denied {
+            rows = []
+            notice = "Refresh Projects to verify access to chats."
+        } else {
+            notice = rows.isEmpty ? "Couldn’t update chats. Retrying…" : "Showing the last known chats. Retrying…"
+        }
+    }
+}
+
 struct ProjectPulse: Identifiable, Equatable {
     enum Phase: String { case APPROVAL, INPUT, WORKING, FAILED, OPEN }
     let project: String
@@ -594,7 +613,9 @@ struct StartExchange {
         let plain = try reader.open(bytes, counter: 0, aad: Data("start-result".utf8))
         guard let value = String(data: plain, encoding: .utf8) else { throw StartError.invalid }
         if let fileRequest {
-            if fileRequest.hasSuffix(" activity") && value == "denied" { throw StartError.denied }
+            if value == "denied" && (fileRequest.hasSuffix(" activity") || fileRequest.hasSuffix(" overview")) {
+                throw StartError.denied
+            }
             guard value.hasPrefix("ok/") else { throw StartError.unavailable }
             return [String(value.dropFirst(3))]
         }

@@ -73,7 +73,9 @@ struct LiveTerminals: View {
     @State private var starter: TerminalStartGrant?
     @State private var showStart = false
     @State private var selectedProject: ProjectItem?
-    @State private var pulses: [ProjectPulse] = []
+    @State private var pulseFeed = ProjectPulseFeed()
+    @State private var catalogRevision = UUID()
+    @State private var retriedDirectory = false
     @State private var projectPage: ProjectResults = .init()
     @State private var chatPage: ProjectResults = .init()
     @State private var gitReports: [String: ProjectGitReport] = [:]
@@ -191,7 +193,7 @@ struct LiveTerminals: View {
                 } else if let sources, selected == nil {
                     if projects, let computer {
                         ProjectsPanel(host: computer, selected: $selectedProject, grant: starter,
-                                      projects: projectPage, pulses: pulses, chats: chatPage,
+                                      projects: projectPage, pulses: pulseFeed.rows, pulseNotice: pulseFeed.notice, chats: chatPage,
                                       gitReports: gitReports, sources: sources,
                                       busy: startTask != nil, message: startMessage) { query, secret in
                             guard let starter else { return }
@@ -211,6 +213,18 @@ struct LiveTerminals: View {
                             restart()
                         } done: {
                             workspace.projectHost = nil
+                        }
+                        .task(id: starter?.id) {
+                            // A directory can arrive before the host advertises remote starts.
+                            // Reopen the read-only directory once, without retrying an action.
+                            guard starter == nil, !retriedDirectory else { return }
+                            let generation = attempt
+                            do { try await Task.sleep(for: .seconds(5)) } catch { return }
+                            guard !Task.isCancelled, generation == attempt, phase == .active, !disconnected,
+                                  !workspace.route.offline, starter == nil, selected == nil, startTask == nil,
+                                  nativeChat == nil, gallery == nil, operation == nil, !retriedDirectory else { return }
+                            retriedDirectory = true
+                            restart()
                         }
                     } else {
                         directory(sources).disabled(startTask != nil)
@@ -284,7 +298,7 @@ struct LiveTerminals: View {
                 }
             }
             .onChange(of: inputEpoch) { if gallery?.id.hasPrefix("S:") == true { gallery = nil } }
-            .task(id: ResultPoll(session: starter?.id.wireID, epoch: attempt,
+            .task(id: ResultPoll(session: starter?.id.wireID, epoch: catalogRevision,
                                  paused: !projects || !projectPage.loaded || nativeChat != nil || gallery != nil ||
                                     phase != .active || selected != nil)) {
                 guard projects, projectPage.loaded, let stream, starter != nil, nativeChat == nil,
@@ -294,17 +308,20 @@ struct LiveTerminals: View {
                     do {
                         let data = try await stream.results(scope, "overview")
                         try Task.checkCancellation()
-                        pulses = try ProjectPulse.decode(data)
+                        try pulseFeed.receive(data)
+                    } catch StartError.denied {
+                        guard !Task.isCancelled else { return }
+                        pulseFeed.failed(denied: true)
+                        return
                     } catch {
                         guard !Task.isCancelled else { return }
-                        pulses = []
-                        do { try await Task.sleep(for: .seconds(10)) } catch { return }
+                        pulseFeed.failed(denied: false)
                     }
                     do { try await Task.sleep(for: .seconds(4)) } catch { return }
                 }
             }
             .onChange(of: starter?.id) {
-                pulses = []
+                pulseFeed = ProjectPulseFeed()
                 nativeChat = nil
                 if gallery?.id.hasPrefix("P:") == true { gallery = nil }
             }
@@ -647,6 +664,8 @@ struct LiveTerminals: View {
                         try chatPage.apply(result, query)
                     } else if let computer {
                         try projectPage.apply(result, query)
+                        retriedDirectory = false
+                        catalogRevision = UUID()
                         workspace.projectNames[computer.id] = projectPage.rows
                     }
                     return

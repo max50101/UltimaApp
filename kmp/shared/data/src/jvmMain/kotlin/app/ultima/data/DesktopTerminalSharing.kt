@@ -292,9 +292,16 @@ class DesktopTerminalSharing(
             } catch (e: CancellationException) { throw e } catch (_: Exception) { "unavailable" }
         }
         if (scope.startsWith("C:") && ProjectRequest.uuid.matches(id)) {
-            suspend fun granted() = gate.withLock {
+            suspend fun granted(queued: HistoryGrant? = null) = gate.withLock {
                 if (streamIdentity !== identity || !identity.active() || viewer !in identity.peers ||
                     devices.none { it.id == viewer && !it.revoked }) null
+                // Reopening rotates the RPC token. Only work already accepted by this live chat
+                // can follow a replacement, and only until the original permission expires.
+                else if (queued != null) queued.takeIf {
+                    it.active() && chatGrants[viewer]?.values?.any { grant ->
+                        grant.project == queued.project && grant.active()
+                    } == true
+                }
                 else chatGrants[viewer]?.get(id)?.takeIf { it.active() }
             }
             val access = granted() ?: return "denied"
@@ -312,7 +319,8 @@ class DesktopTerminalSharing(
                     } finally { resultGate.unlock() }
                 } else query
                 if (granted() !== access) return "denied"
-                val value = host.codex(access.project, id, payload, viewer) { granted() === access }
+                val value = host.codex(access.project, id, payload, viewer,
+                    queuedAllowed = { granted(access) === access }) { granted() === access }
                 if (granted() === access) "ok/$value" else "denied"
             } catch (e: CancellationException) { throw e } catch (_: Exception) { "unavailable" }
         }

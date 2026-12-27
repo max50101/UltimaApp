@@ -653,6 +653,42 @@ class TerminalSharingTest {
         delay(5_200)
     }
 
+    private suspend fun checkProjectOverview(
+        viewer: DesktopTerminalSharing, device: String, project: ProjectRow, sessionId: String, hiddenId: String, viewerLine: Line,
+    ) {
+        delay(5_200)
+        val sessions = viewer.projects(device, "", ProjectRequest(ProjectOp.SESSIONS, project.id))
+        assertEquals(listOf(sessionId), sessions.rows.map { it.id })
+        // No local pause here. The relay will refuse the first offer as busy.
+        val previousOffers = viewerLine.offers.size
+        val overview = viewer.projects(device, "", ProjectRequest(ProjectOp.OVERVIEW, project.id))
+        assertEquals(previousOffers + 2, viewerLine.offers.size)
+        assertEquals(ProjectRow(project.id, "main", "- Clean"), overview.rows.first())
+        assertEquals(ProjectRow(sessionId, "Codex", "new"), overview.rows[1])
+        assertEquals(ProjectRow(ProjectRequest.ROOT, "CHATS", "available"), overview.rows[2])
+        assertTrue(overview.rows.none { it.id == hiddenId })
+        assertTrue(overview.more && overview.rows.size == 6)
+    }
+
+    private suspend fun checkFolderAccess(
+        sender: DesktopTerminalSharing, viewer: DesktopTerminalSharing, device: String, peer: String,
+    ) {
+        val folder = SharedFolder(UUID.randomUUID().toString(), "/private/Screenshots", "Screenshots", "1", peer)
+        val roots = "F:${ProjectRequest.ROOT}"
+        val target = "F:${folder.id}"
+        until("verified peer") { peer in sender.status.value.filePeers }
+        assertEquals("", viewer.results(device, roots, "list"))
+        assertFailsWith<SyncFailure> { viewer.results(device, target, "list") }
+        sender.shareFolder(folder)
+        val granted = viewer.results(device, roots, "list")
+        assertContains(granted, "Screenshots")
+        assertFalse(granted.contains("/private"))
+        assertEquals("private folder data", viewer.results(device, target, "list"))
+        sender.stopFolder(folder.id)
+        assertFailsWith<SyncFailure> { viewer.results(device, target, "list") }
+        assertTrue(viewer.status.value.starters.isEmpty())
+    }
+
     private suspend fun checkChatUpload(
         sender: DesktopTerminalSharing, viewer: DesktopTerminalSharing, source: String, laptop: String,
         sessionId: String, projectId: String, chunk: String,
@@ -675,6 +711,10 @@ class TerminalSharingTest {
         assertFailsWith<SyncFailure> { viewer.results(source, "C:$sessionId", attachment) }
         assertEquals("next", viewer.results(source, "C:" + chat.id, attachment))
         assertFailsWith<SyncFailure> { sender.results(laptop, "chat-fragment", projectId) }
+        delay(5_200)
+        val renewed = viewer.projects(source, "", ProjectRequest(ProjectOp.CODEX, projectId, sessionId)).rows.single()
+        assertTrue(assertFailsWith<SyncFailure> { viewer.results(source, "C:" + chat.id, "state v1") }.accessDenied)
+        assertEquals("same", viewer.results(source, "C:" + renewed.id, "state v1"))
         delay(5_200)
     }
 
@@ -753,6 +793,7 @@ class TerminalSharingTest {
                             repeat(3) { put(UUID.randomUUID().toString(), UUID.randomUUID().toString()) }
                         }
                         val chunk = "A".repeat(262144)
+                        val queuedCheck = kotlinx.coroutines.CompletableDeferred<suspend () -> Boolean>()
                         val host = object : TerminalHost by base {
                             override suspend fun close(id: String) {
                                 check(id == sessionId)
@@ -798,9 +839,13 @@ class TerminalSharingTest {
                                 }
                             }
                             override fun projectActivity() = listOf(activity, activity.copy(project = hiddenId))
-                            override suspend fun codex(thread: String, grant: String, query: String, viewer: String, allowed: suspend () -> Boolean): String {
+                            override suspend fun codex(thread: String, grant: String, query: String, viewer: String,
+                                queuedAllowed: (suspend () -> Boolean)?, allowed: suspend () -> Boolean): String {
                                 check(thread == sessionId && viewer == laptop.deviceId && allowed())
-                                if (query == "state v1") return "same"
+                                if (query == "state v1") {
+                                    queuedCheck.complete(checkNotNull(queuedAllowed))
+                                    return "same"
+                                }
                                 check(query == "part $projectId 0 " + chunk.take(240_000))
                                 return "next"
                             }
@@ -849,20 +894,7 @@ class TerminalSharingTest {
                             until("online") { listOf(sender, viewer).all { it.status.value.relay == RelayState.ONLINE } }
                             assertTrue(viewer.status.value.starters.isEmpty())
                             assertFailsWith<SyncFailure> { viewer.startRemote(source.deviceId, "") }
-                            val folder = SharedFolder(UUID.randomUUID().toString(), "/private/Screenshots", "Screenshots", "1", laptop.deviceId)
-                            val roots = "F:${ProjectRequest.ROOT}"
-                            val target = "F:${folder.id}"
-                            until("verified peer") { laptop.deviceId in sender.status.value.filePeers }
-                            assertEquals("", viewer.results(source.deviceId, roots, "list"))
-                            assertFailsWith<SyncFailure> { viewer.results(source.deviceId, target, "list") }
-                            sender.shareFolder(folder)
-                            val granted = viewer.results(source.deviceId, roots, "list")
-                            assertContains(granted, "Screenshots")
-                            assertFalse(granted.contains("/private"))
-                            assertEquals("private folder data", viewer.results(source.deviceId, target, "list"))
-                            sender.stopFolder(folder.id)
-                            assertFailsWith<SyncFailure> { viewer.results(source.deviceId, target, "list") }
-                            assertTrue(viewer.status.value.starters.isEmpty())
+                            checkFolderAccess(sender, viewer, source.deviceId, laptop.deviceId)
                             val policy = TerminalPreferences(shareNew = true, typeNew = true, startNew = true, startPassword = true)
                             val secret = "local test phrase"
                             sender.configureStarts(policy, secret, reenable = true)
@@ -910,6 +942,7 @@ class TerminalSharingTest {
                             assertEquals(1, launches.get())
                             delay(5_200)
                             checkChatUpload(sender, viewer, source.deviceId, laptop.deviceId, sessionId, project.id, chunk)
+                            assertTrue(queuedCheck.await().invoke())
                             checkComputerCommands(viewer, source.deviceId, secret, requests)
                             val opened = viewer.startProject(source.deviceId, "", ProjectRequest(ProjectOp.SHELL, project.id))
                             assertEquals(sessionId, opened.id)
@@ -918,18 +951,7 @@ class TerminalSharingTest {
                             assertFailsWith<SyncFailure> { viewer.results(source.deviceId, "S:$sessionId", "list") }
                             assertFailsWith<SyncFailure> { viewer.results(source.deviceId, "S:$sessionId", "activity") }
                             checkProjectGallery(sender, viewer, base, source.deviceId, opened, hiddenId, chunk, projectId)
-                            delay(5_200)
-                            val sessions = viewer.projects(source.deviceId, "", ProjectRequest(ProjectOp.SESSIONS, project.id))
-                            assertEquals(listOf(sessionId), sessions.rows.map { it.id })
-                            // No local pause here. The relay will refuse the first offer as busy.
-                            val previousOffers = viewerLine.offers.size
-                            val overview = viewer.projects(source.deviceId, "", ProjectRequest(ProjectOp.OVERVIEW, project.id))
-                            assertEquals(previousOffers + 2, viewerLine.offers.size)
-                            assertEquals(ProjectRow(project.id, "main", "- Clean"), overview.rows.first())
-                            assertEquals(ProjectRow(sessionId, "Codex", "new"), overview.rows[1])
-                            assertEquals(ProjectRow(ProjectRequest.ROOT, "CHATS", "available"), overview.rows[2])
-                            assertTrue(overview.rows.none { it.id == hiddenId })
-                            assertTrue(overview.more && overview.rows.size == 6)
+                            checkProjectOverview(viewer, source.deviceId, project, sessionId, hiddenId, viewerLine)
                             delay(5_200)
                             val grant = viewer.projects(source.deviceId, "", ProjectRequest(ProjectOp.RESULTS, project.id)).rows.single()
                             assertFailsWith<SyncFailure> { viewer.results(source.deviceId, "P:${project.id}", "list") }
@@ -958,6 +980,7 @@ class TerminalSharingTest {
                             } finally { reattached.cancelAndJoin() }
                             checkSharedShellHistory(sender, viewer, base, source.deviceId, laptop.deviceId, tabs, policy)
                             until("password offer withdrawn") { viewer.status.value.starters.isEmpty() }
+                            assertFalse(queuedCheck.await().invoke())
                             sender.configureStarts(policy, reenable = true)
                             until("password requested again") { viewer.status.value.starters.singleOrNull()?.needsPassword == true }
                             assertFailsWith<SyncFailure> { viewer.results(source.deviceId, "P:${grant.id}", "list") }

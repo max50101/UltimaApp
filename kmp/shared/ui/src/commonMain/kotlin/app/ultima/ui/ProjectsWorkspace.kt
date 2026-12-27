@@ -69,137 +69,160 @@ internal fun ProjectsWorkspace(state: TerminalsState, send: (TerminalsIntent) ->
     }
     fun switch(id: String?) {
         device = id
+        overview = false
         selected = null
         if (id == null || state.sharing.starters.any { it.deviceId == id && !it.needsPassword })
             send(TerminalsIntent.Project(id, ProjectRequest(ProjectOp.LIST)))
     }
     val chat = state.nativeChat
     val native = LocalCodex.current
-    if (chat != null && native != null) {
-        native(state, chat, send)
-        return
-    }
-    // A selected remote can return after the catalog was opened. Only replay a read,
-    // once per outage. A password submission already loads the catalog itself.
-    var reloadOnReturn by remember(device) { mutableStateOf(false) }
-    LaunchedEffect(device, offline, locked, state.busy) {
-        when {
-            // An in-flight project request already owns its connection recovery.
-            offline && !state.busy -> reloadOnReturn = true
-            locked -> reloadOnReturn = false
-            reloadOnReturn && !state.busy -> {
-                reloadOnReturn = false
-                catalog()
-            }
+    LaunchedEffect(chat?.project, chat?.thread) {
+        if (chat != null) {
+            selected = chat.project
+            overview = false
+            previewResults = false
         }
     }
-    if (adding && ready) {
-        AddProjectDialog(name, device == null, { adding = false }) { op, folder ->
-            adding = false
-            selected = null
-            search = ""
-            catalog(op, folder)
+    fun navigate(project: String?, thread: String?) {
+        if (project != null && thread != null && ready) {
+            send(TerminalsIntent.Project(device, ProjectRequest(ProjectOp.CODEX, project, thread)))
+            return
         }
+        overview = project == null
+        selected = project
+        previewResults = false
+        if (chat != null) send(TerminalsIntent.CloseChat)
     }
-    BoxWithConstraints(Modifier.fillMaxSize().background(paper)) {
-        val scale = LocalDensity.current.fontScale.coerceAtLeast(1f)
-        val split = maxWidth >= 740.dp * scale
-        val rows = page?.rows.orEmpty()
-        val project = if (overview) null else rows.find { it.id == selected } ?: rows.firstOrNull().takeIf { split && device == null }
-        val library = split || (project == null && !overview) || !ready
-        fun request(op: ProjectOp, arg: String) {
-            if (project != null && ready && !state.busy)
-                send(TerminalsIntent.Project(device, ProjectRequest(op, project.id, arg)))
+    ProjectNavigation(state, device, selected, overview, ready, ::navigate) {
+        if (chat != null && native != null) {
+            native(state, chat, send)
+            return@ProjectNavigation
         }
-        // A failed request never retries itself. Wait for the catalog request to finish first.
-        var attempted by remember(device, project?.id, ready) { mutableStateOf(false) }
-        LaunchedEffect(device, project?.id, ready, state.busy) {
-            if (project != null && !previewResults && ready && !state.busy && !attempted) {
-                attempted = true
-                val id = device to project.id
-                if (id !in state.gitReports && id !in state.chats && id !in state.projectSessions)
-                    request(ProjectOp.OVERVIEW, "")
-            }
-        }
-        Column(Modifier.fillMaxSize().onPreviewKeyEvent {
-            if (it.type != KeyEventType.KeyDown || adding) false
-            else if (library && it.key == Key.F && (it.isCtrlPressed || it.isMetaPressed)) {
-                searchFocus.requestFocus()
-                true
-            } else if (it.key != Key.Escape) false
-            else {
-                if (overview) overview = false
-                else if (!split && !library) selected = null
-                else if (search.isNotEmpty()) search = ""
-                else close()
-                true
-            }
-        }.focusRequester(focus).focusable()) {
-            LaunchedEffect(Unit) { focus.requestFocus() }
-            if (state.busy) LinearProgressIndicator(Modifier.fillMaxWidth().height(3.dp))
-            state.error?.let {
-                Text(it, Modifier.fillMaxWidth().background(colors.error.copy(alpha = .09f))
-                    .padding(12.dp).semantics { liveRegion = LiveRegionMode.Polite }, color = colors.error)
-            }
-            Row(Modifier.weight(1f)) {
-                if (library) {
-                    ProjectLibrary(state, device, page, project?.id, search, { search = it }, ::switch,
-                        searchFocus = searchFocus, recent = recent, showOverview = { previewResults = false; overview = true },
-                        pin = { id, pinned ->
-                            // The focused row may leave the viewport when it moves between groups.
-                            focus.requestFocus()
-                            send(TerminalsIntent.PinProject(device, id, pinned))
-                        },
-                        choose = { id ->
-                            overview = false
-                            previewResults = false
-                            // A chat in the previous snapshot may have yielded its slot to another project.
-                            val cached = state.chats[device to id]
-                            if (native != null && id != project?.id && ready && !state.busy &&
-                                cached?.rows?.any { it.detail.isEmpty() } == true)
-                                send(TerminalsIntent.Project(device, ProjectRequest(ProjectOp.CHATS, id)))
-                            recent = listOf(id) + (recent - id)
-                            selected = id
-                        }, add = { adding = true }, load = { catalog(argument = it) },
-                        unlock = { catalog(password = it) }, switchToTerminals = ::close, close = if (split) null else ::close,
-                        modifier = if (split) Modifier.width(286.dp * scale) else Modifier.fillMaxWidth())
+        // A selected remote can return after the catalog was opened. Only replay a read,
+        // once per outage. A password submission already loads the catalog itself.
+        var reloadOnReturn by remember(device) { mutableStateOf(false) }
+        LaunchedEffect(device, offline, locked, state.busy) {
+            when {
+                // An in-flight project request already owns its connection recovery.
+                offline && !state.busy -> reloadOnReturn = true
+                locked -> reloadOnReturn = false
+                reloadOnReturn && !state.busy -> {
+                    reloadOnReturn = false
+                    catalog()
                 }
-                if (split) VerticalDivider(color = colors.outlineVariant)
-                if (split || !library) Column(Modifier.weight(1f).fillMaxHeight()) {
-                    if (!split) TextButton({ selected = null; overview = false }) { Text("‹ Projects") }
-                    if (overview && ready) ProjectOverviewPanel(state, device, name, rows, {
-                        selected = it
-                        overview = false
-                    }, { intent ->
-                        if (intent is TerminalsIntent.Project && intent.request.op == ProjectOp.RESULTS) {
-                            selected = intent.request.id
-                            previewResults = true
+            }
+        }
+        if (adding && ready) {
+            AddProjectDialog(name, device == null, { adding = false }) { op, folder ->
+                adding = false
+                selected = null
+                search = ""
+                catalog(op, folder)
+            }
+        }
+        BoxWithConstraints(Modifier.fillMaxSize().background(paper)) {
+            val scale = LocalDensity.current.fontScale.coerceAtLeast(1f)
+            val split = maxWidth >= 740.dp * scale
+            val rows = page?.rows.orEmpty()
+            val project = if (overview) null else rows.find { it.id == selected } ?: rows.firstOrNull().takeIf { split && device == null }
+            val library = split || (project == null && !overview) || !ready
+            fun request(op: ProjectOp, arg: String) {
+                if (project != null && ready && !state.busy)
+                    send(TerminalsIntent.Project(device, ProjectRequest(op, project.id, arg)))
+            }
+            // A failed request never retries itself. Wait for the catalog request to finish first.
+            var attempted by remember(device, project?.id, ready) { mutableStateOf(false) }
+            LaunchedEffect(device, project?.id, ready, state.busy) {
+                if (project != null && !previewResults && ready && !state.busy && !attempted) {
+                    attempted = true
+                    val id = device to project.id
+                    if (id !in state.gitReports && id !in state.chats && id !in state.projectSessions)
+                        request(ProjectOp.OVERVIEW, "")
+                }
+            }
+            Column(Modifier.fillMaxSize().onPreviewKeyEvent {
+                if (it.type != KeyEventType.KeyDown || adding) false
+                else if (library && it.key == Key.F && (it.isCtrlPressed || it.isMetaPressed)) {
+                    searchFocus.requestFocus()
+                    true
+                } else if (it.key != Key.Escape) false
+                else {
+                    if (overview) overview = false
+                    else if (!split && !library) selected = null
+                    else if (search.isNotEmpty()) search = ""
+                    else close()
+                    true
+                }
+            }.focusRequester(focus).focusable()) {
+                LaunchedEffect(Unit) { focus.requestFocus() }
+                if (state.busy) LinearProgressIndicator(Modifier.fillMaxWidth().height(3.dp))
+                state.error?.let {
+                    Text(it, Modifier.fillMaxWidth().background(colors.error.copy(alpha = .09f))
+                        .padding(12.dp).semantics { liveRegion = LiveRegionMode.Polite }, color = colors.error)
+                }
+                Row(Modifier.weight(1f)) {
+                    if (library) {
+                        ProjectLibrary(state, device, page, project?.id, search, { search = it }, ::switch,
+                            searchFocus = searchFocus, recent = recent,
+                            pin = { id, pinned ->
+                                // The focused row may leave the viewport when it moves between groups.
+                                focus.requestFocus()
+                                send(TerminalsIntent.PinProject(device, id, pinned))
+                            },
+                            choose = { id ->
+                                overview = false
+                                previewResults = false
+                                // A chat in the previous snapshot may have yielded its slot to another project.
+                                val cached = state.chats[device to id]
+                                if (native != null && id != project?.id && ready && !state.busy &&
+                                    cached?.rows?.any { it.detail.isEmpty() } == true)
+                                    send(TerminalsIntent.Project(device, ProjectRequest(ProjectOp.CHATS, id)))
+                                recent = listOf(id) + (recent - id)
+                                selected = id
+                            }, add = { adding = true }, load = {
+                                reloadOnReturn = false
+                                catalog(argument = it)
+                            },
+                            unlock = { catalog(password = it) }, switchToTerminals = ::close, close = if (split) null else ::close,
+                            modifier = if (split) Modifier.width(286.dp * scale) else Modifier.fillMaxWidth())
+                    }
+                    if (split) VerticalDivider(color = colors.outlineVariant)
+                    if (split || !library) Column(Modifier.weight(1f).fillMaxHeight()) {
+                        if (!split) TextButton({ selected = null; overview = false }) { Text("‹ Projects") }
+                        if (overview && ready) ProjectOverviewPanel(state, device, name, rows, {
+                            selected = it
                             overview = false
-                        }
-                        send(intent)
-                    })
-                    else if (locked || project == null) {
-                        Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(28.dp),
-                            horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.Center) {
-                            FolderMark(Modifier.size(76.dp))
-                            Spacer(Modifier.height(16.dp))
-                            Text(when {
-                                locked -> "Password required"
-                                offline -> "Projects unavailable"
-                                state.busy -> "Loading projects…"
-                                rows.isNotEmpty() -> "Choose a folder on $name"
-                                else -> "No projects yet"
-                            }, style = type.headlineSmall)
-                            if (rows.isEmpty() && ready && !state.busy) {
-                                Text("Create a project or import an existing folder on $name.",
-                                    Modifier.padding(vertical = 12.dp), style = type.bodyLarge, color = colors.onSurfaceVariant)
-                                AppButton({ adding = true }) { Text("Add project") }
+                        }, { intent ->
+                            if (intent is TerminalsIntent.Project && intent.request.op == ProjectOp.RESULTS) {
+                                selected = intent.request.id
+                                previewResults = true
+                                overview = false
                             }
-                        }
-                    } else key(device, project.id) {
-                        ProjectDetail(state, device, project, name, !state.busy && ready, ::request, send, previewResults) { session ->
-                            send(device?.let { TerminalsIntent.View(it, session.id) } ?: TerminalsIntent.Select(session.id))
-                            close()
+                            send(intent)
+                        })
+                        else if (locked || project == null) {
+                            Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(28.dp),
+                                horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.Center) {
+                                FolderMark(Modifier.size(76.dp))
+                                Spacer(Modifier.height(16.dp))
+                                Text(when {
+                                    locked -> "Password required"
+                                    offline -> "Waiting for computer…"
+                                    state.busy -> "Loading projects…"
+                                    rows.isNotEmpty() -> "Choose a folder on $name"
+                                    else -> "No projects yet"
+                                }, style = type.headlineSmall)
+                                if (rows.isEmpty() && ready && !state.busy) {
+                                    Text("Create a project or import an existing folder on $name.",
+                                        Modifier.padding(vertical = 12.dp), style = type.bodyLarge, color = colors.onSurfaceVariant)
+                                    AppButton({ adding = true }) { Text("Add project") }
+                                }
+                            }
+                        } else key(device, project.id) {
+                            ProjectDetail(state, device, project, name, !state.busy && ready, ::request, send, previewResults) { session ->
+                                send(device?.let { TerminalsIntent.View(it, session.id) } ?: TerminalsIntent.Select(session.id))
+                                close()
+                            }
                         }
                     }
                 }
@@ -212,7 +235,7 @@ internal fun ProjectsWorkspace(state: TerminalsState, send: (TerminalsIntent) ->
 private fun ProjectLibrary(
     state: TerminalsState, device: String?, page: ProjectPage?, current: String?, search: String,
     updateSearch: (String) -> Unit, switch: (String?) -> Unit, choose: (String) -> Unit,
-    searchFocus: FocusRequester, recent: List<String>, showOverview: () -> Unit, pin: (String, Boolean) -> Unit,
+    searchFocus: FocusRequester, recent: List<String>, pin: (String, Boolean) -> Unit,
     add: () -> Unit, load: (String) -> Unit, unlock: (String) -> Unit, switchToTerminals: () -> Unit, close: (() -> Unit)?, modifier: Modifier,
 ) {
     val target = state.sharing.starters.find { it.deviceId == device }
@@ -277,12 +300,6 @@ private fun ProjectLibrary(
                 }
             }
         }
-        if (LocalCodex.current != null) TextButton(showOverview, Modifier.fillMaxWidth(), enabled = enabled) {
-            ProjectMark(colors.primary)
-            Text("Overview", Modifier.padding(start = 10.dp).weight(1f))
-            if (state.projectSource == device && state.projectActivity.isNotEmpty())
-                Text(state.projectActivity.size.toString())
-        }
         ProjectSearch(search, updateSearch, searchFocus)
         LazyColumn(Modifier.fillMaxWidth().weight(1f), state = list, contentPadding = PaddingValues(bottom = 16.dp)) {
             item {
@@ -295,8 +312,11 @@ private fun ProjectLibrary(
                         ProjectSymbol(Symbol.REFRESH, colors.onSurfaceVariant)
                     }
                 }
-                if (offline) Text("Check the connection and enable “Let my devices start terminals on this computer” in Settings → Privacy on the other computer.",
-                    Modifier.padding(8.dp), style = type.bodyMedium, color = colors.onSurfaceVariant)
+                if (offline) {
+                    Text("Waiting for project access. The list will refresh when this computer responds.",
+                        Modifier.padding(8.dp), style = type.bodyMedium, color = colors.onSurfaceVariant)
+                    TextButton({ load("") }, enabled = !state.busy) { Text("Check connection") }
+                }
             }
             if (target?.needsPassword == true) {
                 item {
