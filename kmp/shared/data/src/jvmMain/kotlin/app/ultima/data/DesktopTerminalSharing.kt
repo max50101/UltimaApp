@@ -300,7 +300,7 @@ class DesktopTerminalSharing(
                     } finally { resultGate.unlock() }
                 } else query
                 if (granted() !== access) return "denied"
-                val value = host.codex(access.project, id, payload) { granted() === access }
+                val value = host.codex(access.project, id, payload, viewer) { granted() === access }
                 if (granted() === access) "ok/$value" else "denied"
             } catch (e: CancellationException) { throw e } catch (_: Exception) { "unavailable" }
         }
@@ -458,19 +458,45 @@ class DesktopTerminalSharing(
         return startRequest(deviceId, password, SessionEdit(token, null, computer = command))
     }
 
-    private suspend fun startRequest(deviceId: String, entered: String, edit: SessionEdit? = null): String {
+    private suspend fun startRequest(
+        deviceId: String, entered: String, edit: SessionEdit? = null, previousOffer: SecureStarts? = null,
+    ): String {
         val (channel, password) = gate.withLock {
             val target = starters.singleOrNull { it.deviceId == deviceId }
             val channel = starts
             if (channel == null || target == null) throw SyncFailure("This computer is no longer offering remote starts.")
+            if (previousOffer != null && !channel.samePair(previousOffer, deviceId))
+                throw SyncFailure("The connection changed. Confirm this computer again before continuing.")
             val value = if (target.password && entered.isEmpty()) passwords[deviceId]?.chars?.concatToString() else entered
             if (value == null || target.password != value.isNotEmpty()) throw SyncFailure("Check the remote start password.")
             channel to value
         }
-        val result = channel.request(deviceId, password, edit) {
-            change {
-                if (starts === channel) forgetPasswordsIf { id, _ -> id == deviceId }
+        val offeredAt = System.nanoTime()
+        val result = try {
+            channel.request(deviceId, password, edit) {
+                change {
+                    if (starts === channel) forgetPasswordsIf { id, _ -> id == deviceId }
+                }
             }
+        } catch (lost: SecureStarts.UnansweredProjectOffer) {
+            // No password or action has left the viewer. Only the initial offer may be retried.
+            if (previousOffer != null) throw SyncFailure(
+                if (lost.busy) "The computer is still busy. The project request was not sent."
+                else "The computer did not answer after reconnecting. The project request was not sent."
+            )
+            if (status.value.relay != RelayState.ONLINE) reconnectNow()
+            val elapsed = (System.nanoTime() - offeredAt) / 1_000_000L
+            delay(if (lost.busy) OFFER_INTERVAL_MILLIS else (OFFER_INTERVAL_MILLIS - elapsed).coerceAtLeast(0))
+            val ready = withTimeoutOrNull(15_000L) {
+                status.first { state ->
+                    !state.linked || state.relay == RelayState.UNSUPPORTED ||
+                        (state.relay == RelayState.ONLINE && state.starters.any { it.deviceId == deviceId })
+                }
+            }
+            if (ready?.relay != RelayState.ONLINE || !ready.linked)
+                throw SyncFailure("The computer is unavailable. The project request was not sent.")
+            // Re-read the live offer and password policy under the gate, including any revocation.
+            return startRequest(deviceId, entered, edit, previousOffer = channel)
         }
         if (entered.isNotEmpty()) change {
             val identity = streamIdentity
@@ -1149,8 +1175,10 @@ class DesktopTerminalSharing(
                     serve(stream, account)
                     attempt = 0
                 }
-            } catch (cancelled: CancellationException) {
-                throw cancelled
+            } catch (_: CancellationException) {
+                // A cancelled socket or request can leave the workspace alive. Retry only
+                // in that case. Logout, credential changes and shutdown cancel this job.
+                currentCoroutineContext().ensureActive()
             } catch (failure: TransportFailure) {
                 if (failure.status == 404) {
                     change {
@@ -1176,7 +1204,9 @@ class DesktopTerminalSharing(
     private suspend fun serve(stream: TerminalStream, account: LinkedAccount) {
         val wanted = TERMINAL_PROTOCOL_SECURE
         val self = account.deviceId
-        val hello = stream.incoming.receiveCatching().getOrNull()
+        val hello = withTimeoutOrNull(TERMINAL_TIMEOUT_SECONDS * 1000L) {
+            stream.incoming.receiveCatching().getOrNull()
+        }
         if (hello is Failure && hello.code == "unsupported_protocol" || hello is Hello && hello.protocol != wanted)
             throw TransportFailure(404, "terminals_unsupported")
         if (hello !is Hello) throw java.io.IOException("Terminal stream refused")
@@ -1342,7 +1372,7 @@ class DesktopTerminalSharing(
                         continue
                     }
                     if (wire is Failure && wire.code in setOf("start_busy", "start_unavailable"))
-                        startChannel.interrupted()
+                        startChannel.interrupted(busy = wire.code == "start_busy")
                     if (wire is Input) {
                         val size = secure.incomingResize(wire)
                         if (size != null) {
@@ -1695,6 +1725,8 @@ class DesktopTerminalSharing(
     }
 
     private companion object {
+        // The relay requires five seconds between start offers, even across a reconnect.
+        const val OFFER_INTERVAL_MILLIS = 5_200L
         const val OUTBOUND_FRAMES = 256
         /** About a second of video; more than that is dropped rather than sent late. */
         const val BINARY_FRAMES = 30

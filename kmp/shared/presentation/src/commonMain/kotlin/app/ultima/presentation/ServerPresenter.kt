@@ -37,6 +37,7 @@ class ServerPresenter(
         )
     val state = mutable.asStateFlow()
     private val gate = Mutex()
+    private val presencePoll = Mutex()
     private var observedVersion = -1L
     private var pendingPair: ServerIntent.Pair? = null
     private var linkExpiresAt = 0L
@@ -468,20 +469,23 @@ class ServerPresenter(
         if (intent is ServerIntent.ManageHost) return localHost(intent.action)
         if (intent == ServerIntent.PollServer || intent == ServerIntent.PollDevices) {
             if (intent == ServerIntent.PollServer) localHost(HostAction.STATUS)
-            if (!gate.tryLock()) return
+            // Keep one pending poll behind a slow sync. Subsequent ticks must not queue up.
+            if (!presencePoll.tryLock()) return
             try {
-                val status = state.value.status
-                if (status.connected && !status.reconnecting && !status.locked) {
-                    try {
-                        loadDevices()
-                    } catch (cancelled: CancellationException) {
-                        throw cancelled
-                    } catch (_: Exception) {
-                        // loadDevices clears stale presence and trust. Retry on the next poll.
+                gate.withLock {
+                    val status = state.value.status
+                    if (status.connected && !status.reconnecting && !status.locked) {
+                        try {
+                            loadDevices()
+                        } catch (cancelled: CancellationException) {
+                            throw cancelled
+                        } catch (_: Exception) {
+                            // loadDevices clears stale presence and trust. Retry on the next poll.
+                        }
                     }
                 }
             } finally {
-                gate.unlock()
+                presencePoll.unlock()
             }
             return
         }

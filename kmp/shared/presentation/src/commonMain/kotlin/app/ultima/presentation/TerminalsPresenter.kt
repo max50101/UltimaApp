@@ -152,6 +152,8 @@ class ComputerResult(val request: Long, val report: ComputerReport?)
 
 data class NativeChatTarget(val device: String?, val project: String, val scope: String, val thread: String)
 
+private const val HOST_UNAVAILABLE = "This computer is offline or remote starts are disabled."
+
 data class TerminalsState(
     val sessions: List<TerminalSession> = emptyList(),
     val selected: String? = null,
@@ -176,6 +178,7 @@ data class TerminalsState(
     val connectionHistory: List<String> = emptyList(),
     val connectionWarning: String? = null,
     val disconnectNotice: String? = null,
+    val unavailableProjectHost: String? = null,
     val projectsOpen: Boolean = false,
     val projectSource: String? = null,
     val projectActivity: List<ProjectChatActivity> = emptyList(),
@@ -214,7 +217,7 @@ sealed interface TerminalsIntent {
     data object CloseResults : TerminalsIntent
     class Project(
         val device: String?, val request: ProjectRequest, val password: String = "",
-        val resultsForChat: NativeChatTarget? = null,
+        val forChat: NativeChatTarget? = null,
     ) : TerminalsIntent
     data class FileAccess(val folder: TerminalFolder) : TerminalsIntent
     data class TerminalAppAccess(val app: DesktopApp, val access: AppAccess) : TerminalsIntent
@@ -895,9 +898,11 @@ class TerminalsPresenter(
         val device = intent.device
         if (!request.valid()) throw SyncFailure("Check the project name or folder.")
         val key = device to request.id
-        val chat = intent.resultsForChat
+        val chat = intent.forChat
         if (chat != null) {
-            require(request.op == ProjectOp.RESULTS && device == chat.device && request.id == chat.project)
+            require(device == chat.device && request.id == chat.project)
+            require(request.op == ProjectOp.RESULTS ||
+                (request.op == ProjectOp.CODEX && request.argument.isNotEmpty() && request.argument == chat.thread))
             if (mutable.value.nativeChat != chat) return
         }
         if (request.op.git) mutable.update {
@@ -907,9 +912,10 @@ class TerminalsPresenter(
         }
         val relay = if (device != null) {
             awaitRemoteRequest()
+            if (chat != null && mutable.value.nativeChat != chat) return
             val connected = sharing ?: throw SyncFailure("Connect to the host computer.")
             val target = connected.status.value.starters.find { it.deviceId == device }
-                ?: throw SyncFailure("This computer is offline or remote starts are disabled.")
+                ?: throw SyncFailure(HOST_UNAVAILABLE)
             if (target.needsPassword != intent.password.isNotEmpty()) throw SyncFailure("Check the remote start password.")
             connected
         } else null
@@ -936,6 +942,7 @@ class TerminalsPresenter(
                 require(ProjectRequest.uuid.matches(row.id) && ProjectRequest.uuid.matches(row.name))
                 require(request.argument.isEmpty() || row.name == request.argument)
                 mutable.update { state ->
+                    if (chat != null && state.nativeChat != chat) return@update state
                     val saved = state.chats[key] ?: ProjectPage(emptyList())
                     val rows = if (saved.rows.any { it.id == row.name }) saved.rows else
                         listOf(app.ultima.domain.ProjectRow(row.name, "New chat", "")) + saved.rows
@@ -1024,6 +1031,11 @@ class TerminalsPresenter(
         } catch (_: SyncFailure) {
             // If sharing is unavailable the local terminal remains private or view-only.
         }
+    }
+
+    private fun staleChatRequest(intent: TerminalsIntent): Boolean {
+        val chat = (intent as? TerminalsIntent.Project)?.forChat ?: return false
+        return chat != mutable.value.nativeChat
     }
 
     suspend fun handle(intent: TerminalsIntent) {
@@ -1321,7 +1333,8 @@ class TerminalsPresenter(
             return
         }
         gate.withLock {
-            mutable.update { it.copy(busy = true, error = null, projectsOpen = it.projectsOpen || intent is TerminalsIntent.Project) }
+            if (staleChatRequest(intent)) return
+            mutable.update { it.copy(busy = true, error = null, unavailableProjectHost = null, projectsOpen = it.projectsOpen || intent is TerminalsIntent.Project) }
             try {
                 when (intent) {
                     TerminalsIntent.CloseProjects -> mutable.update { it.copy(projectsOpen = false, androidScopes = emptyMap(), androidPanel = false, androidScreen = null, nativeChat = null, chatResultsScope = null, projectResults = null, projectResultsFor = null, chats = emptyMap(), gitReports = emptyMap(), projectSessions = emptyMap()) }
@@ -1383,6 +1396,8 @@ class TerminalsPresenter(
             } catch (failure: Exception) {
                 mutable.update {
                     it.copy(
+                        unavailableProjectHost = (intent as? TerminalsIntent.Project)?.device
+                            ?.takeIf { failure is SyncFailure && failure.message == HOST_UNAVAILABLE },
                         error =
                             if (failure is SyncFailure) failure.message
                             else if (intent is TerminalsIntent.Project && intent.request.op.git) "Check Git and the project folder on the host."
@@ -1520,7 +1535,11 @@ class TerminalsPresenter(
 
     private fun show(sessions: List<TerminalSession>, shared: TerminalSharingStatus) {
         mutable.update { state ->
+            val returned = state.unavailableProjectHost != null &&
+                shared.starters.any { it.deviceId == state.unavailableProjectHost }
             state.copy(
+                error = if (returned && state.error == HOST_UNAVAILABLE) null else state.error,
+                unavailableProjectHost = if (returned) null else state.unavailableProjectHost,
                 sessions = sessions,
                 sharing = shared,
                 remoteSessionProjects = state.remoteSessionProjects.filterKeys { (device, session) ->

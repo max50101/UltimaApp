@@ -301,6 +301,54 @@ class SecureRelayTest {
     }
 
     @Test
+    fun projectRecoveryRequiresTheSameActiveDevicePair() {
+        val original = SecureStarts(one.account, one.identity(host)) {}
+        val fresh = SecureStarts(one.account, one.identity(host)) {}
+        assertTrue(fresh.samePair(original, host.id))
+        val changed = SecureStarts(one.account, one.identity(two)) {}
+        assertFalse(changed.samePair(original, host.id))
+        val otherAccount = SecureStarts(one.account.copy(accountId = UUID.randomUUID().toString()), one.identity(host)) {}
+        assertFalse(otherAccount.samePair(original, host.id))
+        one.active = false
+        assertFalse(fresh.samePair(original, host.id))
+    }
+
+    @Test
+    fun onlyAnUnansweredProjectOfferCanRetry() = runBlocking {
+        withTimeout(5_000) {
+            val requests = Channel<StartExchange>(8)
+            val replies = Channel<StartExchange>(8)
+            val client = SecureStarts(one.account, one.identity(host)) { requests.trySend(it) }
+            val server = SecureStarts(host.account, host.identity(one)) { replies.trySend(it) }
+            val query = app.ultima.domain.ProjectRequest(app.ultima.domain.ProjectOp.LIST)
+            val edit = SessionEdit(query.id, null, query)
+            val busy = async {
+                assertFailsWith<SecureStarts.UnansweredProjectOffer> { client.request(host.id, "test", edit) }
+            }
+            assertEquals("offer", requests.receive().kind)
+            client.interrupted(busy = true)
+            assertTrue(busy.await().busy)
+
+            val invalid = async {
+                assertFailsWith<app.ultima.domain.SyncFailure> { client.request(host.id, "test", edit) }
+            }
+            client.reply(requests.receive().copy(kind = "answer", data = "AA=="))
+            assertContains(invalid.await().message.orEmpty(), "identity")
+            assertTrue(requests.tryReceive().isFailure)
+
+            val uncertain = async {
+                assertFailsWith<app.ultima.domain.SyncFailure> { client.request(host.id, "test", edit) }
+            }
+            server.receive(requests.receive()) { _, _, _ -> fail("Unexpected start") }
+            client.reply(replies.receive())
+            assertEquals("request", requests.receive().kind)
+            client.interrupted()
+            assertContains(uncertain.await().message.orEmpty(), "request sent")
+            assertTrue(requests.tryReceive().isFailure)
+        }
+    }
+
+    @Test
     fun projectOperationsUseAuthenticatedManagementAndKeepTitlesPrivate() = runBlocking {
         withTimeout(5000) {
             val requests = Channel<StartExchange>(4)

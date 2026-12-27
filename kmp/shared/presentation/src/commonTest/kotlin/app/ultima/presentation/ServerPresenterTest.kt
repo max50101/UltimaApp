@@ -5,6 +5,27 @@ import kotlin.test.*
 import kotlinx.coroutines.*
 
 class ServerPresenterTest {
+    @Test
+    fun devicePollDuringSlowSyncReadsFreshPresenceWhenSyncFinishes() = runBlocking {
+        val sync = Sync()
+        val presenter = ServerPresenter(sync, {}, { 0 })
+        val pc = PairedDevice("pc", "PC", false, seenSecondsAgo = 70)
+        sync.listedDevices = listOf(pc)
+        presenter.handle(ServerIntent.SyncNow)
+        presenter.handle(ServerIntent.PollDevices)
+        assertEquals(70L, presenter.state.value.status.devices.single().seenSecondsAgo)
+        val release = CompletableDeferred<Unit>()
+        sync.hold = release
+        val work = launch { presenter.handle(ServerIntent.SyncNow) }
+        sync.entered.await()
+        val poll = launch(start = CoroutineStart.UNDISPATCHED) { presenter.handle(ServerIntent.PollDevices) }
+        sync.listedDevices = listOf(pc.copy(seenSecondsAgo = 1))
+        release.complete(Unit)
+        work.join()
+        poll.join()
+        assertEquals(1L, presenter.state.value.status.devices.single().seenSecondsAgo)
+    }
+
     private class Sync : ServerSync {
         var synchronizations = 0
         var failing = false
@@ -113,13 +134,14 @@ class ServerPresenterTest {
     fun aJoiningDeviceWaitsByItselfUntilApprovedOrTheLinkStopsWorking() = runBlocking {
         val sync = Sync().apply { approved = false }
         val presenter = ServerPresenter(sync, {}, { 0 })
-        val loop = launch(Dispatchers.Default) { presenter.run() }
         val link = PairingLink(ServerConnection("https://192.168.0.100:8443", "cd".repeat(32)), "ab".repeat(32)).encode()
 
+        // Check local validation before a successful background sync can clear the error.
         presenter.handle(ServerIntent.PairWithLink("not a link", "Laptop", true, true, false))
         assertContains(presenter.state.value.error.orEmpty(), "not an Ultima connection link")
         assertTrue(sync.pairs.isEmpty())
 
+        val loop = launch(start = CoroutineStart.UNDISPATCHED) { presenter.run() }
         presenter.handle(ServerIntent.PairWithLink(link, "Laptop", true, true, false))
         assertTrue(presenter.state.value.waitingApproval)
         // The server address and fingerprint come from the link, never from typed fields.

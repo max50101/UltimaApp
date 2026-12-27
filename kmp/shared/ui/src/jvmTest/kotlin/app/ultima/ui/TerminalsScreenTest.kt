@@ -18,6 +18,37 @@ import kotlin.test.*
 @OptIn(ExperimentalTestApi::class)
 class TerminalsScreenTest {
     @org.junit.Test(timeout = 30000)
+    fun projectsReloadOnceWhenTheSelectedComputerReturnsWithoutReplayingActions() =
+        runDesktopComposeUiTest(width = 1200, height = 900) {
+            val events = mutableListOf<TerminalsIntent>()
+            var state by mutableStateOf(TerminalsState(projectsOpen = true, projectSource = "pc"))
+            setContent { WorkspaceTheme { ProjectsWorkspace(state, events::add) } }
+            waitForIdle()
+            val pc = RemoteStarter("pc", "PC", true, remembered = true)
+            state = state.copy(busy = true, sharing = TerminalSharingStatus(starters = listOf(pc)))
+            waitForIdle()
+            assertTrue(events.isEmpty())
+            state = state.copy(busy = false)
+            waitForIdle()
+            val request = assertIs<TerminalsIntent.Project>(events.single())
+            assertEquals("pc", request.device)
+            assertEquals(ProjectRequest(ProjectOp.LIST), request.request)
+            // The transport can reconnect during this request. Do not enqueue a second LIST.
+            state = state.copy(busy = true, sharing = TerminalSharingStatus())
+            waitForIdle()
+            state = state.copy(sharing = TerminalSharingStatus(starters = listOf(pc)))
+            waitForIdle()
+            state = state.copy(busy = false, error = "Read failed")
+            waitForIdle()
+            assertEquals(1, events.size)
+            state = state.copy(sharing = TerminalSharingStatus())
+            waitForIdle()
+            state = state.copy(sharing = TerminalSharingStatus(starters = listOf(pc.copy(remembered = false))))
+            onNodeWithText("Remote start password").assertExists()
+            assertEquals(1, events.size)
+        }
+
+    @org.junit.Test(timeout = 30000)
     fun computerSignInOnlyOpensAnExplicitNumericRustDeskLinkOnClick() = runDesktopComposeUiTest(width = 820, height = 750) {
         val links = mutableListOf<String>()
         val handler = object : UriHandler {

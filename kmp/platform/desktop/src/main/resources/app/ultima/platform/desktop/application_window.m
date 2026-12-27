@@ -11,8 +11,8 @@ static SCWindow *window;
 static SCContentFilter *filter;
 static SCStreamConfiguration *config;
 static VTCompressionSessionRef encoder;
-static BOOL control, watching, pending, dragging;
-static int64_t frame;
+static BOOL control, watching, pending, dragging, forceKey;
+static NSTimer *captureTimer;
 static CGPoint lastPoint;
 static NSString *requested;
 static NSArray<NSString *> *bundleIDs;
@@ -93,14 +93,25 @@ static void capture(void) {
     if (fabs(rect.size.width - window.frame.size.width) > 1 ||
         fabs(rect.size.height - window.frame.size.height) > 1) exit(0);
     pending = YES;
+    NSDictionary *options = forceKey ? @{(__bridge NSString *)kVTEncodeFrameOptionKey_ForceKeyFrame: @YES} : nil;
+    forceKey = NO;
+    CMTime timestamp = CMClockGetTime(CMClockGetHostTimeClock());
     [SCScreenshotManager captureSampleBufferWithFilter:filter configuration:config
         completionHandler:^(CMSampleBufferRef sample, NSError *error) {
         if (error || !sample) exit(1);
         CVPixelBufferRef image = CMSampleBufferGetImageBuffer(sample);
-        if (!image || VTCompressionSessionEncodeFrame(encoder, image, CMTimeMake(++frame, 8),
-                kCMTimeInvalid, NULL, NULL, NULL)) exit(1);
+        if (!image || VTCompressionSessionEncodeFrame(encoder, image, timestamp,
+                kCMTimeInvalid, (__bridge CFDictionaryRef)options, NULL, NULL)) exit(1);
         dispatch_async(dispatch_get_main_queue(), ^{ pending = NO; });
     }];
+}
+
+static void quality(int fps, int bitrate) {
+    if (VTSessionSetProperty(encoder, kVTCompressionPropertyKey_AverageBitRate,
+                             (__bridge CFNumberRef)@(bitrate))) return;
+    [captureTimer invalidate];
+    captureTimer = [NSTimer scheduledTimerWithTimeInterval:1.0 / fps repeats:YES block:^(NSTimer *timer) { capture(); }];
+    forceKey = YES;
 }
 
 // An app can keep a sheet or dialog focused over its main window. Refuse mismatched AX focus.
@@ -137,8 +148,12 @@ static void post(CGEventRef event) {
 }
 
 static void input(NSString *line) {
-    if ([line isEqual:@"watch"]) { watching = YES; return; }
+    if ([line isEqual:@"watch"]) { watching = YES; quality(8, 2000000); return; }
     if ([line isEqual:@"idle"]) { watching = dragging = NO; return; }
+    if (watching && [line isEqual:@"keyframe"]) { forceKey = YES; return; }
+    if (watching && [line isEqual:@"quality low"]) { quality(6, 1100000); return; }
+    if (watching && [line isEqual:@"quality normal"]) { quality(8, 2000000); return; }
+    if (watching && [line isEqual:@"quality high"]) { quality(12, 3200000); return; }
     if (!watching || !control) return;
     CGRect rect;
     if (!AXIsProcessTrusted() || NSWorkspace.sharedWorkspace.frontmostApplication.processIdentifier !=
@@ -226,7 +241,7 @@ static void start(void) {
         label = @"Mac window";
     printf("%s|%d|%d|%d\n", label.UTF8String, w, h, control ? 1 : 0);
     fflush(stdout);
-    [NSTimer scheduledTimerWithTimeInterval:0.125 repeats:YES block:^(NSTimer *timer) { capture(); }];
+    captureTimer = [NSTimer scheduledTimerWithTimeInterval:0.125 repeats:YES block:^(NSTimer *timer) { capture(); }];
 }
 
 // Keep the native window reference with the row through filtering and selection.

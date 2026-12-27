@@ -12,6 +12,23 @@ import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
 
 class TerminalsPresenterTest {
+    @Test
+    fun returningHostClearsOnlyItsOwnOfflineError() = runBlocking {
+        val sharing = Sharing(emptyList())
+        val presenter = TerminalsPresenter(Host(), sharing)
+        val job = launch { presenter.run() }
+        try {
+            presenter.handle(TerminalsIntent.Project("pc", ProjectRequest(ProjectOp.LIST)))
+            assertContains(presenter.state.value.error.orEmpty(), "offline")
+            sharing.starters = listOf(RemoteStarter("other", "Other", false))
+            withTimeout(3000) { presenter.state.first { it.sharing.starters == sharing.starters } }
+            assertNotNull(presenter.state.value.error)
+            sharing.starters = listOf(RemoteStarter("pc", "PC", true))
+            withTimeout(3000) { presenter.state.first { it.sharing.starters == sharing.starters } }
+            assertNull(presenter.state.value.error)
+        } finally { job.cancelAndJoin() }
+    }
+
     private class Host : TerminalHost {
         private val listed = MutableStateFlow(emptyList<TerminalSession>())
         override val sessions = listed.asStateFlow()
@@ -425,6 +442,43 @@ class TerminalsPresenterTest {
     }
 
     @Test
+    fun reconnectRotatesOnlyTheOpenChatGrantAndIgnoresLateReplies() = runBlocking {
+        val project = "10000000-0000-0000-0000-000000000001"
+        val thread = "10000000-0000-0000-0000-000000000002"
+        val fresh = "10000000-0000-0000-0000-000000000003"
+        val base = Sharing(emptyList()).apply {
+            starters = listOf(RemoteStarter("pc", "PC", password = true, remembered = true))
+        }
+        lateinit var presenter: TerminalsPresenter
+        var calls = 0
+        val relay = object : TerminalSharing by base {
+            override suspend fun projects(deviceId: String, password: String, request: ProjectRequest): ProjectPage {
+                assertEquals("pc", deviceId)
+                assertEquals("", password)
+                assertEquals(ProjectRequest(ProjectOp.CODEX, project, thread), request)
+                calls++
+                if (calls == 3) presenter.handle(TerminalsIntent.CloseChat)
+                return ProjectPage(listOf(ProjectRow(if (calls == 2) fresh else thread, thread, "")))
+            }
+        }
+        presenter = TerminalsPresenter(Host(), relay)
+        val request = ProjectRequest(ProjectOp.CODEX, project, thread)
+        presenter.handle(TerminalsIntent.Project("pc", request))
+        val old = assertNotNull(presenter.state.value.nativeChat)
+        val retry = TerminalsIntent.Project("pc", request, forChat = old)
+        presenter.handle(retry)
+        val renewed = old.copy(scope = "C:$fresh")
+        assertEquals(renewed, presenter.state.value.nativeChat)
+        presenter.handle(retry)
+        assertEquals(2, calls)
+        presenter.handle(TerminalsIntent.Project("pc", request.copy(argument = ""), forChat = renewed))
+        assertEquals(2, calls)
+        presenter.handle(TerminalsIntent.Project("pc", request, forChat = renewed))
+        assertEquals(3, calls)
+        assertNull(presenter.state.value.nativeChat)
+    }
+
+    @Test
     fun chatResultsUseASeparateGrantAndClearItOnClose() = runBlocking {
         val project = "10000000-0000-0000-0000-000000000001"
         val thread = "10000000-0000-0000-0000-000000000002"
@@ -449,7 +503,7 @@ class TerminalsPresenterTest {
         presenter.handle(TerminalsIntent.Project("mac", ProjectRequest(ProjectOp.CODEX, project)))
         val target = assertNotNull(presenter.state.value.nativeChat)
         assertNull(presenter.state.value.chatResultsScope)
-        val results = TerminalsIntent.Project("mac", ProjectRequest(ProjectOp.RESULTS, project), resultsForChat = target)
+        val results = TerminalsIntent.Project("mac", ProjectRequest(ProjectOp.RESULTS, project), forChat = target)
         presenter.handle(results)
         assertEquals("P:$token", presenter.state.value.chatResultsScope)
         assertNull(presenter.state.value.projectResults)

@@ -27,7 +27,17 @@ internal class SecureStarts(
 ) {
     private val self = account.deviceId
     private val crypto = identity.crypto
+    /** Only thrown while waiting for an answer, before sending credentials or an operation. */
+    class UnansweredProjectOffer(val busy: Boolean) : Exception()
+
+    fun samePair(previous: SecureStarts, source: String): Boolean {
+        val peer = identity.peers[source] ?: return false
+        return account == previous.account && identity.active() &&
+            identity.own.sameKeys(previous.identity.own) && previous.identity.peers[source]?.sameKeys(peer) == true
+    }
+
     private class Pending(val source: String, val id: String) {
+        @Volatile var busy = false
         val replies = Channel<StartExchange>(2)
     }
     private val pending = AtomicReference<Pending?>()
@@ -62,8 +72,10 @@ internal class SecureStarts(
             request.replies.trySend(frame)
     }
 
-    fun interrupted() {
-        pending.get()?.replies?.close()
+    fun interrupted(busy: Boolean = false) {
+        val request = pending.get() ?: return
+        if (busy) request.busy = true
+        request.replies.close()
     }
 
     suspend fun request(
@@ -75,6 +87,7 @@ internal class SecureStarts(
         val action = when {
             emulator -> "emulator request"
             edit?.computer != null -> "computer request"
+            edit?.project != null -> "project request"
             else -> "terminal start"
         }
         val id = UUID.randomUUID().toString()
@@ -82,12 +95,22 @@ internal class SecureStarts(
         val request = Pending(source, id)
         if (!pending.compareAndSet(null, request)) throw SyncFailure("Another $action is already in progress.")
         try {
-            return withTimeoutOrNull(if (emulator && password != "list") 330_000L else 15_000L) {
+            val timeout = when {
+                emulator && password != "list" -> 330_000L
+                edit?.project != null -> 25_000L // Leave room for a slow reply inside the relay's 30 s limit.
+                else -> 15_000L
+            }
+            return withTimeoutOrNull(timeout) {
                 val offer = session.offer()
                 transmit(source, self, id, "offer", if (edit == null) offer else MANAGEMENT + offer)
                 val answer = withTimeoutOrNull(10_000) { request.replies.receiveCatching().getOrNull() }
-                if (answer?.kind != "answer" || !session.finish(answer.bytes() ?: byteArrayOf()))
-                    throw SyncFailure("Could not verify the computer. Check the connection and try again in five seconds.")
+                if (answer == null) {
+                    if (edit?.project != null) throw UnansweredProjectOffer(request.busy)
+                    if (request.busy) throw SyncFailure("That computer is busy. Try again in five seconds.")
+                    throw SyncFailure("Connection interrupted or timed out. The request was not sent.")
+                }
+                if (answer.kind != "answer" || !session.finish(answer.bytes() ?: byteArrayOf()))
+                    throw SyncFailure("Could not verify the computer’s identity. Check the device in Settings before retrying.")
                 // Fixed length so the relay cannot infer the password length from the request.
                 val secret = (edit?.encode(password) ?: password).encodeToByteArray(throwOnInvalidSequence = true)
                 val block = ByteBuffer.allocate(if (edit == null) 1026 else MANAGEMENT_SIZE).putShort(secret.size.toShort()).put(secret).array()
@@ -124,9 +147,10 @@ internal class SecureStarts(
                     }
                     value == "busy" -> throw SyncFailure("That computer is busy. Try again in five seconds.")
                     value != null && value.startsWith("ok/") && value.length in 4..67 -> value.drop(3)
+                    edit?.project != null -> throw SyncFailure("Project request sent, but the result could not be verified. Check the project before retrying.")
                     else -> throw SyncFailure("Could not verify the result. Check the terminal list before trying again.")
                 }
-            } ?: throw SyncFailure("No answer to the $action. Refresh before trying again.")
+            } ?: throw SyncFailure("No answer to the $action. Check its status before trying again.")
         } finally {
             pending.compareAndSet(request, null)
             request.replies.close()

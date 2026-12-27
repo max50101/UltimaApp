@@ -79,6 +79,20 @@ internal fun ProjectsWorkspace(state: TerminalsState, send: (TerminalsIntent) ->
         native(state, chat, send)
         return
     }
+    // A selected remote can return after the catalog was opened. Only replay a read,
+    // once per outage. A password submission already loads the catalog itself.
+    var reloadOnReturn by remember(device) { mutableStateOf(false) }
+    LaunchedEffect(device, offline, locked, state.busy) {
+        when {
+            // An in-flight project request already owns its connection recovery.
+            offline && !state.busy -> reloadOnReturn = true
+            locked -> reloadOnReturn = false
+            reloadOnReturn && !state.busy -> {
+                reloadOnReturn = false
+                catalog()
+            }
+        }
+    }
     if (adding && ready) {
         AddProjectDialog(name, device == null, { adding = false }) { op, folder ->
             adding = false

@@ -47,7 +47,8 @@ internal class NativeChatExchange(private val chat: CodexConversation) {
         var lastOffset = -1
     }
     private val uploads = linkedMapOf<String, Upload>()
-    // Last acknowledged multipart action per grant. Never retain message or image data here.
+    // Recent accepted IDs for this live chat only. A new grant for the same verified
+    // viewer can check delivery, but cannot continue an upload from the old grant.
     private val receipts = linkedMapOf<String, String>()
     // Opaque cursors are local to this conversation. The viewer never supplies a Codex cursor.
     private data class History(val cursor: String?, val before: String?)
@@ -66,7 +67,7 @@ internal class NativeChatExchange(private val chat: CodexConversation) {
         return "$token\t$size\t0\t" + chat.key + "\tImage.$ext"
     }
 
-    suspend fun request(projects: DesktopProjects, grant: String, query: String, allowed: suspend () -> Boolean): String {
+    suspend fun request(projects: DesktopProjects, grant: String, query: String, viewer: String, allowed: suspend () -> Boolean): String {
         if (!allowed()) throw SyncFailure("Access changed.")
         return gate.withLock {
             if (!allowed()) throw SyncFailure("Access changed.")
@@ -78,7 +79,7 @@ internal class NativeChatExchange(private val chat: CodexConversation) {
                 return@withLock projects.results.read(chat.projectId, folder.fileName.toString(), query)
             }
             when (query.substringBefore(' ')) {
-                "receipt" -> if (receipts[grant] == query.substringAfter(' ')) "ok" else "unknown"
+                "receipt" -> if (receipts[query.substringAfter(' ')] == viewer) "ok" else "unknown"
                 "local-link" -> {
                     require(grant == "C:" + chat.key)
                     val root = projects.resolve(chat.projectId)
@@ -156,7 +157,7 @@ internal class NativeChatExchange(private val chat: CodexConversation) {
                         else -> throw SyncFailure("Unknown chat action.")
                     }
                     if (query.startsWith("last ")) {
-                        receipts[grant] = query.substringAfter(' ').substringBefore(' ')
+                        receipts[query.substringAfter(' ').substringBefore(' ')] = viewer
                         if (receipts.size > 16) receipts.remove(receipts.keys.first())
                     }
                     "ok"
@@ -172,7 +173,7 @@ internal class NativeChatExchange(private val chat: CodexConversation) {
         val now = System.nanoTime()
         uploads.values.removeAll { now - it.touched > 60_000_000_000L }
         val start = offset.toInt()
-        require(start >= 0 && receipts[grant] != id)
+        require(start >= 0 && id !in receipts)
         val current = uploads[grant]
         if (kind == "part" && current?.id == id && current.lastOffset == start) {
             require(current.buffer.length - start == part.length && current.buffer.endsWith(part))

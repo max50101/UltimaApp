@@ -8,6 +8,62 @@ import kotlinx.coroutines.flow.*
 
 class DesktopApplicationsTest {
     @Test
+    fun qualityRespondsToSustainedLossAndRestoresOneStepAtATime() {
+        val commands = mutableListOf<String>()
+        val quality = WindowVideoQuality(commands::add)
+        quality.start(0)
+        quality.frame(11_999)
+        assertTrue(commands.isEmpty())
+        quality.frame(12_000)
+        quality.feedback(13_000, false)
+        quality.feedback(13_050, false)
+        quality.feedback(14_000, false)
+        quality.feedback(15_000, true)
+        quality.frame(44_999)
+        assertEquals(listOf("quality high", "keyframe", "quality normal", "quality low"), commands)
+        quality.frame(45_000)
+        quality.frame(45_001)
+        quality.frame(75_000)
+        assertEquals(listOf("quality normal", "quality high"), commands.takeLast(2))
+        quality.start(80_000)
+        quality.feedback(80_100, true)
+        assertEquals("quality low", commands.last())
+    }
+
+    @Test
+    fun viewOnlyWindowRecoversWithoutAcceptingInput() = runBlocking {
+        withTimeout(8000) {
+            val windows = DesktopApplications {
+                ProcessBuilder("/bin/sh", "-c", """
+                    echo 'Chrome|800|600|0'
+                    while read -r line; do
+                        case "${'$'}line" in
+                            watch) printf '\000\000\000\001\001A' ;;
+                            keyframe) printf '\000\000\000\001\001B' ;;
+                            key*) exit 1 ;;
+                        esac
+                    done
+                """.trimIndent()).start()
+            }
+            val job = launch { windows.open(DesktopApp.CHROME, false) }
+            try {
+                val io = windows.active.filterNotNull().first().io
+                val packets = io.video.onEach {
+                    if (it.sequence == 1L) {
+                        io.input(ScreenInput.Text("A"))
+                        io.requestKeyFrame()
+                    }
+                }.take(2).toList()
+                assertEquals(listOf("A", "B"), packets.map { it.bytes.decodeToString() })
+                assertTrue(packets.all { it.keyFrame })
+            } finally {
+                windows.stop()
+                job.cancelAndJoin()
+            }
+        }
+    }
+
+    @Test
     fun unicodeTextCannotBecomeHelperCommandsOrSpecialKeys() {
         val text = "Привет, Ёж! ё🙂－"
         val expected = text.codePoints().toArray().map { if (it < 128) it else it + 0x01000000 }

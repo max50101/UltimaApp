@@ -98,11 +98,52 @@ internal fun windowTextKeys(text: String): String = text.codePoints().toArray().
     .filter { it in 32..126 || (it in 160..0x10ffff && it !in 0xd800..0xdfff && it !in 0x2028..0x2029) }
     .joinToString("\n") { "key ${if (it < 128) it else 0x01000000 or it}" }
 
+/** One encoder serves all viewers. A single key request can just mean a new viewer. */
+internal class WindowVideoQuality(private val offer: (String) -> Boolean) {
+    private val levels = listOf("low", "normal", "high")
+    private var level = 1
+    private var nextUpgrade = 0L
+    private var lastRequest: Long? = null
+
+    @Synchronized
+    fun start(now: Long) {
+        level = 1
+        nextUpgrade = now + 12_000
+        lastRequest = null
+    }
+
+    @Synchronized
+    fun feedback(now: Long, congested: Boolean) {
+        val elapsed = lastRequest?.let { now - it }
+        // Coalesce bursts. Repeated decoder resyncs also signal a struggling receiver.
+        if (elapsed != null && elapsed < 900) return
+        val lower = level > 0 && (congested || (elapsed != null && elapsed < 5_000))
+        if (offer(if (lower) "quality " + levels[level - 1] else "keyframe")) {
+            if (lower) level--
+            lastRequest = now
+            nextUpgrade = now + 30_000
+        }
+    }
+
+    @Synchronized
+    fun frame(now: Long) {
+        if (level < levels.lastIndex && now >= nextUpgrade && offer("quality " + levels[level + 1])) {
+            level++
+            nextUpgrade = now + 30_000
+        }
+    }
+}
+
 private class WindowIo(private val control: Boolean) : DeviceScreenIo {
     override val frames = emptyFlow<ScreenPicture>()
     private val packets = MutableSharedFlow<ScreenVideoUnit>(extraBufferCapacity = 8)
     override val video = packets.asSharedFlow()
     private val commands = Channel<String>(128)
+    private val quality = WindowVideoQuality { commands.trySend(it).isSuccess }
+    private fun now() = System.nanoTime() / 1_000_000
+
+    override fun requestKeyFrame() = quality.feedback(now(), congested = false)
+    override fun videoCongested() = quality.feedback(now(), congested = true)
 
     override suspend fun input(event: ScreenInput) {
         if (!control || !event.acceptable || packets.subscriptionCount.value == 0) return
@@ -140,19 +181,23 @@ private class WindowIo(private val control: Boolean) : DeviceScreenIo {
         }
         val demand = launch {
             packets.subscriptionCount.map { it > 0 }.distinctUntilChanged().collect {
+                if (it) quality.start(now())
                 commands.send(if (it) "watch" else "idle")
             }
         }
         try {
             var sequence = 0L
+            var waitingForKey = true
             while (isActive) {
                 val length = try { stream.readInt() } catch (_: java.io.EOFException) { break }
                 check(length in 1..4_194_304)
                 val key = stream.readBoolean()
                 val bytes = ByteArray(length)
                 stream.readFully(bytes)
-                // A missing sequence makes the relay viewer wait for the next periodic keyframe.
-                packets.tryEmit(ScreenVideoUnit(++sequence, key, bytes))
+                sequence++
+                if (packets.subscriptionCount.value == 0 || (waitingForKey && !key)) continue
+                waitingForKey = !packets.tryEmit(ScreenVideoUnit(sequence, key, bytes))
+                if (waitingForKey) videoCongested() else quality.frame(now())
             }
         } finally {
             demand.cancel()

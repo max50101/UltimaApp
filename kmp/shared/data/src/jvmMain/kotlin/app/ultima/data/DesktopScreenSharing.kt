@@ -449,14 +449,15 @@ class DesktopScreenSharing(
             io.videoAt(hd).collect { unit ->
                 if (unit.keyFrame) skipping = false
                 if (skipping) return@collect
-                // A frame the server would refuse is not sent; a key frame that large would be
-                // just as large the next time, so no new one is asked for.
+                // Never send an oversized frame. App encoders can also reduce the
+                // recording rate in standard mode, including on an oversized key frame.
                 val fits = unit.bytes.size <= SCREEN_VIDEO_MAX_BYTES
                 val sent = fits && line.offerBinary(ScreenVideoFrame("", id, unit.sequence, unit.keyFrame, unit.bytes).encode())
                 if (!sent) {
                     // What follows builds on this frame, so it is of no use to anybody.
                     skipping = true
-                    if (hd) io.videoCongested() else if (fits || !unit.keyFrame) io.requestKeyFrame()
+                    if (hd || id.startsWith("app-")) io.videoCongested()
+                    else if (fits || !unit.keyFrame) io.requestKeyFrame()
                 }
             }
         } catch (cancelled: CancellationException) {

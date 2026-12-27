@@ -196,6 +196,9 @@ class TerminalSharingTest {
         @Volatile var newest = TERMINAL_PROTOCOL_SECURE
         @Volatile var lastInput: Input? = null
         @Volatile var startRequest: StartExchange? = null
+        @Volatile var cutOnAnswer = false
+        val offers = java.util.concurrent.CopyOnWriteArrayList<String>()
+        val sentStarts = AtomicInteger()
         @Volatile var lastEvent: TerminalFrame.ScreenInput? = null
         @Volatile var lastVideo: ByteArray? = null
         @Volatile var lastSnapshot: Snapshot? = null
@@ -206,7 +209,12 @@ class TerminalSharingTest {
         /** Protocols the client asked for, in order. */
         val asked = java.util.concurrent.CopyOnWriteArrayList<Int>()
 
-        fun cut() = current?.cancel()
+        @Volatile private var socketCancellation = false
+
+        fun cut(asCancellation: Boolean = false) {
+            socketCancellation = asCancellation
+            current?.cancel()
+        }
 
         fun inject(frame: TerminalFrame) = check(received?.trySend(frame)?.isSuccess == true)
 
@@ -241,6 +249,11 @@ class TerminalSharingTest {
                             val copy = launch {
                                 try {
                                     for (frame in stream.incoming) {
+                                        if (frame is StartExchange && frame.kind == "answer" && cutOnAnswer) {
+                                            cutOnAnswer = false
+                                            cut()
+                                            break
+                                        }
                                         if (frame is StartExchange && frame.kind == "request") startRequest = frame
                                         if (frame is Input) lastInput = frame
                                         if (frame is TerminalFrame.ScreenInput) lastEvent = frame
@@ -256,6 +269,8 @@ class TerminalSharingTest {
 
                                     override suspend fun send(frame: TerminalFrame) {
                                         if (slowMillis > 0) delay(slowMillis)
+                                        if (frame is StartExchange && frame.kind == "offer") offers += frame.requestId
+                                        if (frame is StartExchange && frame.kind == "request") sentStarts.incrementAndGet()
                                         if (frame is Snapshot) lastSnapshot = frame
                                         stream.send(frame)
                                     }
@@ -276,6 +291,7 @@ class TerminalSharingTest {
                 job.join()
                 job.isCancelled
             }
+            if (cut && socketCancellation) throw CancellationException("Socket was cancelled")
             if (cut) throw java.io.IOException("cut")
         }
     }
@@ -777,8 +793,8 @@ class TerminalSharingTest {
                                 }
                             }
                             override fun projectActivity() = listOf(activity, activity.copy(project = hiddenId))
-                            override suspend fun codex(thread: String, grant: String, query: String, allowed: suspend () -> Boolean): String {
-                                check(thread == sessionId && allowed())
+                            override suspend fun codex(thread: String, grant: String, query: String, viewer: String, allowed: suspend () -> Boolean): String {
+                                check(thread == sessionId && viewer == laptop.deviceId && allowed())
                                 check(query == "part $projectId 0 " + chunk.take(240_000))
                                 return "next"
                             }
@@ -820,7 +836,8 @@ class TerminalSharingTest {
                                 requests.add(command)
                                 "1|5|100|1000|100|ok|ok|ok|ok|ok|DESKTOP_SIGNED_IN,LOCK_DESKTOP,RESTART_SERVER"
                             })
-                        val viewer = DesktopTerminalSharing(Host(), second.sync, transport)
+                        val viewerLine = Line(transport)
+                        val viewer = DesktopTerminalSharing(Host(), second.sync, viewerLine)
                         val jobs = listOf(launch { sender.run() }, launch { viewer.run() })
                         try {
                             until("online") { listOf(sender, viewer).all { it.status.value.relay == RelayState.ONLINE } }
@@ -874,7 +891,14 @@ class TerminalSharingTest {
                             suspend fun statuses() = ProjectChatActivity.decode(
                                 viewer.results(source.deviceId, ProjectChatActivity.SCOPE, "overview"))
                             assertFailsWith<SyncFailure> { statuses() }
+                            // Lose the answer before the password or project operation has gone out.
+                            val before = viewerLine.sentStarts.get()
+                            viewerLine.offers.clear()
+                            viewerLine.cutOnAnswer = true
                             val page = viewer.projects(source.deviceId, "", ProjectRequest(ProjectOp.LIST))
+                            assertEquals(2, viewerLine.offers.size)
+                            assertEquals(2, viewerLine.offers.distinct().size)
+                            assertEquals(before + 1, viewerLine.sentStarts.get())
                             assertEquals(listOf(project), page.rows)
                             assertEquals(listOf(activity), statuses())
                             assertEquals(1, launches.get())
@@ -891,8 +915,10 @@ class TerminalSharingTest {
                             delay(5_200)
                             val sessions = viewer.projects(source.deviceId, "", ProjectRequest(ProjectOp.SESSIONS, project.id))
                             assertEquals(listOf(sessionId), sessions.rows.map { it.id })
-                            delay(5_200)
+                            // No local pause here. The relay will refuse the first offer as busy.
+                            val previousOffers = viewerLine.offers.size
                             val overview = viewer.projects(source.deviceId, "", ProjectRequest(ProjectOp.OVERVIEW, project.id))
+                            assertEquals(previousOffers + 2, viewerLine.offers.size)
                             assertEquals(ProjectRow(project.id, "main", "- Clean"), overview.rows.first())
                             assertEquals(ProjectRow(sessionId, "Codex", "new"), overview.rows[1])
                             assertEquals(ProjectRow(ProjectRequest.ROOT, "CHATS", "available"), overview.rows[2])
@@ -1351,7 +1377,8 @@ class TerminalSharingTest {
 
                             // The stream breaks: the part's turn ends, and on the next stream it is
                             // served again and offers its session again.
-                            line.cut()
+                            // Transport cancellation must not end the still-active workspace job.
+                            line.cut(asCancellation = true)
                             until("ended") { part.ended.get() == 1 }
                             // The server forgets what this device offered when its stream ends.
                             until("withdrawn") { stream.await<Directory>().sources.none { it.sessionId == "part-1" } }

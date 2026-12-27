@@ -49,10 +49,16 @@ private fun JsonObject.rows(key: String) = getValue(key).jsonArray.map { it.json
 
 private class UploadInterrupted(cause: Exception) : Exception(cause)
 
-internal suspend fun sendChatAction(action: JsonObject, fetch: suspend (String) -> String) {
+private class ReceiptUnavailable(val id: String, cause: Exception) : Exception(cause)
+
+internal suspend fun sendChatAction(
+    action: JsonObject, remote: Boolean = false, fetch: suspend (String) -> String,
+) {
     val payload = action.toString()
     val bytes = payload.encodeToByteArray()
-    if (bytes.size <= 960) {
+    // A single "last" with offset zero also gets a receipt on existing hosts.
+    // Closing destroys the live chat and therefore cannot be checked afterwards.
+    if (bytes.size <= 960 && (!remote || action.value("op") == "close")) {
         check(fetch(payload) == "ok")
         return
     }
@@ -80,14 +86,19 @@ internal suspend fun sendChatAction(action: JsonObject, fetch: suspend (String) 
         check(fetch("last $id $offset " + encoded.substring(offset)) == "ok")
     } catch (e: SyncFailure) {
         // Never replay a send or steer. A newer host can confirm it without executing it again.
-        if (fetch("receipt $id") != "ok") throw e
+        val receipt = try {
+            fetch("receipt $id")
+        } catch (lost: SyncFailure) {
+            throw ReceiptUnavailable(id, lost)
+        }
+        if (receipt != "ok") throw e
     }
 }
 
 @Composable
 internal fun NativeChatScreen(
     state: TerminalsState, target: NativeChatTarget, send: (TerminalsIntent) -> Unit,
-    chatDraft: ChatDraft = key(target) { rememberChatDraft() },
+    chatDraft: ChatDraft = rememberChatDraft(target),
     exchange: suspend (String, String) -> String,
 ) {
     val appearance = LocalAppearance.current
@@ -108,12 +119,15 @@ internal fun NativeChatScreen(
             // Only project gallery operations use the independent history grant. Inline images,
             // messages and chat actions always belong to the live chat.
             val resultsScope = if (target.device == null) "P:" + target.project else state.chatResultsScope
-            ChatWorkspace(state, target, send, resultsScope, { query ->
-                // Before a project grant is requested, a clicked link can only
-                // resolve against publications of this exact chat session.
-                exchange(if (isGalleryQuery(query) && resultsScope != null) resultsScope else target.scope, query)
-            }, dark, chatDraft) {
-                change?.invoke(appearance.copy(workspace = if (dark) ThemeMode.LIGHT else ThemeMode.DARK))
+            // Reset the old snapshot, history cursors and polling jobs when the grant rotates.
+            key(target) {
+                ChatWorkspace(state, target, send, resultsScope, { query ->
+                    // Before a project grant is requested, a clicked link can only
+                    // resolve against publications of this exact chat session.
+                    exchange(if (isGalleryQuery(query) && resultsScope != null) resultsScope else target.scope, query)
+                }, dark, chatDraft) {
+                    change?.invoke(appearance.copy(workspace = if (dark) ThemeMode.LIGHT else ThemeMode.DARK))
+                }
             }
         }
     }
@@ -132,8 +146,11 @@ private fun ChatWorkspace(
     var access by remember { mutableStateOf<String?>(null) }
     var models by remember { mutableStateOf(listOf<JsonObject>()) }
     var failure by chatDraft.failure
+    var pending by chatDraft.pending
     var busy by chatDraft.busy
     var paused by remember { mutableStateOf(false) }
+    var waitingForHost by remember { mutableStateOf(false) }
+    var retryingRead by remember { mutableStateOf(false) }
     var refreshAfterAction by chatDraft.refreshAfterAction
     var gallery by remember { mutableStateOf(false) }
     var inspector by remember { mutableStateOf(false) }
@@ -149,12 +166,13 @@ private fun ChatWorkspace(
     val edits = remember(view) { chatEdits(view?.rows("messages").orEmpty()) }
     val project = state.projects[target.device]?.rows?.find { it.id == target.project }
     val chats = state.chats[target.device to target.project]?.rows.orEmpty()
-    val host = state.sharing.starters.find { it.deviceId == target.device }?.name
+    val starter = state.sharing.starters.find { it.deviceId == target.device }
+    val host = starter?.name
         ?: if (target.device == null) "This computer" else "Remote computer"
     val title = chats.find { it.id == target.thread }?.name
     val firstPrompt = view?.rows("messages")?.firstOrNull { it.value("role") == "USER" }?.value("text")
     val heading = title?.takeUnless { it == "New chat" } ?: firstPrompt?.take(64) ?: "New chat"
-    val connected = !paused && view?.value("connected") == "true"
+    val connected = !paused && !retryingRead && view?.value("connected") == "true"
     val signal = when {
         !connected -> colors.onSurfaceVariant
         dark -> Color(0xFF65DAA5)
@@ -163,6 +181,27 @@ private fun ChatWorkspace(
     fun request(op: ProjectOp, arg: String = "") {
         if (!state.busy) send(TerminalsIntent.Project(target.device, ProjectRequest(op, target.project, arg)))
     }
+    // Only an explicit reconnect may obtain a new grant. Never repeat a message or approval.
+    fun reopen(password: String = "") {
+        waitingForHost = false
+        if (state.busy || busy) return
+        send(TerminalsIntent.Project(target.device, ProjectRequest(ProjectOp.CODEX, target.project, target.thread),
+            password, forChat = target))
+    }
+    if (waitingForHost) {
+        if (starter == null) {
+            LaunchedEffect(Unit) {
+                send(TerminalsIntent.Reconnect)
+                delay(30_000)
+                waitingForHost = false
+            }
+        } else if (starter.needsPassword) {
+            app.ultima.ui.StartPasswordDialog(starter, onDismiss = { waitingForHost = false },
+                reconnectChat = true, onSubmit = ::reopen)
+        } else if (!state.busy && !busy) {
+            LaunchedEffect(Unit) { reopen() }
+        }
+    }
     fun openResults(sidePanel: Boolean = false) {
         if (state.busy && resultsScope == null) return
         if (sidePanel) inspector = true else gallery = true
@@ -170,7 +209,7 @@ private fun ChatWorkspace(
         // may request it, using the same password and cooldown as Projects → Results.
         if (target.device != null && (resultsScope == null || unavailable) && !state.busy) {
             send(TerminalsIntent.Project(target.device, ProjectRequest(ProjectOp.RESULTS, target.project),
-                resultsForChat = target))
+                forChat = target))
         }
         refreshResults++
     }
@@ -182,9 +221,23 @@ private fun ChatWorkspace(
         val revision = view?.value("revision")
         val response = fetch(if (revision == null) "state" else "state $revision")
         if (response != "same") view = Json.parseToJsonElement(response).jsonObject
+        // Poll only the receipt after a lost reply. A renewed grant for this thread
+        // may confirm it even if the previous connection died during the send.
+        val delivery = pending ?: return
+        val confirmed = try {
+            fetch("receipt ${delivery.id}") == "ok"
+        } catch (_: SyncFailure) {
+            if (++delivery.misses < 3) return
+            false
+        }
+        pending = null
+        if (confirmed) {
+            if (delivery.op == "send") access = null
+            delivery.success()
+        } else failure = unconfirmedAction(delivery.op)
     }
     fun act(action: JsonObject, success: () -> Unit = {}) {
-        if (busy || paused) return
+        if (busy || pending != null || paused || retryingRead) return
         busy = true
         failure = null
         val op = action.value("op")
@@ -198,15 +251,17 @@ private fun ChatWorkspace(
                         action.forEach { (k, v) -> put(k, v) }
                         put("access", access)
                     } else action
-                    withContext(Dispatchers.IO) { sendChatAction(request, fetch) }
+                    withContext(Dispatchers.IO) { sendChatAction(request, target.device != null, fetch) }
                     if (sending) access = null
                     success()
                 }
             } catch (e: CancellationException) { throw e }
             catch (_: UploadInterrupted) {
                 failure = "Upload interrupted. Message not sent. Your draft is ready to retry."
+            } catch (lost: ReceiptUnavailable) {
+                pending = PendingDelivery(lost.id, op, success)
             } catch (_: Exception) {
-                failure = "Could not confirm the action. Check the chat before retrying."
+                failure = unconfirmedAction(op)
             } finally {
                 busy = false
                 if (op != "close") refreshAfterAction++
@@ -221,12 +276,15 @@ private fun ChatWorkspace(
             try {
                 gate.withLock { refresh() }
                 retries = 0
+                retryingRead = false
             } catch (e: CancellationException) { throw e }
             catch (_: Exception) {
                 if (target.device != null && retries++ < 2) {
+                    retryingRead = true
                     delay(750L * retries)
                     continue
                 }
+                retryingRead = false
                 paused = true
                 break
             }
@@ -308,7 +366,7 @@ private fun ChatWorkspace(
                             maxLines = 1, overflow = TextOverflow.Ellipsis)
                         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                             Box(Modifier.size(8.dp).background(signal, CircleShape))
-                            Text(if (!connected) (if (view == null && !paused) "Connecting…" else "Disconnected")
+                            Text(if (!connected) (if (retryingRead || (view == null && !paused)) "Connecting…" else "Disconnected")
                                 else listOfNotNull(project?.name, host, project?.detail?.takeIf { it.isNotBlank() }).joinToString(" · "),
                                 fontSize = 12.sp, color = colors.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
                         }
@@ -352,20 +410,36 @@ private fun ChatWorkspace(
                             DropdownMenuItem({ Text("Changes") }, { menu = false; changes = true }, enabled = edits.isNotEmpty())
                             DropdownMenuItem({ Text("Project results") }, { menu = false; openResults() }, enabled = !state.busy)
                             DropdownMenuItem({ Text("End session", color = colors.error) },
-                                { menu = false; ending = true }, enabled = !paused && !busy)
+                                { menu = false; ending = true }, enabled = connected && !busy)
                         }
                     }
                 }
                 HorizontalDivider()
                 if (state.busy || busy) LinearProgressIndicator(Modifier.fillMaxWidth())
-                val enabled = !busy && !state.busy && !paused && view?.value("connected") == "true"
+                val enabled = !busy && pending == null && !state.busy && connected
                 val active = view?.value("active")
-                val error = failure ?: if (paused) "Chat unavailable. Reopen from Projects if access expired."
-                    else state.error ?: view?.value("error")
+                val error = when {
+                    !paused && pending != null -> "Checking delivery…"
+                    !paused -> failure ?: state.error ?: view?.value("error")
+                    waitingForHost && starter == null -> "Waiting for the computer…"
+                    state.busy -> "Reconnecting to chat…"
+                    state.error != null -> state.error
+                    target.device != null && starter == null -> "Computer offline or remote starts disabled."
+                    else -> "Chat disconnected. Reconnect to continue this conversation."
+                }
                 if (error != null) Row(Modifier.padding(12.dp), verticalAlignment = Alignment.CenterVertically) {
-                    Text(error, Modifier.weight(1f), color = colors.error)
-                    if (paused) TextButton({ paused = false }) { Text("Reconnect") }
-                    else if (failure != null) TextButton({ failure = null }) { Text("Dismiss") }
+                    Text(error, Modifier.weight(1f), color = if (waitingForHost || state.busy || (!paused && pending != null)) colors.onSurfaceVariant else colors.error)
+                    if (paused && waitingForHost && starter == null) {
+                        TextButton({ waitingForHost = false }) { Text("Cancel") }
+                    } else if (paused) {
+                        TextButton({
+                            if (target.device == null) {
+                                // A local reattach may return the same scope when the process survived.
+                                paused = false
+                                reopen()
+                            } else waitingForHost = true
+                        }, enabled = !waitingForHost && !state.busy && !busy) { Text("Reconnect") }
+                    } else if (failure != null) TextButton({ failure = null }) { Text("Dismiss") }
                 }
                 Box(Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) {
                     val current = view
@@ -676,15 +750,28 @@ private fun UsageDialog(view: JsonObject?, fetch: suspend (String) -> String, cl
 }
 
 @Composable
-internal fun rememberChatDraft(): ChatDraft {
-    val scope = rememberCoroutineScope()
-    return remember { ChatDraft(scope) }
+internal fun rememberChatDraft(target: NativeChatTarget? = null): ChatDraft =
+    key(target?.device, target?.project, target?.thread) {
+        val scope = rememberCoroutineScope()
+        remember { ChatDraft(scope) }
+    }
+
+private fun unconfirmedAction(op: String?) = when (op) {
+    "send", "steer" -> "Delivery unconfirmed. Your draft is still here. Check the chat before sending again."
+    "interrupt" -> "Stop unconfirmed. Check whether Codex is still working."
+    "decide" -> "Decision unconfirmed. Check whether approval is still requested."
+    else -> "Could not confirm the action. Check the chat before retrying."
+}
+
+internal class PendingDelivery(val id: String, val op: String?, val success: () -> Unit) {
+    var misses = 0
 }
 
 // Kept in memory only, scoped to the unlocked workspace and the current chat.
 internal class ChatDraft(val scope: CoroutineScope) {
     val gate = Mutex()
     val failure = mutableStateOf<String?>(null)
+    val pending = mutableStateOf<PendingDelivery?>(null)
     val busy = mutableStateOf(false)
     val refreshAfterAction = mutableStateOf(0)
     val text = mutableStateOf("")

@@ -208,7 +208,7 @@ internal fun DesktopApplication(controller: DesktopController, exit: () -> Unit)
                         val terminalState by session.terminalState.collectAsState()
                         // The native terminal widget cannot be drawn under a menu or dialog.
                         val terminalCovered = !detached && mainOverlay
-                        val chatDraft = key(session, terminalState.nativeChat) { rememberChatDraft() }
+                        val chatDraft = key(session) { rememberChatDraft(terminalState.nativeChat) }
                         val widgets = remember(session) { TerminalWidgets() }
                         DisposableEffect(widgets) { onDispose { widgets.disposeAll() } }
                         SideEffect {
@@ -316,7 +316,7 @@ internal fun DesktopApplication(controller: DesktopController, exit: () -> Unit)
                                     AndroidLauncher(current, device, row, send)
                                 },
                                 app.ultima.ui.LocalCodex provides { state, target, send ->
-                                    key(session, target) {
+                                    key(session) {
                                         NativeChatScreen(state, target, send, chatDraft) { scope, query ->
                                             session.results(target.device, scope, query)
                                         }

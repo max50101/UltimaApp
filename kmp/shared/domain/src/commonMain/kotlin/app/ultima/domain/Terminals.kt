@@ -131,7 +131,8 @@ fun isGalleryQuery(query: String) = query == "list" || query.startsWith("thumb "
 /** Shell sessions started and owned by this application; nothing here uses the network. */
 interface TerminalHost {
     fun projectActivity(): List<ProjectChatActivity> = emptyList()
-    suspend fun codex(thread: String, grant: String, query: String, allowed: suspend () -> Boolean): String =
+    /** The authenticated viewer identifies receipts across grant renewal. Uploads stay grant-bound. */
+    suspend fun codex(thread: String, grant: String, query: String, viewer: String = grant, allowed: suspend () -> Boolean): String =
         throw SyncFailure("Native Codex is unavailable on this computer.")
 
     /** Only the local owner may bypass the per-project authorization check. */

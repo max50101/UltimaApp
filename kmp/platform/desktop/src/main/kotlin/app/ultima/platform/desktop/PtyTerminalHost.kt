@@ -141,8 +141,8 @@ class PtyTerminalHost(
     override suspend fun android(id: String, query: String, allowed: suspend (String?, String?) -> Boolean) =
         checkNotNull(projects).android.request(id, query, allowed)
 
-    override suspend fun codex(thread: String, grant: String, query: String, allowed: suspend () -> Boolean) =
-        checkNotNull(projects).exchange(thread, grant, query, allowed)
+    override suspend fun codex(thread: String, grant: String, query: String, viewer: String, allowed: suspend () -> Boolean) =
+        checkNotNull(projects).exchange(thread, grant, query, viewer, allowed)
 
     override suspend fun projects(request: ProjectRequest, remote: Boolean, allowed: suspend () -> Boolean): ProjectPage {
         val registry = projects ?: throw SyncFailure("Projects unavailable.")

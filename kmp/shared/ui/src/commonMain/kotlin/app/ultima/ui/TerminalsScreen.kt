@@ -848,9 +848,10 @@ private fun SplitDivider(vertical: Boolean, onDone: () -> Unit, onDrag: (Float) 
 
 /** Local composition state only. The value is discarded on dismissal or submission. */
 @Composable
-internal fun StartPasswordDialog(
+fun StartPasswordDialog(
     target: RemoteStarter?,
     onDismiss: () -> Unit,
+    reconnectChat: Boolean = false,
     onSubmit: (String) -> Unit,
 ) {
     var password by remember(target) { mutableStateOf("") }
@@ -863,7 +864,11 @@ internal fun StartPasswordDialog(
     }
     AlertDialog(
         onDismissRequest = onDismiss,
-        title = { Text(if (target == null) "Set remote start password" else "New terminal on ${target.name.shortened()}") },
+        title = { Text(when {
+            target == null -> "Set remote start password"
+            reconnectChat -> "Reconnect to ${target.name.shortened()}"
+            else -> "New terminal on ${target.name.shortened()}"
+        }) },
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
                 if (target == null) {
@@ -890,7 +895,11 @@ internal fun StartPasswordDialog(
         },
         confirmButton = {
             AppButton(onClick = submit, enabled = valid) {
-                Text(if (target == null) "Set password" else "Start terminal")
+                Text(when {
+                    target == null -> "Set password"
+                    reconnectChat -> "Reconnect to chat"
+                    else -> "Start terminal"
+                })
             }
         },
         dismissButton = { TextButton(onClick = onDismiss) { Text("Cancel") } },

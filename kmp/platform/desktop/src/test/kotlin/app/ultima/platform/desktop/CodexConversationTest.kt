@@ -343,6 +343,8 @@ class CodexConversationTest {
         assertEquals("ok", exchange(last))
         assertEquals("ok", exchange("receipt $id"))
         assertEquals("unknown", exchange("receipt $id", "other"))
+        assertEquals("ok", projects.exchange(row.id, "renewed", "receipt $id", "viewer") { true })
+        assertFailsWith<SyncFailure> { projects.exchange(row.id, "expired", "receipt $id", "viewer") { false } }
         assertFails { exchange(last) }
         val chat = projects.activeNativeChats(project).single()
         val token = chat.state.first { it.approvals.isNotEmpty() }.approvals.single().token
@@ -350,7 +352,12 @@ class CodexConversationTest {
         assertTrue(token in exchange("state $revision"))
         val decline = """{"op":"decide","token":"$token","decision":"DECLINE"}"""
         assertFailsWith<SyncFailure> { projects.exchange(row.id, "viewer", decline) { false } }
-        assertEquals("ok", exchange(decline))
+        val decisionId = UUID.randomUUID()
+        val decision = "last $decisionId 0 " + java.util.Base64.getEncoder().encodeToString(decline.encodeToByteArray())
+        assertEquals("ok", exchange(decision))
+        assertEquals("ok", exchange("receipt $decisionId"))
+        assertEquals("ok", exchange("receipt $id"))
+        assertFails { exchange(decision) }
         assertFails { exchange(decline) }
         assertEquals("ok", exchange("""{"op":"close"}"""))
         assertFailsWith<SyncFailure> { exchange("state") }

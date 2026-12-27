@@ -447,7 +447,7 @@ class DesktopControllerTest {
                     NativeChatScreen(state, chat, send, draft) { _, query ->
                         when {
                             query == "models" -> "[]"
-                            query.startsWith("{") -> { sends.incrementAndGet(); confirm.await(); "ok" }
+                            query.startsWith("last ") -> { sends.incrementAndGet(); confirm.await(); "ok" }
                             query == "state" -> """{"status":"IDLE","revision":"r","connected":true,"approvals":[],"messages":[]}"""
                             query == "state r" && sends.get() == 0 -> "same"
                             query == "state r" && !failed -> { failed = true; throw SyncFailure("Temporary outage") }
@@ -489,6 +489,99 @@ class DesktopControllerTest {
 
     @OptIn(ExperimentalTestApi::class)
     @org.junit.Test(timeout = 30000)
+    fun reconnectWaitsForTheHostAndReopensOnlyTheSameThreadWithItsDraft() =
+        runDesktopComposeUiTest(width = 1170, height = 750) {
+            val original = NativeChatTarget("pc", "app", "C:expired", "thread")
+            val starter = app.ultima.domain.RemoteStarter("pc", "Office", password = true)
+            val state = mutableStateOf(TerminalsState(nativeChat = original))
+            val events = mutableListOf<TerminalsIntent>()
+            var first = true
+            val reads = mutableListOf<String>()
+            lateinit var draft: ChatDraft
+            setContent {
+                val chat = checkNotNull(state.value.nativeChat)
+                draft = rememberChatDraft(chat)
+                WorkspaceTheme {
+                    NativeChatScreen(state.value, chat, events::add, draft) { scope, query ->
+                        when {
+                            query == "models" -> "[]"
+                            query.startsWith("state") -> {
+                                reads.add(scope)
+                                if (scope == original.scope && !first) throw SyncFailure("Expired")
+                                first = false
+                                """{"status":"IDLE","revision":"r","connected":true,"imageInput":true,"approvals":[],"messages":[]}"""
+                            }
+                            else -> error("Unexpected action")
+                        }
+                    }
+                }
+            }
+            onNode(hasSetTextAction()).performTextInput("Keep my draft")
+            runOnIdle { draft.pictures.add(DraftPicture(byteArrayOf(), androidx.compose.ui.graphics.ImageBitmap(8, 8), "")) }
+            mainClock.advanceTimeBy(6000)
+            onNodeWithContentDescription("Send").assertIsNotEnabled()
+            onNodeWithText("Reconnect").performClick()
+            onNodeWithText("Waiting for the computer…").assertIsDisplayed()
+            assertEquals(listOf<TerminalsIntent>(TerminalsIntent.Reconnect), events)
+            state.value = state.value.copy(sharing = TerminalSharingStatus(
+                relay = app.ultima.domain.RelayState.ONLINE, starters = listOf(starter)))
+            onNodeWithTag("start-password").performTextInput("fixture")
+            onNodeWithText("Reconnect to chat").performClick()
+            waitForIdle()
+            val request = assertIs<TerminalsIntent.Project>(events.last())
+            assertEquals(original.device, request.device)
+            assertEquals(original, request.forChat)
+            assertEquals(app.ultima.domain.ProjectRequest(app.ultima.domain.ProjectOp.CODEX, "app", "thread"), request.request)
+            assertEquals("fixture", request.password)
+            state.value = state.value.copy(nativeChat = original.copy(scope = "C:new"))
+            onNode(hasSetTextAction()).assertTextContains("Keep my draft")
+            onNodeWithContentDescription("Attached image 1").assertIsDisplayed()
+            onNodeWithText("Reconnect").assertDoesNotExist()
+            onNodeWithContentDescription("Send").assertIsEnabled()
+            assertEquals("C:new", reads.last())
+            assertEquals(2, events.size)
+            state.value = state.value.copy(nativeChat = original.copy(scope = "C:other", thread = "other"))
+            onNodeWithText("Keep my draft").assertDoesNotExist()
+            onNodeWithContentDescription("Attached image 1").assertDoesNotExist()
+            onNodeWithText("Ask Codex…").assertIsDisplayed()
+        }
+
+    @OptIn(ExperimentalTestApi::class)
+    @org.junit.Test(timeout = 30000)
+    fun reconnectCanBeCancelledAndReusesAnUnlockedHostOnlyOnRequest() =
+        runDesktopComposeUiTest(width = 1170, height = 750) {
+            val chat = NativeChatTarget("pc", "app", "C:expired", "thread")
+            val state = mutableStateOf(TerminalsState(nativeChat = chat))
+            val events = mutableListOf<TerminalsIntent>()
+            setContent {
+                WorkspaceTheme {
+                    NativeChatScreen(state.value, chat, events::add) { _, _ -> throw SyncFailure("Expired") }
+                }
+            }
+            mainClock.advanceTimeBy(3000)
+            onNodeWithText("Reconnect").performClick()
+            onNodeWithText("Cancel").performClick()
+            onNodeWithText("Reconnect").assertIsEnabled()
+            val pc = app.ultima.domain.RemoteStarter("pc", "Office", password = true, remembered = true)
+            state.value = state.value.copy(sharing = TerminalSharingStatus(
+                relay = app.ultima.domain.RelayState.ONLINE, starters = listOf(pc)))
+            waitForIdle()
+            assertEquals(listOf<TerminalsIntent>(TerminalsIntent.Reconnect), events)
+            onNodeWithText("Reconnect").performClick()
+            waitForIdle()
+            onNodeWithTag("start-password").assertDoesNotExist()
+            val request = assertIs<TerminalsIntent.Project>(events.last())
+            assertEquals(chat, request.forChat)
+            assertEquals("", request.password)
+            assertEquals("thread", request.request.argument)
+            assertEquals(2, events.size)
+            state.value = state.value.copy(error = "Remote starts disabled")
+            onNodeWithText("Remote starts disabled").assertIsDisplayed()
+            onNodeWithText("Reconnect").assertIsEnabled()
+        }
+
+    @OptIn(ExperimentalTestApi::class)
+    @org.junit.Test(timeout = 30000)
     fun remoteChatRequestsProjectAccessOnlyOnOpen() = runDesktopComposeUiTest(width = 1230, height = 750) {
         val target = NativeChatTarget("mac", "project", "C:chat", "thread")
         val state = mutableStateOf(TerminalsState(nativeChat = target))
@@ -513,7 +606,7 @@ class DesktopControllerTest {
         assertTrue(requests.isEmpty())
         onAllNodesWithText("Results").onLast().performClick()
         val request = assertIs<TerminalsIntent.Project>(requests.single())
-        assertEquals(target, request.resultsForChat)
+        assertEquals(target, request.forChat)
         assertEquals(app.ultima.domain.ProjectRequest(app.ultima.domain.ProjectOp.RESULTS, target.project), request.request)
         state.value = state.value.copy(chatResultsScope = "P:grant")
         onNodeWithText("Remote.pdf").assertIsDisplayed()
@@ -638,6 +731,55 @@ class DesktopControllerTest {
             waitUntil(timeoutMillis = 3000) { counts[1] == 0 }
             onNodeWithText("Results").assertIsDisplayed()
             assertEquals(4, counts[4])
+        }
+
+    @OptIn(ExperimentalTestApi::class)
+    @org.junit.Test(timeout = 30000)
+    fun remoteShortMessageIsConfirmedAfterReconnectWithoutSendingTwice() =
+        runDesktopComposeUiTest(width = 1170, height = 750) {
+            val original = NativeChatTarget("pc", "app", "C:old", "thread")
+            val target = mutableStateOf(original)
+            val sent = java.util.concurrent.CopyOnWriteArrayList<String>()
+            val checks = java.util.concurrent.CopyOnWriteArrayList<Pair<String, String>>()
+            lateinit var draft: ChatDraft
+            setContent {
+                val chat = target.value
+                draft = rememberChatDraft(chat)
+                WorkspaceTheme {
+                    NativeChatScreen(TerminalsState(nativeChat = chat), chat, {}, draft) { grant, query ->
+                        when {
+                            query == "models" -> "[]"
+                            query.startsWith("state") -> {
+                                if (sent.isNotEmpty() && grant == original.scope) throw SyncFailure("Offline")
+                                """{"status":"IDLE","revision":"r","connected":true,"approvals":[],"messages":[]}"""
+                            }
+                            query.startsWith("receipt ") -> {
+                                checks += grant to query.substringAfter(' ')
+                                if (grant == original.scope) throw SyncFailure("Reply lost")
+                                "ok"
+                            }
+                            else -> {
+                                sent += query
+                                throw SyncFailure("Reply lost")
+                            }
+                        }
+                    }
+                }
+            }
+            onNode(hasSetTextAction()).performTextInput("Check this")
+            onNodeWithContentDescription("Send").performClick()
+            waitUntil(timeoutMillis = 3000) { sent.isNotEmpty() && !draft.busy.value }
+            mainClock.advanceTimeBy(6000)
+            onNodeWithText("Reconnect").assertExists()
+            assertEquals("Check this", draft.text.value)
+            target.value = original.copy(scope = "C:new")
+            waitForIdle()
+            assertEquals("", draft.text.value)
+            val parts = sent.single().split(' ')
+            assertEquals("last", parts.first())
+            assertEquals("0", parts[2])
+            assertEquals("C:new" to parts[1], checks.last())
+            onNodeWithText("Dismiss").assertDoesNotExist()
         }
 
     @Test

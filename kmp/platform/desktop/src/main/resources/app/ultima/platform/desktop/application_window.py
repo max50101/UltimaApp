@@ -71,6 +71,11 @@ translate = bind(X.XTranslateCoordinates, integer, ptr, xid, xid, integer, integ
 flush = bind(X.XFlush, integer, ptr)
 
 
+# Maximum width and height, frames per second, target kbit/s.
+PROFILES = {"low": (1280, 800, 9, 1300), "normal": (1600, 1000, 12, 2600),
+            "high": (1920, 1200, 18, 4200)}
+
+
 class Window:
     def __init__(self, target, control):
         self.display = open_display(None)
@@ -82,6 +87,7 @@ class Window:
             raise RuntimeError("Not a visible client")
         self.target, self.control = target, control
         self.pipeline = None
+        self.profile = PROFILES["normal"]
         self.streaming = False
         self.ended = False
         self.window.connect("state-changed", self.state_changed)
@@ -131,14 +137,16 @@ class Window:
             self.pixmap = name_pixmap(self.display, self.target)
             self.size = self.dimensions(self.pixmap)
         w, h = self.size
+        width, height, fps, bitrate = self.profile
         if not self.pipeline:
-            scale = min(1, 1600 / w, 1000 / h)
+            scale = min(1, width / w, height / h)
             ow, oh = (max(2, int(n * scale) // 2 * 2) for n in self.size)
             self.pipeline = Gst.parse_launch(
-                f"appsrc name=src format=time is-live=true caps=video/x-raw,format=BGRx,width={w},height={h},framerate=12/1 "
+                f"appsrc name=src format=time is-live=true caps=video/x-raw,format=BGRx,width={w},height={h},framerate={fps}/1 "
                 f"! videoscale ! video/x-raw,width={ow},height={oh},pixel-aspect-ratio=1/1 "
                 "! videoconvert ! video/x-raw,format=I420 "
-                "! x264enc tune=zerolatency speed-preset=ultrafast bitrate=2600 key-int-max=12 byte-stream=true threads=2 "
+                f"! x264enc name=encoder tune=zerolatency speed-preset=ultrafast bitrate={bitrate} "
+                f"key-int-max={fps} byte-stream=true threads=2 "
                 "! video/x-h264,profile=baseline,stream-format=byte-stream,alignment=au ! appsink name=sink sync=false")
             self.pipeline.set_state(Gst.State.PLAYING)
             self.count = 0
@@ -154,7 +162,7 @@ class Window:
         finally:
             destroy_image(image)
         buf = Gst.Buffer.new_wrapped(data)
-        buf.pts, buf.duration = self.count * Gst.SECOND // 12, Gst.SECOND // 12
+        buf.pts, buf.duration = self.count * Gst.SECOND // fps, Gst.SECOND // fps
         self.count += 1
         self.pipeline.get_by_name("src").emit("push-buffer", buf)
         sample = self.pipeline.get_by_name("sink").emit("try-pull-sample", Gst.SECOND)
@@ -178,10 +186,24 @@ class Window:
     def command(self, line):
         if line in ("watch", "idle"):
             self.streaming = line == "watch"
+            self.profile = PROFILES["normal"]
             if self.streaming and self.control and self.valid():
                 self.window.activate(timestamp())
             self.reset()
             self.down = False
+            return
+        # These only affect encoding. A view-only stream also needs loss recovery.
+        if self.streaming and line == "keyframe":
+            if self.pipeline:
+                request = Gst.Structure.new_empty("GstForceKeyUnit")
+                request.set_value("all-headers", True)
+                event = Gst.Event.new_custom(Gst.EventType.CUSTOM_UPSTREAM, request)
+                if not self.pipeline.get_by_name("encoder").get_static_pad("src").send_event(event):
+                    self.reset()
+            return
+        if self.streaming and line.startswith("quality ") and line[8:] in PROFILES:
+            self.profile = PROFILES[line[8:]]
+            self.reset()  # new SPS/PPS and key frame at the new size
             return
         if not self.streaming or not self.control or not self.valid():
             return
@@ -313,6 +335,11 @@ def main(request=None, allow_control=False):
             os._exit(1)
 
     def tick():
+        interval = 1000 // current.profile[2] if current and current.streaming else 83
+        if interval != tick.interval:
+            tick.interval = interval
+            GLib.timeout_add(interval, tick)
+            return False
         try:
             if current:
                 if not current.valid():
@@ -393,7 +420,8 @@ def main(request=None, allow_control=False):
 
         GLib.timeout_add(350, find)
     GLib.io_add_watch(0, GLib.IO_IN | GLib.IO_HUP, receive)
-    GLib.timeout_add(83, tick)
+    tick.interval = 83
+    GLib.timeout_add(tick.interval, tick)
     Gtk.main()
     if current:
         current.reset()
