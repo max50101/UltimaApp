@@ -47,9 +47,9 @@ class DesktopSyncTransport(
     private val clients = mutableMapOf<Pair<ServerConnection, String>, HttpClient>()
     private val selection = Mutex()
     private class Route(val connection: ServerConnection, val bridge: String, val client: HttpClient,
-                        val measured: Long, val label: String)
+                        val measured: Long, val name: String, val millis: Long)
     @Volatile private var route: Route? = null
-    internal val routeLabel get() = route?.label.orEmpty()
+    internal val routeLabel get() = route?.let { "${it.name} · ${it.millis} ms" }.orEmpty()
     private val routes = mutableMapOf<String, String>()
 
     /** Only paired LAN origins can use a bridge. CONNECT preserves the TLS name and pin. */
@@ -136,13 +136,13 @@ class DesktopSyncTransport(
         }
 
     // Only probe unauthenticated health. Never replay a mutation on another route.
-    private suspend fun client(connection: ServerConnection): Pair<String, HttpClient> {
+    private suspend fun client(connection: ServerConnection): Triple<String, HttpClient, String> {
         val origin = origin(connection)
         val bridge = vpnAddress(connection).orEmpty()
-        if (bridge.isEmpty()) return origin to endpoint(connection, origin, "")
+        if (bridge.isEmpty()) return Triple(origin, endpoint(connection, origin, ""), "Direct")
         return selection.withLock {
             route?.takeIf { it.connection == connection && it.bridge == bridge &&
-                System.nanoTime() - it.measured < 10_000_000_000L }?.let { return@withLock origin to it.client }
+                System.nanoTime() - it.measured < 10_000_000_000L }?.let { return@withLock Triple(origin, it.client, it.name) }
             var start = 0L
             val address = verifiedRoute(bridge) { candidate ->
                 val target = endpoint(connection, origin, candidate)
@@ -158,8 +158,8 @@ class DesktopSyncTransport(
             val end = System.nanoTime()
             val label = if (address.isEmpty()) "LAN" else "VPN"
             val target = endpoint(connection, origin, address)
-            route = Route(connection, bridge, target, end, "$label · ${(end - start) / 1_000_000} ms")
-            origin to target
+            route = Route(connection, bridge, target, end, label, (end - start) / 1_000_000)
+            Triple(origin, target, label)
         }
     }
 
@@ -605,7 +605,7 @@ class DesktopSyncTransport(
         protocol: Int,
         session: suspend (TerminalStream) -> Unit,
     ) {
-        val (origin, client) = client(connection)
+        val (origin, client, routeName) = client(connection)
         var opened = false
         try {
             client.webSocket(
@@ -648,6 +648,7 @@ class DesktopSyncTransport(
                     }
                     session(
                         object : TerminalStream {
+                            override val routeName = routeName
                             override val incoming: ReceiveChannel<TerminalFrame> = frames
 
                             override suspend fun send(frame: TerminalFrame) =

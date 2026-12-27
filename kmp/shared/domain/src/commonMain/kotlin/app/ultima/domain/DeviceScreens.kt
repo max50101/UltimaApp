@@ -113,6 +113,9 @@ sealed interface ScreenInput {
             }
 }
 
+/** Highest preference among viewers wins. Congestion may still reduce the source rate. */
+enum class ScreenQuality { PERFORMANCE, BALANCED, QUALITY }
+
 /** Pictures of and input to one screen, the same for a screen of this computer and of another. */
 interface DeviceScreenIo {
     /**
@@ -133,6 +136,7 @@ interface DeviceScreenIo {
 
     /** The largest requested quality is shared by all viewers of a single recording. */
     fun videoAt(hd: Boolean): Flow<ScreenVideoUnit> = video
+    fun videoAt(quality: ScreenQuality): Flow<ScreenVideoUnit> = videoAt(quality == ScreenQuality.QUALITY)
 
     /** A slow delivery path or oversized frame can require a smaller recording. */
     fun videoCongested() = requestKeyFrame()

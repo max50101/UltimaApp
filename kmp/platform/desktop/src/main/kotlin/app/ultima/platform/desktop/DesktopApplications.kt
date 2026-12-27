@@ -55,7 +55,7 @@ class DesktopApplications internal constructor(private val launcher: suspend (Li
                     (width.toInt() * scale).toInt().coerceAtLeast(2),
                     (height.toInt() * scale).toInt().coerceAtLeast(2), true,
                 )
-                val io = WindowIo(input == "1")
+                val io = WindowIo(input == "1") { process.destroyForcibly() }
                 selected.value = WindowOffer(screen, input == "1", io)
                 io.read(process, stream)
             }
@@ -102,12 +102,19 @@ internal fun windowTextKeys(text: String): String = text.codePoints().toArray().
 internal class WindowVideoQuality(private val offer: (String) -> Boolean) {
     private val levels = listOf("low", "normal", "high")
     private var level = 1
+    private var ceiling = levels.lastIndex
     private var nextUpgrade = 0L
     private var lastRequest: Long? = null
 
     @Synchronized
-    fun start(now: Long) {
-        level = 1
+    fun start(now: Long, mode: ScreenQuality = ScreenQuality.BALANCED) {
+        ceiling = if (mode == ScreenQuality.PERFORMANCE) 0 else levels.lastIndex
+        val initial = when (mode) {
+            ScreenQuality.PERFORMANCE -> 0
+            ScreenQuality.BALANCED -> 1
+            ScreenQuality.QUALITY -> levels.lastIndex
+        }
+        level = if (initial == 1 || offer("quality " + levels[initial])) initial else 1
         nextUpgrade = now + 12_000
         lastRequest = null
     }
@@ -127,17 +134,28 @@ internal class WindowVideoQuality(private val offer: (String) -> Boolean) {
 
     @Synchronized
     fun frame(now: Long) {
-        if (level < levels.lastIndex && now >= nextUpgrade && offer("quality " + levels[level + 1])) {
+        if (level < ceiling && now >= nextUpgrade && offer("quality " + levels[level + 1])) {
             level++
             nextUpgrade = now + 30_000
         }
     }
 }
 
-private class WindowIo(private val control: Boolean) : DeviceScreenIo {
+private class WindowIo(private val control: Boolean, private val stopCapture: () -> Unit) : DeviceScreenIo {
     override val frames = emptyFlow<ScreenPicture>()
     private val packets = MutableSharedFlow<ScreenVideoUnit>(extraBufferCapacity = 8)
-    override val video = packets.asSharedFlow()
+    override val video get() = videoAt(ScreenQuality.BALANCED)
+
+    // DesktopScreenSharing runs one recording per window, combining all viewer preferences.
+    override fun videoAt(quality: ScreenQuality): Flow<ScreenVideoUnit> = packets
+        .onSubscription {
+            commands.send("watch")
+            this@WindowIo.quality.start(now(), quality)
+        }
+        .onCompletion {
+            // Never leave capture running without a viewer if the helper stopped reading.
+            if (packets.subscriptionCount.value == 0 && commands.trySend("idle").isFailure) stopCapture()
+        }
     private val commands = Channel<String>(128)
     private val quality = WindowVideoQuality { commands.trySend(it).isSuccess }
     private fun now() = System.nanoTime() / 1_000_000
@@ -179,12 +197,6 @@ private class WindowIo(private val control: Boolean) : DeviceScreenIo {
                 // The picker was closed.
             }
         }
-        val demand = launch {
-            packets.subscriptionCount.map { it > 0 }.distinctUntilChanged().collect {
-                if (it) quality.start(now())
-                commands.send(if (it) "watch" else "idle")
-            }
-        }
         try {
             var sequence = 0L
             var waitingForKey = true
@@ -200,7 +212,6 @@ private class WindowIo(private val control: Boolean) : DeviceScreenIo {
                 if (waitingForKey) videoCongested() else quality.frame(now())
             }
         } finally {
-            demand.cancel()
             writer.cancel()
         }
     }

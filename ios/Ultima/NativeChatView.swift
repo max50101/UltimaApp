@@ -9,44 +9,21 @@ struct NativeChatTarget: Identifiable {
     let title: String
 }
 
-private struct ChatSnapshot: Decodable {
-    struct Message: Decodable {
-        let role: String
-        let text: String
-        let images: Int
-        let id: String?
-        let photos: [String]?
-        let pictures: [String]?
-        let at: Double?
-        var files: [PublishedResult] {
-            (photos ?? pictures ?? []).compactMap { (try? PublishedResult.parse($0))?.first }
-        }
+private extension ChatSnapshot.Message {
+    var files: [PublishedResult] {
+        (photos ?? pictures ?? []).compactMap { (try? PublishedResult.parse($0))?.first }
     }
-    struct Approval: Decodable, Identifiable {
-        let token: String
-        var id: String { token }
-        let kind: String
-        let reason: String?
-        let details: String
-        let choices: [String]
-    }
-    let revision: String
-    let history: String?
-    let activity: String?
-    let model: String?
-    let effort: String?
-    let tokens: Int?
-    let contextWindow: Int?
-    let sandbox: String?
-    let accessPicker: Bool?
-    let imageInput: Bool?
-    let active: String?
-    let connected: Bool
-    let status: String
-    let error: String?
-    let earlier: Bool
-    let messages: [Message]
-    let approvals: [Approval]
+}
+
+private struct TranscriptRow: Identifiable {
+    let id: String
+    let item: ChatSnapshot.Message
+}
+
+private struct TranscriptGeometry: Equatable {
+    let height: CGFloat
+    let viewport: CGFloat
+    let atEnd: Bool
 }
 
 private struct ChatModel: Decodable, Identifiable {
@@ -69,8 +46,10 @@ struct NativeChatView: View {
     @State private var busy = false
     @State private var gallery = false
     @State private var ending = false
+    @State private var stoppingTurn: String?
     @State private var failure: String?
     @State private var following = true
+    @State private var scrolling = false
     @State private var images: [ChatAttachment] = []
     @State private var photo: PhotosPickerItem?
     @State private var choosingPhoto = false
@@ -174,6 +153,11 @@ struct NativeChatView: View {
             .confirmationDialog("Stop Codex on \(target.host) for all viewers?", isPresented: $ending, titleVisibility: .visible) {
                 Button("End session", role: .destructive) { act(["op": "close"]) }
             }
+            .confirmationDialog("Stop this task and clear the queue?", isPresented: Binding(
+                get: { stoppingTurn != nil }, set: { if !$0 { stoppingTurn = nil } }
+            ), titleVisibility: .visible, presenting: stoppingTurn) { turn in
+                Button("Stop and clear queue", role: .destructive) { act(["op": "interrupt", "turn": turn]) }
+            }
             .task(id: polling) {
                 guard polling else { return }
                 do {
@@ -182,7 +166,7 @@ struct NativeChatView: View {
                         let reply = try await stream.results(target.id, query)
                         try Task.checkCancellation()
                         if reply != "same" {
-                            view = try JSONDecoder().decode(ChatSnapshot.self, from: Data(reply.utf8))
+                            view = try ChatSnapshot.decode(reply, previous: view)
                         }
                         try await Task.sleep(for: .milliseconds(view?.active == nil ? 2500 : 850))
                     }
@@ -201,10 +185,11 @@ struct NativeChatView: View {
     private func loadEarlier(_ state: ChatSnapshot, reader: ScrollViewProxy) async {
         guard let cursor = (older ?? state).history, !loading else { return }
         loading = true
+        following = false
         defer { loading = false }
         do {
             let raw = try await stream.results(target.id, "history " + cursor)
-            let page = try JSONDecoder().decode(ChatSnapshot.self, from: Data(raw.utf8))
+            let page = try ChatSnapshot.decode(raw)
             let anchor = (previous.first ?? state.messages.first)?.id
             let seen = Set((previous + state.messages).compactMap(\.id))
             previous = page.messages.filter { !seen.contains($0.id ?? "") } + previous
@@ -219,6 +204,9 @@ struct NativeChatView: View {
     private func transcript(_ state: ChatSnapshot) -> some View {
         let recent = Set(state.messages.compactMap(\.id))
         let messages = previous.filter { !recent.contains($0.id ?? "") } + state.messages
+        let rows = messages.enumerated().map { index, item in
+            TranscriptRow(id: item.id ?? "message-\(index)", item: item)
+        }
         return ScrollViewReader { reader in
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 18) {
@@ -231,22 +219,33 @@ struct NativeChatView: View {
                         Label("What should we work on?", systemImage: "chevron.left.forwardslash.chevron.right")
                             .font(.title2.bold()).padding(.top, 40)
                     }
-                    ForEach(messages.indices, id: \.self) { index in
-                        message(messages[index]).id(messages[index].id ?? "message-\(index)")
-                    }
+                    ForEach(rows) { row in message(row.item) }
                     ForEach(state.approvals) { request in approval(request) }
                     Color.clear.frame(height: 1).id("end")
-                        .onAppear { following = true }
-                        .onDisappear { following = false }
                 }.padding(16)
             }
+            .defaultScrollAnchor(.bottom, for: .initialOffset)
             .scrollDismissesKeyboard(.interactively)
-            .onChange(of: state.revision, initial: true) {
-                if following && !loading { reader.scrollTo("end", anchor: .bottom) }
+            .onScrollPhaseChange { _, phase in
+                scrolling = phase == .tracking || phase == .interacting || phase == .decelerating
+            }
+            .onScrollGeometryChange(for: TranscriptGeometry.self) { geometry in
+                TranscriptGeometry(height: geometry.contentSize.height, viewport: geometry.containerSize.height,
+                                   atEnd: geometry.contentSize.height - geometry.visibleRect.maxY <= 48)
+            } action: { old, new in
+                guard !loading else { return }
+                if scrolling {
+                    following = new.atEnd
+                } else if following && (old.height != new.height || old.viewport != new.viewport) {
+                    reader.scrollTo("end", anchor: .bottom)
+                }
             }
             .overlay(alignment: .bottomTrailing) {
                 if !following {
-                    Button("Latest", systemImage: "arrow.down") { reader.scrollTo("end", anchor: .bottom) }
+                    Button("Latest", systemImage: "arrow.down") {
+                        following = true
+                        reader.scrollTo("end", anchor: .bottom)
+                    }
                         .labelStyle(.iconOnly).buttonStyle(.borderedProminent).buttonBorderShape(.circle).padding()
                 }
             }
@@ -269,7 +268,7 @@ struct NativeChatView: View {
             }
             if !item.text.isEmpty {
                 if user { Text(verbatim: item.text).textSelection(.enabled) }
-                else { ChatMarkdown(source: item.text) { gallery = true } }
+                else { ChatMarkdown(source: item.text) { gallery = true }.equatable() }
             }
             ForEach(files) { file in ChatPicture(stream: stream, scope: target.id, file: file, sent: user) }
             if item.images > files.count { Label("Images · \(item.images)", systemImage: "photo").font(.caption) }
@@ -345,6 +344,32 @@ struct NativeChatView: View {
         }.font(.caption).padding(.horizontal, 4)
     }
 
+    private var canSubmit: Bool {
+        enabled && (view?.active != nil || view?.status == "IDLE") && !reading &&
+            (!images.isEmpty || !draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty) &&
+            input.utf16.count <= 65536
+    }
+
+    @ViewBuilder private var queueMenu: some View {
+        if let queued = view?.queued, !queued.isEmpty {
+            Menu {
+                ForEach(queued) { item in
+                    let preview = item.text.isEmpty ? "Images · \(item.images)" : item.text
+                    Button("Remove · \(preview)", systemImage: "trash", role: .destructive) {
+                        act(["op": "unqueue", "id": item.id])
+                    }.disabled(!enabled)
+                }
+            } label: {
+                HStack {
+                    Label("Queued · \(queued.count)", systemImage: "list.bullet")
+                    Text(queued[0].text).lineLimit(1).foregroundStyle(.secondary)
+                    Spacer()
+                    Image(systemName: "chevron.down")
+                }.font(.caption).padding(.horizontal, 6)
+            }
+        }
+    }
+
     private var composer: some View {
         VStack(spacing: 8) {
             if let issue {
@@ -352,6 +377,7 @@ struct NativeChatView: View {
             }
             if reading { ProgressView() }
             if busy && progress > 0 { ProgressView(value: progress) }
+            queueMenu
             if !images.isEmpty { attachments.disabled(busy) }
             if input.utf16.count > 65536 { Text("Message and files are too long").font(.footnote).foregroundStyle(.red) }
             TextField(view?.active == nil ? "Ask Codex…" : "Add instructions…", text: $draft, axis: .vertical)
@@ -372,7 +398,18 @@ struct NativeChatView: View {
                 Spacer()
                 if busy { ProgressView() }
                 if let turn = view?.active {
-                    Button("Stop", systemImage: "stop.fill") { act(["op": "interrupt", "turn": turn]) }
+                    if let limit = view?.queueLimit, limit > 0 {
+                        Button("Queue") {
+                            act(["op": "queue", "turn": turn, "text": input], attachments: images)
+                        }
+                        .keyboardShortcut(.tab, modifiers: [])
+                        .accessibilityHint("Send as a new task after Codex finishes")
+                        .disabled(!canSubmit || (view?.queued?.count ?? 0) >= limit)
+                    }
+                    Button("Stop", systemImage: "stop.fill") {
+                        if view?.queued?.isEmpty == false { stoppingTurn = turn }
+                        else { act(["op": "interrupt", "turn": turn]) }
+                    }
                         .disabled(!enabled).labelStyle(.iconOnly)
                 }
                 Button(view?.active == nil ? "Send" : "Steer", systemImage: "arrow.up") {
@@ -388,9 +425,7 @@ struct NativeChatView: View {
                     act(fields, attachments: images)
                 }
                 .labelStyle(.iconOnly).buttonStyle(.borderedProminent).buttonBorderShape(.circle)
-                .disabled(!enabled || (view?.active == nil && view?.status != "IDLE") ||
-                          reading || (images.isEmpty && draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty) ||
-                          input.utf16.count > 65536)
+                .disabled(!canSubmit)
             }.font(.subheadline)
             accessRow
         }.padding(12).background(Color(uiColor: .secondarySystemGroupedBackground), in: .rect(cornerRadius: 22))
@@ -409,7 +444,8 @@ struct NativeChatView: View {
                 let photos = attachments.compactMap { $0.image?.base64EncodedString() }
                 if !photos.isEmpty { values["images"] = photos }
                 let bytes = try JSONSerialization.data(withJSONObject: values, options: [.withoutEscapingSlashes])
-                if bytes.count <= 960 {
+                let queueAction = fields["op"] == "queue" || fields["op"] == "unqueue"
+                if bytes.count <= 960 && !queueAction {
                     guard try await stream.results(target.id, String(decoding: bytes, as: UTF8.self)) == "ok"
                     else { throw StartError.invalid }
                 } else {
@@ -422,8 +458,14 @@ struct NativeChatView: View {
                         let last = end == encoded.count
                         let part = String(decoding: encoded[offset..<end], as: UTF8.self)
                         let query = (last ? "last " : "part ") + "\(id) \(offset) " + part
-                        guard try await stream.results(target.id, query) == (last ? "ok" : "next")
-                        else { throw StartError.invalid }
+                        do {
+                            guard try await stream.results(target.id, query) == (last ? "ok" : "next")
+                            else { throw StartError.invalid }
+                        } catch {
+                            // Never replay the executable fragment when only the acknowledgement was lost.
+                            guard last, queueAction, try await stream.results(target.id, "receipt " + id) == "ok"
+                            else { throw error }
+                        }
                     }
                 }
                 if fields["text"] != nil {

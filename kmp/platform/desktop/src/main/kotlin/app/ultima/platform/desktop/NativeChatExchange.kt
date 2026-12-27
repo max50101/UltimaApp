@@ -28,7 +28,7 @@ internal class NativeChatExchange(private val chat: CodexConversation) {
         try {
             val view = chat.state.value
             if (!view.connected || view.status != CodexChatState.IDLE || view.activeTurn != null ||
-                view.approvals.isNotEmpty() || chat.output == null ||
+                view.approvals.isNotEmpty() || view.queued.isNotEmpty() || chat.output == null ||
                 lastPoll?.let { System.nanoTime() - it < 10_000_000_000L } == true) return false
             if (!allowed() || chat.state.value !== view) return false
             chat.close()
@@ -151,6 +151,8 @@ internal class NativeChatExchange(private val chat: CodexConversation) {
                             chat.send(field("text"), model, action["effort"]?.jsonPrimitive?.content, images(), access)
                         }
                         "steer" -> chat.steer(field("turn"), field("text"), images())
+                        "queue" -> chat.enqueue(field("turn"), field("text"), images(), allowed)
+                        "unqueue" -> chat.unqueue(field("id"))
                         "interrupt" -> chat.interrupt(field("turn"))
                         "decide" -> chat.decide(field("token"), CodexDecision.valueOf(field("decision")))
                         "close" -> chat.close()
@@ -204,6 +206,16 @@ internal class NativeChatExchange(private val chat: CodexConversation) {
             put("revision", revision)
             put("imageInput", true)
             put("accessPicker", true)
+            put("queueLimit", QUEUE_LIMIT)
+            putJsonArray("queued") {
+                view.queued.forEach { row ->
+                    addJsonObject {
+                        put("id", row.id)
+                        put("text", row.text)
+                        put("images", row.images)
+                    }
+                }
+            }
             put("tokens", view.tokens)
             put("contextWindow", view.contextWindow)
             if (view.activeTurn == null && view.reply != null) put("reply", view.reply)

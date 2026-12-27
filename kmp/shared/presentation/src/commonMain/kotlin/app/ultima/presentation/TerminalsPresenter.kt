@@ -14,6 +14,7 @@ import app.ultima.domain.KeyTrust
 import app.ultima.domain.TerminalFolder
 import app.ultima.domain.TerminalCommands
 import app.ultima.domain.ApplicationWindows
+import app.ultima.domain.ScreenQuality
 import app.ultima.domain.AppAccess
 import app.ultima.domain.DesktopApp
 import app.ultima.domain.DeviceScreen
@@ -73,6 +74,7 @@ data class PaneScreen(
     val owner: String? = null,
     /** Taps, swipes and keys are passed on. Always for this computer's own emulators. */
     val control: Boolean = true,
+    val appQuality: ScreenQuality = ScreenQuality.BALANCED,
 ) {
     val application: Boolean get() = owner != null && key.substringAfterLast(':').startsWith("app-")
 }
@@ -499,10 +501,10 @@ class TerminalsPresenter(
         }
 
     /** The video of an emulator in the pane, for as long as it is collected; follows it like [frames]. */
-    fun video(key: String, hd: Boolean = false): Flow<ScreenVideoUnit> =
+    fun video(key: String, hd: Boolean = false, appQuality: ScreenQuality? = null): Flow<ScreenVideoUnit> =
         flow {
             while (true) {
-                io(key)?.videoAt(hd)?.let { emitAll(it) }
+                io(key)?.let { emitAll(if (appQuality != null) it.videoAt(appQuality) else it.videoAt(hd)) }
                 delay(500)
             }
         }

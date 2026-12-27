@@ -75,10 +75,11 @@ enum ChatBlock: Equatable {
     }
 }
 
-struct ChatMarkdown: View {
+struct ChatMarkdown: View, Equatable {
     let source: String
     let results: () -> Void
-    @State private var blocks: [ChatBlock] = []
+
+    nonisolated static func == (lhs: Self, rhs: Self) -> Bool { lhs.source == rhs.source }
 
     private func inline(_ value: String) -> Text {
         let options = AttributedString.MarkdownParsingOptions(interpretedSyntax: .inlineOnlyPreservingWhitespace)
@@ -134,6 +135,8 @@ struct ChatMarkdown: View {
     }
 
     var body: some View {
+        // Measure the real content on the first layout pass, even when a lazy row reappears.
+        let blocks = ChatBlock.parse(source)
         VStack(alignment: .leading, spacing: 10) {
             ForEach(blocks.indices, id: \.self) { i in block(blocks[i]) }
         }.textSelection(.enabled)
@@ -142,6 +145,5 @@ struct ChatMarkdown: View {
             results()
             return .handled
         })
-        .task(id: source) { blocks = ChatBlock.parse(source) }
     }
 }

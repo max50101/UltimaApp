@@ -14,6 +14,28 @@ final class TerminalTests: XCTestCase {
         XCTAssertThrowsError(try ProjectPulse.decode("\(project) \(thread) WORKING invalid"))
     }
 
+    func testRunningChatKeepsTranscriptAcrossEmptyUpdatesWithoutFreezingTheQueue() throws {
+        let first = try ChatSnapshot.decode("""
+        {"revision":"1","connected":true,"status":"RUNNING","active":"t","earlier":false,"approvals":[],
+         "messages":[{"id":"t:0","role":"USER","text":"Hello","images":0}]}
+        """)
+        XCTAssertNil(first.queueLimit)
+        let empty = """
+        {"revision":"2","connected":true,"status":"RUNNING","active":"t","earlier":false,"approvals":[],
+         "activity":"Thinking","messages":[],"queueLimit":5,"queued":[{"id":"q","text":"Later","images":1}]}
+        """
+        let waiting = try ChatSnapshot.decode(empty, previous: first)
+        XCTAssertEqual(waiting.messages.first?.id, "t:0")
+        XCTAssertEqual(waiting.activity, "Thinking")
+        XCTAssertEqual(waiting.queued?.first?.text, "Later")
+        XCTAssertTrue(try ChatSnapshot.decode(empty).messages.isEmpty)
+        let completed = try ChatSnapshot.decode("""
+        {"revision":"3","connected":true,"status":"IDLE","earlier":false,"approvals":[],
+         "messages":[{"id":"t:1","role":"ASSISTANT","text":"Done","images":0}]}
+        """, previous: waiting)
+        XCTAssertEqual(completed.messages.map(\.text), ["Done"])
+    }
+
     func testChatAttachmentRequiresTheRightTicketAndRejectsDuplicateRequests() throws {
         let desktop = Curve25519.Signing.PrivateKey(), phone = Curve25519.Signing.PrivateKey()
         func peer(_ key: Curve25519.Signing.PrivateKey) -> PeerKeys {

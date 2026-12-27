@@ -663,9 +663,14 @@ class TerminalSharingTest {
         assertEquals("Android", android.name)
         assertEquals("ready", viewer.results(source, "D:" + android.id, "status"))
         assertFailsWith<SyncFailure> { viewer.results(source, "D:" + android.id, "attach :app Pixel_9 emulator-5554") }
-        assertFailsWith<SyncFailure> { viewer.results(source, "C:" + android.id, "state") }
+        assertTrue(assertFailsWith<SyncFailure> { viewer.results(source, "C:" + android.id, "state") }.accessDenied)
+        assertNull(viewer.status.value.chatPing)
         delay(5_200)
         val chat = viewer.projects(source, "", ProjectRequest(ProjectOp.CODEX, projectId)).rows.single()
+        assertEquals("same", viewer.results(source, "C:" + chat.id, "state v1"))
+        val ping = checkNotNull(viewer.status.value.chatPing)
+        assertEquals(source, ping.device)
+        assertTrue(ping.millis >= 1)
         val attachment = "part $projectId 0 " + chunk.take(240_000)
         assertFailsWith<SyncFailure> { viewer.results(source, "C:$sessionId", attachment) }
         assertEquals("next", viewer.results(source, "C:" + chat.id, attachment))
@@ -795,6 +800,7 @@ class TerminalSharingTest {
                             override fun projectActivity() = listOf(activity, activity.copy(project = hiddenId))
                             override suspend fun codex(thread: String, grant: String, query: String, viewer: String, allowed: suspend () -> Boolean): String {
                                 check(thread == sessionId && viewer == laptop.deviceId && allowed())
+                                if (query == "state v1") return "same"
                                 check(query == "part $projectId 0 " + chunk.take(240_000))
                                 return "next"
                             }

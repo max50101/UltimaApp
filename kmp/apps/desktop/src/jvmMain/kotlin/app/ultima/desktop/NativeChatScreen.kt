@@ -149,6 +149,8 @@ private fun ChatWorkspace(
     var pending by chatDraft.pending
     var busy by chatDraft.busy
     var paused by remember { mutableStateOf(false) }
+    var accessDenied by remember { mutableStateOf(false) }
+    val relayDown = target.device != null && state.sharing.linked && state.sharing.relay != RelayState.ONLINE
     var waitingForHost by remember { mutableStateOf(false) }
     var retryingRead by remember { mutableStateOf(false) }
     var refreshAfterAction by chatDraft.refreshAfterAction
@@ -172,9 +174,19 @@ private fun ChatWorkspace(
     val title = chats.find { it.id == target.thread }?.name
     val firstPrompt = view?.rows("messages")?.firstOrNull { it.value("role") == "USER" }?.value("text")
     val heading = title?.takeUnless { it == "New chat" } ?: firstPrompt?.take(64) ?: "New chat"
-    val connected = !paused && !retryingRead && view?.value("connected") == "true"
+    val connected = !relayDown && !paused && !retryingRead && view?.value("connected") == "true"
+    val ping = state.sharing.chatPing?.takeIf { connected && it.device == target.device }
+    val quality = ping?.let {
+        when {
+            it.millis < 150 -> "Good"
+            it.millis < 400 -> "Fair"
+            else -> "Slow"
+        }
+    }
     val signal = when {
         !connected -> colors.onSurfaceVariant
+        quality == "Slow" -> colors.error
+        quality == "Fair" -> if (dark) Color(0xFFFFC266) else Color(0xFF976000)
         dark -> Color(0xFF65DAA5)
         else -> Color(0xFF159668)
     }
@@ -220,7 +232,15 @@ private fun ChatWorkspace(
     suspend fun refresh() {
         val revision = view?.value("revision")
         val response = fetch(if (revision == null) "state" else "state $revision")
-        if (response != "same") view = Json.parseToJsonElement(response).jsonObject
+        if (response != "same") {
+            val fresh = Json.parseToJsonElement(response).jsonObject
+            view = fresh
+            // Retain only the visible transcript, never a revision, cursor or actionable approval.
+            if (target.device != null) chatDraft.transcript = buildJsonObject {
+                put("messages", fresh.getValue("messages"))
+                put("approvals", JsonArray(emptyList()))
+            }
+        }
         // Poll only the receipt after a lost reply. A renewed grant for this thread
         // may confirm it even if the previous connection died during the send.
         val delivery = pending ?: return
@@ -237,12 +257,12 @@ private fun ChatWorkspace(
         } else failure = unconfirmedAction(delivery.op)
     }
     fun act(action: JsonObject, success: () -> Unit = {}) {
-        if (busy || pending != null || paused || retryingRead) return
+        if (busy || pending != null || paused || retryingRead || relayDown) return
         busy = true
         failure = null
         val op = action.value("op")
         // A submitted message belongs to the chat even during a visit to Settings.
-        val scope = if (op == "send" || op == "steer") chatDraft.scope else jobs
+        val scope = if (op == "send" || op == "steer" || op == "queue") chatDraft.scope else jobs
         scope.launch {
             try {
                 gate.withLock {
@@ -269,36 +289,53 @@ private fun ChatWorkspace(
         }
     }
     // A failed read after a successful send must never be treated as a failed send.
-    LaunchedEffect(paused, gallery, view?.value("active"), refreshAfterAction) {
-        if (paused || gallery) return@LaunchedEffect
+    val localPaused = target.device == null && paused
+    LaunchedEffect(gallery, relayDown, waitingForHost, accessDenied, localPaused, refreshAfterAction) {
+        if (gallery || waitingForHost || accessDenied || localPaused) return@LaunchedEffect
+        if (relayDown) {
+            paused = true
+            return@LaunchedEffect
+        }
         var retries = 0
+        var backoff = 4_000L
         while (isActive) {
             try {
                 gate.withLock { refresh() }
                 retries = 0
+                backoff = 4_000L
+                paused = false
                 retryingRead = false
             } catch (e: CancellationException) { throw e }
-            catch (_: Exception) {
-                if (target.device != null && retries++ < 2) {
+            catch (e: Exception) {
+                val denied = e is SyncFailure && e.accessDenied
+                if (target.device != null && !denied && !paused && retries < 2) {
                     retryingRead = true
+                    retries++
                     delay(750L * retries)
                     continue
                 }
                 retryingRead = false
                 paused = true
-                break
+                if (target.device == null || denied) {
+                    accessDenied = denied
+                    break
+                }
+                // Retry only state reads with the existing grant. A relay return wakes this immediately.
+                delay(backoff)
+                backoff = (backoff * 2).coerceAtMost(32_000L)
+                continue
             }
             delay(if (view?.value("active") == null) 2000L else if (target.device == null) 160L else 450L)
         }
     }
-    LaunchedEffect(view != null) {
-        if (view == null) return@LaunchedEffect
+    LaunchedEffect(view != null, paused) {
+        if (view == null || paused) return@LaunchedEffect
         try { models = Json.parseToJsonElement(fetch("models")).jsonArray.map { it.jsonObject } }
         catch (e: CancellationException) { throw e }
         catch (_: Exception) { /* Default model remains available. */ }
     }
-    LaunchedEffect(resultsScope, view?.value("active"), gallery, inspector, refreshResults) {
-        if (resultsScope == null || gallery) return@LaunchedEffect
+    LaunchedEffect(resultsScope, view?.value("active"), gallery, inspector, refreshResults, paused) {
+        if (resultsScope == null || gallery || paused) return@LaunchedEffect
         while (isActive) {
             try {
                 val listed = PublishedFile.parse(fetch("list"))
@@ -368,7 +405,13 @@ private fun ChatWorkspace(
                             Box(Modifier.size(8.dp).background(signal, CircleShape))
                             Text(if (!connected) (if (retryingRead || (view == null && !paused)) "Connecting…" else "Disconnected")
                                 else listOfNotNull(project?.name, host, project?.detail?.takeIf { it.isNotBlank() }).joinToString(" · "),
-                                fontSize = 12.sp, color = colors.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                Modifier.weight(1f, fill = false), fontSize = 12.sp, color = colors.onSurfaceVariant,
+                                maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            if (ping != null) {
+                                val route = state.sharing.streamRoute.takeIf { it.isNotBlank() }
+                                Text(listOfNotNull(route, "${ping.millis} ms", quality).joinToString(" · "),
+                                    color = signal, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            }
                         }
                     }
                     Row(Modifier.background(colors.surfaceVariant, RoundedCornerShape(12.dp))
@@ -422,13 +465,16 @@ private fun ChatWorkspace(
                     !paused && pending != null -> "Checking delivery…"
                     !paused -> failure ?: state.error ?: view?.value("error")
                     waitingForHost && starter == null -> "Waiting for the computer…"
+                    waitingForHost -> "Reconnecting to chat…"
                     state.busy -> "Reconnecting to chat…"
                     state.error != null -> state.error
-                    target.device != null && starter == null -> "Computer offline or remote starts disabled."
+                    accessDenied -> "Chat access expired or was revoked. Reconnect to request access."
+                    target.device != null -> "Connection lost. Retrying automatically…"
                     else -> "Chat disconnected. Reconnect to continue this conversation."
                 }
                 if (error != null) Row(Modifier.padding(12.dp), verticalAlignment = Alignment.CenterVertically) {
-                    Text(error, Modifier.weight(1f), color = if (waitingForHost || state.busy || (!paused && pending != null)) colors.onSurfaceVariant else colors.error)
+                    Text(error, Modifier.weight(1f), color = if (waitingForHost || state.busy || (!paused && pending != null) ||
+                        (paused && target.device != null && !accessDenied && state.error == null)) colors.onSurfaceVariant else colors.error)
                     if (paused && waitingForHost && starter == null) {
                         TextButton({ waitingForHost = false }) { Text("Cancel") }
                     } else if (paused) {
@@ -442,9 +488,9 @@ private fun ChatWorkspace(
                     } else if (failure != null) TextButton({ failure = null }) { Text("Dismiss") }
                 }
                 Box(Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) {
-                    val current = view
+                    val current = view ?: chatDraft.transcript
                     if (current == null && !paused) CircularProgressIndicator()
-                    if (current != null) Conversation(current, enabled, fetch, target.device == null, { openResults() },
+                    if (current != null) Conversation(current, enabled, connected, fetch, target.device == null, { openResults() },
                         { send(TerminalsIntent.SawReply(target, it)) }) { act(it) }
                 }
                 Column(Modifier.align(Alignment.CenterHorizontally).widthIn(max = 810.dp).fillMaxWidth()
@@ -464,6 +510,8 @@ private fun ChatWorkspace(
                     Composer(models, view?.value("model"), view?.value("effort"), active,
                         enabled && (active != null || view?.value("status") == "IDLE"), ::act,
                         imagesSupported = view?.value("imageInput") == "true",
+                        queueLimit = view?.value("queueLimit")?.toIntOrNull() ?: 0,
+                        queued = view?.get("queued")?.jsonArray?.map { it.jsonObject }.orEmpty(),
                         screenshot = screenshot, consumed = { screenshot = null }, chatDraft = chatDraft)
                     PermissionLine(view, project?.detail, enabled && active == null, target.device == null,
                         access, { access = it }, fetch)
@@ -502,7 +550,7 @@ private fun ChatWorkspace(
 
 @Composable
 private fun BoxScope.Conversation(
-    view: JsonObject, enabled: Boolean, fetch: suspend (String) -> String, local: Boolean,
+    view: JsonObject, enabled: Boolean, connected: Boolean, fetch: suspend (String) -> String, local: Boolean,
     openResults: () -> Unit, sawReply: (String) -> Unit, action: (JsonObject) -> Unit,
 ) {
     var older by remember { mutableStateOf<List<JsonObject>>(emptyList()) }
@@ -530,8 +578,8 @@ private fun BoxScope.Conversation(
     val atTop by remember { derivedStateOf { !list.canScrollBackward && list.canScrollForward } }
     // Loading a page changes the cursor while the header is still on screen.
     // Wait for a new scroll to the top instead of fetching the whole history.
-    LaunchedEffect(atTop, requested) {
-        if (cursor == null || (!requested && (!atTop || retry))) return@LaunchedEffect
+    LaunchedEffect(atTop, requested, connected) {
+        if (!connected || cursor == null || (!requested && (!atTop || retry))) return@LaunchedEffect
         loading = true
         try {
             val result = Json.parseToJsonElement(fetch("history $cursor")).jsonObject
@@ -557,9 +605,11 @@ private fun BoxScope.Conversation(
     // movement away from the bottom must take precedence over streaming updates.
     val follow = remember(view) { !list.canScrollForward && !list.isScrollInProgress }
     LaunchedEffect(view) {
-        if (follow && end > 0 && !list.isScrollInProgress) list.scrollToItem(bottom)
+        // The cached transcript can appear on the very first layout after navigation.
+        // Schedule the scroll instead of forcing a nested measure of the lazy list.
+        if (follow && end > 0 && !list.isScrollInProgress) list.requestScrollToItem(bottom)
     }
-    val reply = view.value("reply")
+    val reply = view.value("reply").takeIf { connected }
     val focused = LocalWindowInfo.current.isWindowFocused
     LaunchedEffect(reply, focused, list.canScrollForward, bottom) {
         if (focused && reply != null && !list.canScrollForward && messages.lastOrNull()?.value("role") == "ASSISTANT") {
@@ -575,7 +625,7 @@ private fun BoxScope.Conversation(
         contentPadding = PaddingValues(22.dp), verticalArrangement = Arrangement.spacedBy(18.dp)) {
         if (earlier) item(key = "history") {
             if (cursor == null) Text("Showing recent messages only", color = colors.onSurfaceVariant)
-            else TextButton({ requested = true }, enabled = !loading) {
+            else TextButton({ requested = true }, enabled = connected && !loading) {
                 Text(if (loading) "Loading…" else if (retry) "Retry loading earlier messages" else "Load earlier messages")
             }
         }
@@ -757,7 +807,7 @@ internal fun rememberChatDraft(target: NativeChatTarget? = null): ChatDraft =
     }
 
 private fun unconfirmedAction(op: String?) = when (op) {
-    "send", "steer" -> "Delivery unconfirmed. Your draft is still here. Check the chat before sending again."
+    "send", "steer", "queue" -> "Delivery unconfirmed. Your draft is still here. Check the chat before sending again."
     "interrupt" -> "Stop unconfirmed. Check whether Codex is still working."
     "decide" -> "Decision unconfirmed. Check whether approval is still requested."
     else -> "Could not confirm the action. Check the chat before retrying."
@@ -769,6 +819,7 @@ internal class PendingDelivery(val id: String, val op: String?, val success: () 
 
 // Kept in memory only, scoped to the unlocked workspace and the current chat.
 internal class ChatDraft(val scope: CoroutineScope) {
+    var transcript: JsonObject? by mutableStateOf(null)
     val gate = Mutex()
     val failure = mutableStateOf<String?>(null)
     val pending = mutableStateOf<PendingDelivery?>(null)
@@ -808,6 +859,7 @@ internal fun Composer(
     imagesSupported: Boolean, imageClipboard: Clipboard? = null,
     screenshot: ByteArray? = null, consumed: () -> Unit = {},
     chatDraft: ChatDraft = rememberChatDraft(),
+    queueLimit: Int = 0, queued: List<JsonObject> = emptyList(),
     pickImage: suspend () -> java.nio.file.Path? = { chooseTransferFile(save = false, imagesOnly = true) },
 ) {
     var draft by chatDraft.text
@@ -853,12 +905,13 @@ internal fun Composer(
     }
     val canSend = enabled && !reading && (draft.isNotBlank() || pictures.isNotEmpty()) &&
         draft.length <= 65536 && (pictures.isEmpty() || imagesSupported)
-    fun submit() {
-        if (!canSend) return
+    val canQueue = canSend && active != null && queued.size < queueLimit
+    fun submit(later: Boolean = false) {
+        if (!canSend || later && !canQueue) return
         val text = draft
         val attached = pictures.toList()
         act(buildJsonObject {
-            put("op", if (active == null) "send" else "steer")
+            put("op", if (later) "queue" else if (active == null) "send" else "steer")
             put("text", text)
             if (attached.isNotEmpty()) putJsonArray("images") { attached.forEach { add(it.encoded) } }
             if (active != null) put("turn", active) else {
@@ -874,6 +927,26 @@ internal fun Composer(
     Surface(Modifier.fillMaxWidth(), shape = RoundedCornerShape(20.dp),
         border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant), shadowElevation = 4.dp) {
         Column(Modifier.padding(8.dp)) {
+            if (queued.isNotEmpty()) {
+                var expanded by remember { mutableStateOf(false) }
+                Box {
+                    TextButton({ expanded = true }) {
+                        Text("Queued · ${queued.size}/$queueLimit")
+                        Glyph(ChatGlyph.DOWN, size = 15)
+                    }
+                    DropdownMenu(expanded, { expanded = false }) {
+                        queued.forEachIndexed { index, row ->
+                            val preview = row.value("text").orEmpty().ifBlank { "Images · ${row.value("images")}" }
+                            DropdownMenuItem({
+                                Text("Remove ${index + 1} · $preview", maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            }, {
+                                expanded = false
+                                act(buildJsonObject { put("op", "unqueue"); put("id", row.value("id")) }) {}
+                            }, enabled = enabled)
+                        }
+                    }
+                }
+            }
             if (pictures.isNotEmpty()) DraftPictures(pictures) { pictures.remove(it); problem = null; focus.requestFocus() }
             if (reading) LinearProgressIndicator(Modifier.fillMaxWidth())
             problem?.let { Text(it, Modifier.padding(8.dp), color = colors.error, fontSize = 13.sp) }
@@ -883,6 +956,10 @@ internal fun Composer(
                         (imageClipboard ?: Toolkit.getDefaultToolkit().systemClipboard).isDataFlavorAvailable(DataFlavor.imageFlavor)
                     }.getOrDefault(false)) {
                     attach(paste = true)
+                    true
+                } else if (it.key == Key.Tab && canQueue && !it.isShiftPressed && !it.isCtrlPressed &&
+                    !it.isMetaPressed && !it.isAltPressed) {
+                    if (it.type == KeyEventType.KeyDown) submit(later = true)
                     true
                 } else if (it.key != Key.Enter || it.isShiftPressed) false else {
                     if (it.type == KeyEventType.KeyDown) submit()
@@ -960,11 +1037,14 @@ internal fun Composer(
                         }
                     }
                 }
+                if (active != null && queueLimit > 0) {
+                    TextButton({ submit(later = true) }, enabled = canQueue) { Text("Queue · Tab") }
+                }
                 if (active != null) TextButton({ act(buildJsonObject {
                     put("op", "interrupt")
                     put("turn", active)
-                }) {} }, enabled = enabled) { Text("Stop") }
-                Button(::submit, enabled = canSend,
+                }) {} }, enabled = enabled) { Text(if (queued.isEmpty()) "Stop" else "Stop all") }
+                Button({ submit() }, enabled = canSend,
                     contentPadding = PaddingValues(0.dp), modifier = Modifier.size(37.dp).semantics {
                         contentDescription = if (active == null) "Send" else "Steer"
                     }, shape = CircleShape) {

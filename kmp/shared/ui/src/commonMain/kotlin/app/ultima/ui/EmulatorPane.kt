@@ -42,6 +42,7 @@ import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.*
 import androidx.compose.ui.unit.dp
+import app.ultima.domain.ScreenQuality
 import app.ultima.domain.SCREEN_SCROLL_LIMIT
 import app.ultima.domain.ScreenInput
 import app.ultima.domain.ScreenKey
@@ -56,6 +57,39 @@ import app.ultima.presentation.TerminalsIntent
  * each picture, which follows a rotated screen when the emulator's listed size does not.
  */
 typealias EmulatorPicture = @Composable (PaneScreen, Modifier, onSize: (Int, Int) -> Unit) -> Unit
+
+@Composable
+private fun AppQualityMenu(selected: ScreenQuality, choose: (ScreenQuality) -> Unit) {
+    var expanded by remember { mutableStateOf(false) }
+    fun label(mode: ScreenQuality) = when (mode) {
+        ScreenQuality.PERFORMANCE -> "Performance"
+        ScreenQuality.BALANCED -> "Balanced"
+        ScreenQuality.QUALITY -> "Quality"
+    }
+    Box {
+        AppOutlinedButton(onClick = { expanded = true }, contentPadding = PaddingValues(horizontal = 10.dp, vertical = 3.dp)) {
+            Text("${label(selected)} ▾")
+        }
+        DropdownMenu(expanded, onDismissRequest = { expanded = false }) {
+            for (mode in ScreenQuality.entries) {
+                DropdownMenuItem(
+                    text = {
+                        Column {
+                            Text(label(mode))
+                            Text(when (mode) {
+                                ScreenQuality.PERFORMANCE -> "Use less bandwidth"
+                                ScreenQuality.BALANCED -> "Adapt to the connection"
+                                ScreenQuality.QUALITY -> "Sharper text and detail"
+                            }, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        }
+                    },
+                    trailingIcon = { if (selected == mode) Text("✓") },
+                    onClick = { expanded = false; choose(mode) },
+                )
+            }
+        }
+    }
+}
 
 /**
  * A running Android emulator beside the terminal (ADR-039): one of this computer, or one another
@@ -81,6 +115,7 @@ internal fun EmulatorPane(
     Surface(modifier.testTag("emulator-pane"), color = ShellSurface) {
         Column(Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
             val shown = pane.shown
+            var quality by remember(shown?.key) { mutableStateOf(ScreenQuality.BALANCED) }
             val catalog = pane.catalog
             if (catalog != null) {
                 SavedEmulators(catalog, hosts, shown != null, onIntent)
@@ -113,6 +148,7 @@ internal fun EmulatorPane(
                         Text("Show ${whose?.let { "$it: " }.orEmpty()}${other.title}")
                     }
                 }
+                if (shown?.application == true) AppQualityMenu(quality) { quality = it }
                 // The emulator leaves the pane for a window of its own (ADR-040).
                 if (shown != null)
                     AppOutlinedButton(
@@ -147,7 +183,7 @@ internal fun EmulatorPane(
             when {
                 shown != null ->
                     EmulatorScreen(
-                        shown,
+                        shown.copy(appQuality = quality),
                         { onIntent(TerminalsIntent.ScreenEvent(it)) },
                         picture,
                         Modifier.weight(1f).fillMaxWidth(),
@@ -207,6 +243,7 @@ fun EmulatorWindowContent(
     stopError: String? = null,
 ) {
     WorkspaceTheme {
+        var quality by remember(screen.key) { mutableStateOf(ScreenQuality.BALANCED) }
         var confirmStop by remember(screen.key, screen.title) { mutableStateOf(false) }
         if (confirmStop && screen.control) StopEmulatorDialog(screen, { confirmStop = false }, onStop)
         Surface(Modifier.fillMaxSize().testTag("emulator-window"), color = MaterialTheme.colorScheme.surface) {
@@ -228,10 +265,11 @@ fun EmulatorWindowContent(
                     ) {
                         Text("Back to the pane")
                     }
+                    if (screen.application) AppQualityMenu(quality) { quality = it }
                     if (!screen.control) ScreenBadge("View only")
                 }
                 if (stopError != null) Text(stopError, color = MaterialTheme.colorScheme.error)
-                EmulatorScreen(screen, onEvent, picture, Modifier.weight(1f).fillMaxWidth())
+                EmulatorScreen(screen.copy(appQuality = quality), onEvent, picture, Modifier.weight(1f).fillMaxWidth())
                 if (!screen.application) FlowRow(
                     Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.spacedBy(6.dp),

@@ -287,6 +287,7 @@ sealed interface TerminalFrame {
     data class ScreenAttach(
         val sourceDeviceId: String, val screenId: String,
         @kotlinx.serialization.Transient val hd: Boolean = false,
+        @kotlinx.serialization.Transient val performance: Boolean = false,
     ) : TerminalFrame
 
     @Serializable
@@ -300,6 +301,7 @@ sealed interface TerminalFrame {
         val screenId: String, val viewerDeviceId: String,
         @kotlinx.serialization.Transient val hd: Boolean = false,
         @kotlinx.serialization.Transient val address: String? = null,
+        @kotlinx.serialization.Transient val performance: Boolean = false,
     ) : TerminalFrame
 
     @Serializable

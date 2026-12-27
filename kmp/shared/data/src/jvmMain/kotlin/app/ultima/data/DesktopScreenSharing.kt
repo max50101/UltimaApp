@@ -11,6 +11,7 @@ import app.ultima.domain.ScreenKey
 import app.ultima.domain.ScreenPicture
 import app.ultima.domain.ScreenSharing
 import app.ultima.domain.ScreenSharingStatus
+import app.ultima.domain.ScreenQuality
 import app.ultima.domain.ScreenVideoUnit
 import app.ultima.domain.TerminalAudit
 import app.ultima.domain.TerminalAuditEntry
@@ -79,7 +80,7 @@ class DesktopScreenSharing(
     override val protocol = TERMINAL_PROTOCOL_SCREENS
 
     private class Viewer(val name: String, val since: Long) {
-        var hd = false
+        var quality = ScreenQuality.BALANCED
         var events = 0L
         var controlSince = 0L
         /** A touch this device began and has not ended. */
@@ -88,7 +89,7 @@ class DesktopScreenSharing(
 
     private class Offered(var screen: DeviceScreen, var recipients: List<String>, var control: Boolean) {
         val viewers = LinkedHashMap<String, Viewer>()
-        val hd = MutableStateFlow(false)
+        val quality = MutableStateFlow(ScreenQuality.BALANCED)
         var pump: Job? = null
     }
 
@@ -289,7 +290,7 @@ class DesktopScreenSharing(
             // nobody attaches again.
             for ((id, entry) in offered)
                 if (entry.viewers.isNotEmpty() && entry.pump?.isActive != true)
-                    entry.pump = screenIo(id)?.let { io -> serving?.launch { pump(id, io, line, entry.hd) } }
+                    entry.pump = screenIo(id)?.let { io -> serving?.launch { pump(id, io, line, entry.quality) } }
             announce()
         }
     }
@@ -316,7 +317,7 @@ class DesktopScreenSharing(
     private suspend fun left(id: String, entry: Offered, viewer: String) {
         val state = entry.viewers.remove(viewer) ?: return
         connections?.disconnected("screen:$id", viewer)
-        if (entry.viewers.isNotEmpty()) entry.hd.value = entry.viewers.values.any { it.hd }
+        entry.viewers.values.maxOfOrNull { it.quality }?.let { entry.quality.value = it }
         endControl(id, entry, viewer, state)
         unwritten += TerminalAuditEntry(TerminalAuditKind.SCREEN_WATCHED, state.since, now(), entry.screen.title, viewer, state.name)
         if (entry.viewers.isEmpty()) {
@@ -424,29 +425,33 @@ class DesktopScreenSharing(
                 val resource = if (frame.screenId.startsWith("app-")) "App window" else "Emulator · ${entry.screen.title}"
                 connections?.connected("screen:${frame.screenId}", frame.viewerDeviceId, name, resource, frame.address)
             }
-            entry.viewers.getValue(frame.viewerDeviceId).hd = frame.hd
-            entry.hd.value = entry.viewers.values.any { it.hd }
+            entry.viewers.getValue(frame.viewerDeviceId).quality = when {
+                frame.hd -> ScreenQuality.QUALITY
+                frame.performance && frame.screenId.startsWith("app-") -> ScreenQuality.PERFORMANCE
+                else -> ScreenQuality.BALANCED
+            }
+            entry.quality.value = entry.viewers.values.maxOf { it.quality }
             announce()
             val io = screenIo(frame.screenId) ?: return@change
             if (entry.pump?.isActive == true) io.requestKeyFrame()
             else {
                 val id = frame.screenId
-                entry.pump = serving?.launch { pump(id, io, line, entry.hd) }
+                entry.pump = serving?.launch { pump(id, io, line, entry.quality) }
             }
         }
     }
 
     /** Sends the recording while somebody watches. A frame that cannot go out means a new key frame. */
     @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
-    private suspend fun pump(id: String, io: DeviceScreenIo, line: RelayLine, quality: StateFlow<Boolean>) {
+    private suspend fun pump(id: String, io: DeviceScreenIo, line: RelayLine, quality: StateFlow<ScreenQuality>) {
         // Normal EOF must finish the pump so publication can restart it.
-        quality.mapLatest { hd -> sendRecording(id, io, line, hd) }.first()
+        quality.mapLatest { mode -> sendRecording(id, io, line, mode) }.first()
     }
 
-    private suspend fun sendRecording(id: String, io: DeviceScreenIo, line: RelayLine, hd: Boolean) {
+    private suspend fun sendRecording(id: String, io: DeviceScreenIo, line: RelayLine, mode: ScreenQuality) {
         var skipping = false
         try {
-            io.videoAt(hd).collect { unit ->
+            io.videoAt(mode).collect { unit ->
                 if (unit.keyFrame) skipping = false
                 if (skipping) return@collect
                 // Never send an oversized frame. App encoders can also reduce the
@@ -456,7 +461,7 @@ class DesktopScreenSharing(
                 if (!sent) {
                     // What follows builds on this frame, so it is of no use to anybody.
                     skipping = true
-                    if (hd || id.startsWith("app-")) io.videoCongested()
+                    if (mode == ScreenQuality.QUALITY || id.startsWith("app-")) io.videoCongested()
                     else if (fits || !unit.keyFrame) io.requestKeyFrame()
                 }
             }
@@ -518,7 +523,9 @@ class DesktopScreenSharing(
 
             override val video: Flow<ScreenVideoUnit> get() = videoAt(false)
 
-            override fun videoAt(hd: Boolean): Flow<ScreenVideoUnit> =
+            override fun videoAt(hd: Boolean) = videoAt(if (hd) ScreenQuality.QUALITY else ScreenQuality.BALANCED)
+
+            override fun videoAt(quality: ScreenQuality): Flow<ScreenVideoUnit> =
                 channelFlow {
                         val watch = Watch(key, this)
                         val listed =
@@ -529,7 +536,8 @@ class DesktopScreenSharing(
                                     return@change false
                                 watches.getOrPut(key) { mutableSetOf() } += watch
                                 // Also when somebody watches it already: the newcomer needs a key frame.
-                                line?.control(ScreenAttach(key.sourceDeviceId, key.screenId, hd))
+                                line?.control(ScreenAttach(key.sourceDeviceId, key.screenId,
+                                    hd = quality == ScreenQuality.QUALITY, performance = quality == ScreenQuality.PERFORMANCE))
                                 true
                             }
                         if (!listed) return@channelFlow
@@ -547,7 +555,7 @@ class DesktopScreenSharing(
                             }
                         }
                     }
-                    .buffer(VIEW_FRAMES)
+                    .buffer(if (key.screenId.startsWith("app-")) 4 else VIEW_FRAMES)
 
             // Never waits: it is called from the decoding side.
             override fun requestKeyFrame() = askForKeyFrame(key)

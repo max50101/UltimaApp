@@ -173,8 +173,9 @@ class SecureRelayTest {
     @Test
     fun onlyTheCurrentViewerCanRequestHdAndMissingProofUsesStandardQuality() {
         source.outgoing(ScreenPublish("screen", "Pixel", 1080, 2400, listOf(one.id)))
-        fun ready(hd: Boolean): Exchange {
-            val attach = ScreenAttach(host.id, "screen", hd)
+        fun ready(hd: Boolean, id: String = "screen", performance: Boolean = false): Exchange {
+            val attach = ScreenAttach(host.id, id, hd, performance)
+            assertFalse(assertIs<ScreenAttach>(decodeTerminalFrame(attach.encode())).performance)
             assertFalse(assertIs<ScreenAttach>(decodeTerminalFrame(attach.encode())).hd)
             val offer = viewer.outgoing(attach).filterIsInstance<Exchange>().single()
             val replies = mutableListOf<TerminalFrame>()
@@ -193,6 +194,11 @@ class SecureRelayTest {
         assertFalse(assertIs<ScreenViewerAttached>(source.incoming(legacy, ::deliverKey)).hd)
         assertNull(source.receive(ScreenViewerAttached("screen", one.id, true)))
         assertNull(source.receive(ScreenAttach(host.id, "screen", true)))
+        source.outgoing(ScreenPublish("app-1", "Window", 1024, 768, listOf(one.id)))
+        val fast = ready(false, "app-1", performance = true)
+        assertTrue(assertIs<ScreenViewerAttached>(source.incoming(fast, ::deliverKey)).performance)
+        val balanced = ready(false, "app-1")
+        assertFalse(assertIs<ScreenViewerAttached>(source.incoming(balanced, ::deliverKey)).performance)
     }
 
     @Test

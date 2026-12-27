@@ -15,7 +15,7 @@ data class ServerStatus(val account: LinkedAccount? = null, val connected: Boole
     val accountNumber: AccountId? = null,
     val reconnecting: Boolean = false, val authorizationRequired: Boolean = false,
     val autoConnect: Boolean = false)
-class SyncFailure(message: String) : Exception(message)
+class SyncFailure(message: String, val accessDenied: Boolean = false) : Exception(message)
 /** What a key store says about one entry. */
 sealed interface StoredCredential {
     class Found(val value: String) : StoredCredential

@@ -489,6 +489,87 @@ class DesktopControllerTest {
 
     @OptIn(ExperimentalTestApi::class)
     @org.junit.Test(timeout = 30000)
+    fun remoteChatRecoversAfterLongLossAndKeepsTranscriptAcrossNavigation() =
+        runDesktopComposeUiTest(width = 1320, height = 800) {
+            val chat = NativeChatTarget("pc", "app", "C:active", "thread")
+            val online = TerminalSharingStatus(linked = true, relay = app.ultima.domain.RelayState.ONLINE,
+                streamRoute = "LAN", chatPing = app.ultima.domain.ChatPing("pc", 12))
+            val sharing = mutableStateOf(online)
+            val shown = mutableStateOf(true)
+            var offline = false
+            var answer = "Before loss"
+            val reads = mutableListOf<String>()
+            val events = mutableListOf<TerminalsIntent>()
+            setContent {
+                val draft = rememberChatDraft(chat)
+                if (shown.value) WorkspaceTheme {
+                    NativeChatScreen(TerminalsState(nativeChat = chat, sharing = sharing.value), chat, events::add, draft) { _, query ->
+                        when {
+                            query == "models" -> "[]"
+                            query.startsWith("state") -> {
+                                reads += query
+                                if (offline) throw SyncFailure("Timeout")
+                                """{"revision":"r","status":"IDLE","connected":true,"approvals":[],
+                                    "messages":[{"role":"ASSISTANT","text":"$answer"}]}"""
+                            }
+                            else -> error("Unexpected action")
+                        }
+                    }
+                }
+            }
+            onNodeWithText("LAN · 12 ms · Good").assertIsDisplayed()
+            onNode(hasSetTextAction()).performTextInput("Keep draft")
+            offline = true
+            mainClock.advanceTimeBy(6000)
+            onNodeWithText("Connection lost. Retrying automatically…").assertIsDisplayed()
+            onNodeWithText("Before loss").assertIsDisplayed()
+            onNodeWithContentDescription("Send").assertIsNotEnabled()
+            offline = false
+            answer = "Recovered"
+            mainClock.advanceTimeBy(5000)
+            onNodeWithText("Recovered").assertIsDisplayed()
+            onNodeWithText("Reconnect").assertDoesNotExist()
+            sharing.value = online.copy(relay = app.ultima.domain.RelayState.OFFLINE)
+            waitForIdle()
+            shown.value = false
+            waitForIdle()
+            shown.value = true
+            onNodeWithText("Recovered").assertIsDisplayed()
+            onNodeWithText("LAN · 12 ms · Good").assertDoesNotExist()
+            val before = reads.size
+            mainClock.advanceTimeBy(30000)
+            assertEquals(before, reads.size)
+            sharing.value = online.copy(streamRoute = "VPN", chatPing = app.ultima.domain.ChatPing("pc", 230))
+            onNodeWithText("VPN · 230 ms · Fair").assertIsDisplayed()
+            assertEquals("state", reads.last())
+            onNode(hasSetTextAction()).assertTextContains("Keep draft")
+            onNodeWithContentDescription("Send").assertIsEnabled()
+            sharing.value = online.copy(chatPing = app.ultima.domain.ChatPing("another", 1000))
+            onNodeWithText("1000 ms", substring = true).assertDoesNotExist()
+            assertTrue(events.isEmpty())
+        }
+
+    @OptIn(ExperimentalTestApi::class)
+    @org.junit.Test(timeout = 30000)
+    fun remoteChatStopsAutomaticReadsWhenHostDeniesAccess() =
+        runDesktopComposeUiTest(width = 1170, height = 750) {
+            val chat = NativeChatTarget("pc", "app", "C:old", "thread")
+            val queries = mutableListOf<String>()
+            setContent {
+                WorkspaceTheme {
+                    NativeChatScreen(TerminalsState(nativeChat = chat), chat, {}) { _, query ->
+                        queries += query
+                        throw SyncFailure("Denied", accessDenied = true)
+                    }
+                }
+            }
+            mainClock.advanceTimeBy(60000)
+            onNodeWithText("Reconnect").assertIsEnabled()
+            assertEquals(listOf("state"), queries)
+        }
+
+    @OptIn(ExperimentalTestApi::class)
+    @org.junit.Test(timeout = 30000)
     fun reconnectWaitsForTheHostAndReopensOnlyTheSameThreadWithItsDraft() =
         runDesktopComposeUiTest(width = 1170, height = 750) {
             val original = NativeChatTarget("pc", "app", "C:expired", "thread")
@@ -844,6 +925,30 @@ class DesktopControllerTest {
         assertTrue(done)
         assertTrue(payload.length <= 4 * 1024 * 1024)
         assertEquals(action.toString(), java.util.Base64.getDecoder().decode(payload.toString()).decodeToString())
+    }
+
+    @OptIn(ExperimentalTestApi::class)
+    @org.junit.Test(timeout = 30000)
+    fun busyChatQueuesOnTabAndSteersOnEnter() = runDesktopComposeUiTest(width = 650, height = 330) {
+        val sent = mutableListOf<String>()
+        setContent {
+            WorkspaceTheme {
+                Composer(emptyList(), null, null, "active", true, { message, done ->
+                    assertEquals("active", message["turn"]!!.jsonPrimitive.content)
+                    sent.add(message["op"]!!.jsonPrimitive.content + ":" + message["text"]!!.jsonPrimitive.content)
+                    done()
+                }, imagesSupported = true, queueLimit = 5)
+            }
+        }
+        val field = onNode(hasSetTextAction())
+        field.performClick()
+        field.performTextInput("Later")
+        field.performKeyInput { pressKey(Key.Tab) }
+        field.performTextInput("Now")
+        field.performKeyInput { pressKey(Key.Enter) }
+        field.performTextInput("After")
+        onNodeWithText("Queue · Tab").performClick()
+        runOnIdle { assertEquals(listOf("queue:Later", "steer:Now", "queue:After"), sent) }
     }
 
     @OptIn(ExperimentalTestApi::class)

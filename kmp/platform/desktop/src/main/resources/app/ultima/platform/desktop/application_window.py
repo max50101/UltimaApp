@@ -87,6 +87,7 @@ class Window:
             raise RuntimeError("Not a visible client")
         self.target, self.control = target, control
         self.pipeline = None
+        self.hardware = Gst.ElementFactory.find("nvcudah264enc") is not None
         self.profile = PROFILES["normal"]
         self.streaming = False
         self.ended = False
@@ -126,9 +127,43 @@ class Window:
         return True
 
     def reset(self):
+        self.previous = None
         if self.pipeline:
             self.pipeline.set_state(Gst.State.NULL)
             self.pipeline = None
+
+    def compress(self, data):
+        w, h = self.size
+        width, height, fps, bitrate = self.profile
+        if not self.pipeline:
+            scale = min(1, width / w, height / h)
+            ow, oh = (max(2, int(n * scale) // 2 * 2) for n in self.size)
+            codec = (
+                f"nvcudah264enc name=encoder preset=p4 tune=ultra-low-latency rate-control=cbr bitrate={bitrate} "
+                f"gop-size={fps} b-frames=0 zero-reorder-delay=true repeat-sequence-header=true"
+                if self.hardware else
+                f"x264enc name=encoder tune=zerolatency speed-preset=ultrafast bitrate={bitrate} "
+                f"key-int-max={fps} byte-stream=true threads=2"
+            )
+            self.pipeline = Gst.parse_launch(
+                f"appsrc name=src format=time is-live=true caps=video/x-raw,format=BGRx,width={w},height={h},framerate={fps}/1 "
+                f"! videoscale ! video/x-raw,width={ow},height={oh},pixel-aspect-ratio=1/1 "
+                f"! videoconvert ! video/x-raw,format={'NV12' if self.hardware else 'I420'} "
+                f"! {codec} "
+                "! video/x-h264,profile=baseline,stream-format=byte-stream,alignment=au ! appsink name=sink sync=false")
+            if self.pipeline.set_state(Gst.State.PLAYING) == Gst.StateChangeReturn.FAILURE:
+                raise RuntimeError("Encoder unavailable")
+            self.count = 0
+        buf = Gst.Buffer.new_wrapped(data)
+        buf.pts, buf.duration = self.count * Gst.SECOND // fps, Gst.SECOND // fps
+        self.count += 1
+        if self.pipeline.get_by_name("src").emit("push-buffer", buf) != Gst.FlowReturn.OK:
+            raise RuntimeError("Encoder stopped")
+        sample = self.pipeline.get_by_name("sink").emit("try-pull-sample", Gst.SECOND)
+        if not sample:
+            raise RuntimeError("Encoder stalled")
+        out = sample.get_buffer()
+        return not out.has_flags(Gst.BufferFlags.DELTA_UNIT), out.extract_dup(0, out.get_size())
 
     def encode(self):
         if self.dimensions(self.target) != self.size:
@@ -137,19 +172,6 @@ class Window:
             self.pixmap = name_pixmap(self.display, self.target)
             self.size = self.dimensions(self.pixmap)
         w, h = self.size
-        width, height, fps, bitrate = self.profile
-        if not self.pipeline:
-            scale = min(1, width / w, height / h)
-            ow, oh = (max(2, int(n * scale) // 2 * 2) for n in self.size)
-            self.pipeline = Gst.parse_launch(
-                f"appsrc name=src format=time is-live=true caps=video/x-raw,format=BGRx,width={w},height={h},framerate={fps}/1 "
-                f"! videoscale ! video/x-raw,width={ow},height={oh},pixel-aspect-ratio=1/1 "
-                "! videoconvert ! video/x-raw,format=I420 "
-                f"! x264enc name=encoder tune=zerolatency speed-preset=ultrafast bitrate={bitrate} "
-                f"key-int-max={fps} byte-stream=true threads=2 "
-                "! video/x-h264,profile=baseline,stream-format=byte-stream,alignment=au ! appsink name=sink sync=false")
-            self.pipeline.set_state(Gst.State.PLAYING)
-            self.count = 0
         # Read only the compositor's backing pixmap, never the rectangle on the root window.
         image = get_image(self.display, self.pixmap, 0, 0, w, h, -1, 2)
         if not image:
@@ -161,15 +183,22 @@ class Window:
             data = c.string_at(info.data, info.stride * h)
         finally:
             destroy_image(image)
-        buf = Gst.Buffer.new_wrapped(data)
-        buf.pts, buf.duration = self.count * Gst.SECOND // fps, Gst.SECOND // fps
-        self.count += 1
-        self.pipeline.get_by_name("src").emit("push-buffer", buf)
-        sample = self.pipeline.get_by_name("sink").emit("try-pull-sample", Gst.SECOND)
-        if not sample:
-            raise RuntimeError("Encoder stalled")
-        out = sample.get_buffer()
-        return not out.has_flags(Gst.BufferFlags.DELTA_UNIT), out.extract_dup(0, out.get_size())
+        # Compare before encoding. A still window gets a refresh once a second, while
+        # the very next changed pixel or explicit key frame goes through immediately.
+        now = time.monotonic()
+        if self.previous == data and now - self.sent_at < 1:
+            return None
+        try:
+            packet = self.compress(data)
+        except (GLib.Error, RuntimeError):
+            if not self.hardware:
+                raise
+            # A registered plugin need not have an available NVENC session.
+            self.reset()
+            self.hardware = False
+            packet = self.compress(data)
+        self.previous, self.sent_at = data, now
+        return packet
 
     def send(self, kind, detail, state=0, x=0, y=0):
         # Never move the real pointer or type into whichever app happens to have focus.
@@ -194,6 +223,7 @@ class Window:
             return
         # These only affect encoding. A view-only stream also needs loss recovery.
         if self.streaming and line == "keyframe":
+            self.previous = None
             if self.pipeline:
                 request = Gst.Structure.new_empty("GstForceKeyUnit")
                 request.set_value("all-headers", True)
@@ -347,8 +377,11 @@ def main(request=None, allow_control=False):
                     return False
                 if current.streaming:
                     try:
-                        key, packet = current.encode()
+                        encoded = current.encode()
                         current.failures = 0
+                        if encoded is None:
+                            return True
+                        key, packet = encoded
                     except RuntimeError:
                         current.reset()
                         current.failures += 1

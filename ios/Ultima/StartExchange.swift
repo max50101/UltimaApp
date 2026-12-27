@@ -602,6 +602,60 @@ struct StartExchange {
     }
 }
 
+struct ChatSnapshot: Decodable {
+    struct Queued: Decodable, Identifiable {
+        let id: String
+        let text: String
+        let images: Int
+    }
+    struct Message: Decodable {
+        let role: String
+        let text: String
+        let images: Int
+        let id: String?
+        let photos: [String]?
+        let pictures: [String]?
+        let at: Double?
+    }
+    struct Approval: Decodable, Identifiable {
+        let token: String
+        var id: String { token }
+        let kind: String
+        let reason: String?
+        let details: String
+        let choices: [String]
+    }
+    let revision: String
+    let history: String?
+    let activity: String?
+    let model: String?
+    let effort: String?
+    let tokens: Int?
+    let contextWindow: Int?
+    let sandbox: String?
+    let accessPicker: Bool?
+    let imageInput: Bool?
+    let active: String?
+    let connected: Bool
+    let status: String
+    let error: String?
+    let earlier: Bool
+    private(set) var messages: [Message]
+    let approvals: [Approval]
+    let queueLimit: Int?
+    let queued: [Queued]?
+
+    // Update permissions, activity and queue even if a running turn has no transcript yet.
+    // The caller supplies only the preceding snapshot from this open chat.
+    static func decode(_ reply: String, previous: Self? = nil) throws -> Self {
+        var next = try JSONDecoder().decode(Self.self, from: Data(reply.utf8))
+        if next.active != nil, next.messages.isEmpty, let previous {
+            next.messages = previous.messages
+        }
+        return next
+    }
+}
+
 // A desktop can pull exactly one large chat fragment while its outer exchange
 // is pending. This is the source side of the existing signed Results exchange.
 struct ChatFragmentReply {

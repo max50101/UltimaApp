@@ -248,6 +248,10 @@ interface SyncTransport {
 }
 
 interface TerminalStream {
+    /** Route used by this socket. A later HTTP probe may have chosen another route. */
+    val routeName: String get() = ""
+
+
     /** Closed when the stream ends for any reason. */
     val incoming: ReceiveChannel<TerminalFrame>
 

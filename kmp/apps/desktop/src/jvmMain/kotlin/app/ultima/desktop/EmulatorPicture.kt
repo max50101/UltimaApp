@@ -23,6 +23,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.toComposeImageBitmap
 import androidx.compose.ui.layout.ContentScale
+import app.ultima.domain.ScreenQuality
 import app.ultima.domain.ScreenPicture
 import app.ultima.domain.ScreenVideoUnit
 import app.ultima.platform.desktop.DecodedPicture
@@ -49,6 +50,7 @@ internal class EmulatorSource(
     /** False for an emulator of another device, which is shown as video or not at all. */
     val hasStills: Boolean = true,
     val hdVideo: Flow<ScreenVideoUnit> = video,
+    val performanceVideo: Flow<ScreenVideoUnit> = video,
     val requestKeyFrame: () -> Unit,
 )
 
@@ -62,7 +64,10 @@ internal class EmulatorView(val picture: ImageBitmap? = null, val note: String? 
  * current one, the pane says why instead of looking alive.
  */
 @Composable
-internal fun EmulatorPicture(source: EmulatorSource, modifier: Modifier, onSize: (Int, Int) -> Unit, allowHd: Boolean) {
+internal fun EmulatorPicture(
+    source: EmulatorSource, modifier: Modifier, onSize: (Int, Int) -> Unit, allowHd: Boolean,
+    appQuality: ScreenQuality? = null,
+) {
     var large by remember { mutableStateOf(false) }
     var hd by remember(source) { mutableStateOf(false) }
     // A resize should not restart the encoder on every pointer movement.
@@ -72,8 +77,8 @@ internal fun EmulatorPicture(source: EmulatorSource, modifier: Modifier, onSize:
     }
     val size by rememberUpdatedState(onSize)
     val view =
-        produceState(EmulatorView(note = WAITING), source, hd) {
-            emulatorViews(source, hd).collect {
+        produceState(EmulatorView(note = WAITING), source, appQuality, hd && appQuality == null) {
+            emulatorViews(source, hd, appQuality).collect {
                 it.picture?.let { picture -> size(picture.width, picture.height) }
                 value = it
             }
@@ -109,7 +114,7 @@ private const val VIDEO_RETRY_MILLIS = 3_000L
 
 internal fun emulatorPictures(source: EmulatorSource): Flow<ImageBitmap> = emulatorViews(source).mapNotNull { it.picture }
 
-internal fun emulatorViews(source: EmulatorSource, hd: Boolean = false): Flow<EmulatorView> =
+internal fun emulatorViews(source: EmulatorSource, hd: Boolean = false, appQuality: ScreenQuality? = null): Flow<EmulatorView> =
     channelFlow {
             var last: ImageBitmap? = null
             suspend fun show(picture: ImageBitmap) {
@@ -137,7 +142,13 @@ internal fun emulatorViews(source: EmulatorSource, hd: Boolean = false): Flow<Em
                 var failures = 0
                 try {
                     // A short queue: a decoder that cannot keep up is told so by the source's own rule.
-                    (if (hd) source.hdVideo else source.video).buffer(VIDEO_BUFFER).takeWhile { unit ->
+                    val video = when (appQuality) {
+                        ScreenQuality.PERFORMANCE -> source.performanceVideo
+                        ScreenQuality.BALANCED -> source.video
+                        ScreenQuality.QUALITY -> source.hdVideo
+                        null -> if (hd) source.hdVideo else source.video
+                    }
+                    video.buffer(if (appQuality == null) VIDEO_BUFFER else 1).takeWhile { unit ->
                         val picture = decoder.decode(unit.bytes)
                         if (picture == null) {
                             // Every later frame builds on this one, so only a key frame helps.

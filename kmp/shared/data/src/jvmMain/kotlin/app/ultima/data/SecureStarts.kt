@@ -79,7 +79,8 @@ internal class SecureStarts(
     }
 
     suspend fun request(
-        source: String, password: String, edit: SessionEdit? = null, onDenied: suspend () -> Unit = {},
+        source: String, password: String, edit: SessionEdit? = null,
+        onRoundTrip: ((Long) -> Unit)? = null, onDenied: suspend () -> Unit = {},
     ): String {
         require(edit == null || !emulator)
         if (results && password.startsWith("C:")) require(password.encodeToByteArray().size <= 1024)
@@ -102,8 +103,10 @@ internal class SecureStarts(
             }
             return withTimeoutOrNull(timeout) {
                 val offer = session.offer()
+                val started = System.nanoTime()
                 transmit(source, self, id, "offer", if (edit == null) offer else MANAGEMENT + offer)
                 val answer = withTimeoutOrNull(10_000) { request.replies.receiveCatching().getOrNull() }
+                val elapsed = System.nanoTime() - started
                 if (answer == null) {
                     if (edit?.project != null) throw UnansweredProjectOffer(request.busy)
                     if (request.busy) throw SyncFailure("That computer is busy. Try again in five seconds.")
@@ -111,6 +114,8 @@ internal class SecureStarts(
                 }
                 if (answer.kind != "answer" || !session.finish(answer.bytes() ?: byteArrayOf()))
                     throw SyncFailure("Could not verify the computer’s identity. Check the device in Settings before retrying.")
+                // Time one authenticated offer/answer, excluding uploads and host command execution.
+                onRoundTrip?.invoke((elapsed / 1_000_000L).coerceAtLeast(1))
                 // Fixed length so the relay cannot infer the password length from the request.
                 val secret = (edit?.encode(password) ?: password).encodeToByteArray(throwOnInvalidSequence = true)
                 val block = ByteBuffer.allocate(if (edit == null) 1026 else MANAGEMENT_SIZE).putShort(secret.size.toShort()).put(secret).array()
@@ -127,7 +132,7 @@ internal class SecureStarts(
                 val value = plain?.decodeToString()
                 when {
                     results -> value?.takeIf { it.startsWith("ok/") }?.drop(3)
-                        ?: throw SyncFailure("Results unavailable. Check access or reopen the gallery.")
+                        ?: throw SyncFailure("Results unavailable. Check access or reopen the gallery.", accessDenied = value == "denied")
                     emulator -> value ?: throw SyncFailure("Could not verify the emulator response.")
                     value == "project_error" && edit?.project?.op?.git == true ->
                         throw SyncFailure("Check Git and the registered folder on the host.")

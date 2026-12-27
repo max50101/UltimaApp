@@ -86,6 +86,14 @@ class CodexConversationTest {
                               supportedReasoningEfforts=[dict(reasoningEffort='low')])])
                     elif method == 'turn/start':
                         assert p['threadId'] == tid
+                        if mode == 'queue':
+                            text = p['input'][0]['text']
+                            with (root/'sent').open('a') as log: print(text, file=log)
+                            reply(turn=dict(id=text, status='inProgress'))
+                            event('turn/started', turn=dict(id=text, status='inProgress'))
+                            if text != 't':
+                                event('turn/completed', turn=dict(id=text, status='failed' if text == 'fail' else 'completed'))
+                            continue
                         if mode == 'attachments':
                             import base64
                             content = p['input']
@@ -132,6 +140,10 @@ class CodexConversationTest {
                                   params=dict(threadId='other',turnId='t',itemId='x',command='hidden'))
                             approval('new','commandExecution', command='ls', kind='humanCommand')
                     elif method == 'turn/steer':
+                        if mode == 'queue':
+                            reply(turnId='t')
+                            finish()
+                            continue
                         items = [dict(type='text', text='More')]
                         if mode == 'attachments': items = [photo, photo] + items
                         assert p == dict(threadId=tid, expectedTurnId='t', input=items)
@@ -287,7 +299,7 @@ class CodexConversationTest {
     }
 
     @Test
-    fun chatAcceptsOnlyBoundedImagesAndForwardsPixelsOnSendAndSteer() = fixture("attachments") { projects, project, work ->
+    fun chatAcceptsBoundedImagesOnSendSteerAndQueueWithoutReplayingUploads() = fixture("attachments") { projects, project, work ->
         val row = projects.page(ProjectRequest(ProjectOp.CODEX, project), true).rows.single()
         suspend fun exchange(query: String) = projects.exchange(row.id, "viewer", query) { true }
         assertTrue(Json.parseToJsonElement(exchange("state")).jsonObject.getValue("imageInput").jsonPrimitive.boolean)
@@ -305,7 +317,15 @@ class CodexConversationTest {
         assertFalse(Files.exists(work.resolve("sent")))
         assertEquals("ok", exchange("""{"op":"send","text":"","images":["$png"]}"""))
         assertEquals("ok", exchange("""{"op":"steer","turn":"t","text":"More","images":["$png","$png"]}"""))
+        val id = UUID.randomUUID()
+        val payload = """{"op":"queue","turn":"t","text":"","images":["$png"]}"""
+        val last = "last $id 0 " + java.util.Base64.getEncoder().encodeToString(payload.encodeToByteArray())
+        assertEquals("ok", exchange(last))
+        assertEquals("ok", exchange("receipt $id"))
+        assertFails { exchange(last) }
         val state = exchange("state")
+        val queued = Json.parseToJsonElement(state).jsonObject.getValue("queued").jsonArray.single().jsonObject
+        assertEquals(1, queued.getValue("images").jsonPrimitive.int)
         assertFalse(state.contains(png))
         val users = Json.parseToJsonElement(state).jsonObject.getValue("messages").jsonArray.map { it.jsonObject }
             .filter { it.getValue("role").jsonPrimitive.content == "USER" }
@@ -361,6 +381,63 @@ class CodexConversationTest {
         assertFails { exchange(decline) }
         assertEquals("ok", exchange("""{"op":"close"}"""))
         assertFailsWith<SyncFailure> { exchange("state") }
+    }
+
+    @Test
+    fun queuedMessagesRunInOrderAfterCompletionAndCanBeRemoved() = fixture("queue") { projects, project, work ->
+        val row = projects.page(ProjectRequest(ProjectOp.CODEX, project), true).rows.single()
+        suspend fun request(query: String) = projects.exchange(row.id, "viewer", query) { true }
+        val chat = projects.activeNativeChats(project).single()
+        chat.send("t")
+        assertFailsWith<SyncFailure> { request("""{"op":"queue","turn":"old","text":"late"}""") }
+        for (text in listOf("first", "remove", "last")) {
+            assertEquals("ok", request("""{"op":"queue","turn":"t","text":"$text"}"""))
+        }
+        val snapshot = Json.parseToJsonElement(request("state")).jsonObject
+        assertEquals(QUEUE_LIMIT, snapshot["queueLimit"]!!.jsonPrimitive.int)
+        val rows = snapshot["queued"]!!.jsonArray.map { it.jsonObject }
+        assertEquals(listOf("first", "remove", "last"), rows.map { it.string("text") })
+        val remove = """{"op":"unqueue","id":"${rows[1].string("id")}"}"""
+        assertEquals("ok", request(remove))
+        assertFailsWith<SyncFailure> { request(remove) }
+        assertEquals(listOf("t"), Files.readAllLines(work.resolve("sent")))
+        chat.steer("t", "Finish")
+        chat.state.first { it.activeTurn == null && it.queued.isEmpty() && it.turns.last().id == "last" }
+        assertEquals(listOf("t", "first", "last"), Files.readAllLines(work.resolve("sent")))
+    }
+
+    @Test
+    fun queuedMessagesRecheckTheOriginalGrant() = fixture("queue") { projects, project, work ->
+        val chat = projects.openNativeChat(project)
+        chat.send("t")
+        var allowed = true
+        chat.enqueue("t", "revoked", emptyList()) { allowed }
+        allowed = false
+        chat.steer("t", "Finish")
+        assertTrue(chat.state.first { it.queued.isEmpty() }.error!!.contains("Queue stopped"))
+        assertEquals(listOf("t"), Files.readAllLines(work.resolve("sent")))
+    }
+
+    @Test
+    fun failureCancelsRemainingQueue() = fixture("queue") { projects, project, work ->
+        val chat = projects.openNativeChat(project)
+        chat.send("t")
+        chat.enqueue("t", "fail", emptyList()) { true }
+        chat.enqueue("t", "skipped", emptyList()) { true }
+        chat.steer("t", "Finish")
+        chat.state.first { it.outcome == "failed" && it.queued.isEmpty() }
+        assertEquals(listOf("t", "fail"), Files.readAllLines(work.resolve("sent")))
+    }
+
+    @Test
+    fun queueIsBoundedAndStopClearsIt() = fixture("queue") { projects, project, work ->
+        val chat = projects.openNativeChat(project)
+        chat.send("t")
+        repeat(QUEUE_LIMIT) { chat.enqueue("t", "later", emptyList()) { true } }
+        assertFailsWith<SyncFailure> { chat.enqueue("t", "extra", emptyList()) { true } }
+        chat.interrupt("t")
+        assertTrue(chat.state.first { it.outcome == "interrupted" }.queued.isEmpty())
+        assertEquals(listOf("t"), Files.readAllLines(work.resolve("sent")))
     }
 
     @Test

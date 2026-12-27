@@ -442,6 +442,7 @@ internal fun DesktopApplication(controller: DesktopController, exit: () -> Unit)
                                         modifier,
                                         onSize,
                                         allowHd,
+                                        screen.appQuality.takeIf { screen.application },
                                     )
                                 },
                             )
@@ -493,8 +494,9 @@ internal fun DesktopApplication(controller: DesktopController, exit: () -> Unit)
                         icon,
                         windows = emulatorWindows,
                         mainOverlay = mainOverlay,
-                        picture = { _, modifier, onSize ->
-                            EmulatorPicture(remember { session.emulatorSource(screenKey) }, modifier, onSize, allowHd)
+                        picture = { shown, modifier, onSize ->
+                            EmulatorPicture(remember { session.emulatorSource(screenKey) }, modifier, onSize, allowHd,
+                                shown.appQuality.takeIf { shown.application })
                         },
                         onBounds = { send(TerminalsIntent.WindowBounds(screenKey, it)) },
                         onEvent = { send(TerminalsIntent.ScreenEvent(it, screenKey)) },

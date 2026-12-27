@@ -228,6 +228,18 @@ class DesktopTerminalSharing(
             try {
                 channel.request(source, "$scope fragment $ticket")
             } finally { fragment = null }
+        } else if (scope.startsWith("C:") && query.substringBefore(' ') == "state") {
+            var millis = 0L
+            val reply = channel.request(source, "$scope $query", onRoundTrip = { millis = it })
+            gate.withLock {
+                if (resultChannel === channel && millis > 0) {
+                    // Smooth occasional spikes without sending any extra traffic.
+                    val previous = chatPing?.takeIf { it.device == source }?.millis
+                    chatPing = ChatPing(source, if (previous == null) millis else (previous * 2 + millis + 1) / 3)
+                    announce()
+                }
+            }
+            reply
         } else channel.request(source, "$scope $query")
     }
 
@@ -376,6 +388,8 @@ class DesktopTerminalSharing(
     /** Protocol of the current stream; 0 while there is none. */
     @Volatile private var protocol = 0
     private var relay = RelayState.OFFLINE
+    private var streamRoute = ""
+    private var chatPing: ChatPing? = null
     private var linked = false
     private var notice: String? = null
     private var typingNotice: String? = null
@@ -421,6 +435,8 @@ class DesktopTerminalSharing(
                 filePeers = if (resultChannel == null) emptySet() else streamIdentity?.peers?.keys.orEmpty().toSet(),
                 folders = folders.values.toList(),
                 routeLabel = (transport as? DesktopSyncTransport)?.routeLabel.orEmpty(),
+                streamRoute = streamRoute,
+                chatPing = chatPing,
             )
     }
 
@@ -1238,6 +1254,7 @@ class DesktopTerminalSharing(
                     outbound = line
                     starts = startChannel
                     resultChannel = results
+                    streamRoute = stream.routeName
                     avdClient = avds
                     if (avds != null && avdPolicy != null) line.control(StartOffer(true, emulator = true))
                     if (startAccess?.acceptingRequests == true) line.control(StartOffer(true, startAccess.passwordRequired))
@@ -1442,6 +1459,8 @@ class DesktopTerminalSharing(
                     starters = emptyList()
                     starts = null
                     resultChannel = null
+                    chatPing = null
+                    streamRoute = ""
                     historyGrants.clear()
                     chatGrants.clear()
                     androidGrants.clear()

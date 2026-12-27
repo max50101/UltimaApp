@@ -225,6 +225,9 @@ data class RemoteStarter(
 /** Local to this workspace. Only the id and last path component go to the recipient. */
 data class SharedFolder(val id: String, val path: String, val name: String, val key: String, val viewer: String)
 
+/** Round trip to a verified computer over the current relay connection. */
+data class ChatPing(val device: String, val millis: Long)
+
 data class TerminalSharingStatus(
     val linked: Boolean = false,
     val relay: RelayState = RelayState.OFFLINE,
@@ -252,6 +255,8 @@ data class TerminalSharingStatus(
     val filePeers: Set<String> = emptySet(),
     val folders: List<SharedFolder> = emptyList(),
     val routeLabel: String = "",
+    val streamRoute: String = "",
+    val chatPing: ChatPing? = null,
 )
 
 enum class ComputerCommand(val label: String) {

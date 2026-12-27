@@ -10,6 +10,8 @@ import kotlinx.coroutines.selects.select
 import kotlinx.serialization.json.*
 
 internal data class CodexModel(val id: String, val name: String, val efforts: List<String>, val defaultEffort: String?)
+internal const val QUEUE_LIMIT = 5
+internal data class QueuedMessage(val id: String, val text: String, val images: Int)
 internal data class CodexConversationState(
     val threadId: String? = null,
     val connected: Boolean = false,
@@ -28,6 +30,7 @@ internal data class CodexConversationState(
     val contextWindow: Long? = null,
     val model: String? = null,
     val effort: String? = null,
+    val queued: List<QueuedMessage> = emptyList(),
 )
 
 /** A workspace owns the job. Collecting or dropping the view has no effect on a running turn. */
@@ -78,52 +81,105 @@ internal class CodexConversation(val projectId: String, thread: String?, val out
     private suspend fun input(text: String, expected: String?, model: String?, effort: String?, images: List<String>,
                               access: String? = null) {
         require(access == null || access in setOf("readOnly", "workspaceWrite", "dangerFullAccess"))
-        val policy = if (access == "dangerFullAccess") "never" else "on-request"
+        val urls = validateInput(text, images)
+        act { submit(text, urls, expected, model, effort, access) }
+    }
+
+    private fun validateInput(text: String, images: List<String>): List<String> {
         require((text.isNotBlank() || images.isNotEmpty()) && text.length <= 64 * 1024)
         require(images.size <= ChatImages.LIMIT)
-        val urls = images.map(ChatImages::dataUrl)
+        return images.map(ChatImages::dataUrl)
+    }
+
+    // Only the conversation actor touches waiting. Keep attachments and the grant out of snapshots.
+    private class Pending(val row: QueuedMessage, val text: String, val urls: List<String>, val allowed: suspend () -> Boolean)
+    private val waiting = ArrayDeque<Pending>()
+
+    private fun refreshQueue() {
+        current.value = current.value.copy(queued = waiting.map { it.row })
+    }
+
+    suspend fun enqueue(turnId: String, text: String, images: List<String>, allowed: suspend () -> Boolean) {
+        val urls = validateInput(text, images)
         act {
-            val view = current.value
-            if (view.activeTurn != expected || (expected == null && view.status != CodexChatState.IDLE))
-                throw SyncFailure("The active turn changed.")
-            val method = if (expected == null) "turn/start" else "turn/steer"
-            val result = call(method, buildJsonObject {
-                put("threadId", view.threadId)
-                expected?.let { put("expectedTurnId", it) }
-                model?.let { put("model", it) }
-                effort?.let { put("effort", it) }
-                if (access != null) {
-                    put("approvalPolicy", policy)
-                    putJsonObject("sandboxPolicy") {
-                        put("type", access)
-                        if (access != "dangerFullAccess") put("networkAccess", false)
-                        if (access == "workspaceWrite") {
-                            putJsonArray("writableRoots") { output?.let { add(it.toString()) } }
-                            put("excludeTmpdirEnvVar", false)
-                            put("excludeSlashTmp", false)
-                        }
+            if (current.value.activeTurn != turnId) throw SyncFailure("The active turn changed.")
+            if (waiting.size >= QUEUE_LIMIT) throw SyncFailure("The queue is full.")
+            if (!allowed()) throw SyncFailure("Access changed.")
+            val preview = text.trim().lineSequence().first().take(100).dropLastWhile { it.isHighSurrogate() }
+            val row = QueuedMessage(java.util.UUID.randomUUID().toString(), preview, urls.size)
+            waiting.addLast(Pending(row, text, urls, allowed))
+            refreshQueue()
+        }
+    }
+
+    suspend fun unqueue(id: String) = act {
+        if (!waiting.removeAll { it.row.id == id }) throw SyncFailure("This message is no longer queued.")
+        refreshQueue()
+    }
+
+    private suspend fun CodexAppServer.advanceQueue(validate: () -> Unit) {
+        val next = waiting.firstOrNull() ?: return
+        try {
+            validate()
+            if (!next.allowed()) throw SyncFailure("Access changed.")
+            submit(next.text, next.urls)
+            waiting.removeFirst()
+            refreshQueue()
+        } catch (_: SyncFailure) {
+            // A missing acknowledgement must never cause an automatic retry.
+            waiting.clear()
+            current.value = current.value.copy(queued = emptyList(),
+                error = "Queue stopped. Check the conversation before sending again.")
+        }
+    }
+
+    private suspend fun CodexAppServer.submit(
+        text: String, urls: List<String>, expected: String? = null, model: String? = null,
+        effort: String? = null, access: String? = null,
+    ) {
+        val policy = if (access == "dangerFullAccess") "never" else "on-request"
+        val view = current.value
+        if (view.activeTurn != expected || (expected == null && view.status != CodexChatState.IDLE))
+            throw SyncFailure("The active turn changed.")
+        val method = if (expected == null) "turn/start" else "turn/steer"
+        val result = call(method, buildJsonObject {
+            put("threadId", view.threadId)
+            expected?.let { put("expectedTurnId", it) }
+            model?.let { put("model", it) }
+            effort?.let { put("effort", it) }
+            if (access != null) {
+                put("approvalPolicy", policy)
+                putJsonObject("sandboxPolicy") {
+                    put("type", access)
+                    if (access != "dangerFullAccess") put("networkAccess", false)
+                    if (access == "workspaceWrite") {
+                        putJsonArray("writableRoots") { output?.let { add(it.toString()) } }
+                        put("excludeTmpdirEnvVar", false)
+                        put("excludeSlashTmp", false)
                     }
                 }
-                putJsonArray("input") {
-                    for (url in urls) addJsonObject { put("type", "image"); put("url", url) }
-                    if (text.isNotBlank()) addJsonObject { put("type", "text"); put("text", text) }
-                }
-            })
-            if (expected == null) {
-                val turn = result["turn"] as? JsonObject ?: invalidReply()
-                start(turn.string("id") ?: invalidReply(), turn.string("startedAt")?.toLongOrNull())
-                if (access != null) current.value = current.value.copy(sandbox = access, approvalPolicy = policy)
-                if (model != null) current.value = current.value.copy(model = model, effort = effort)
-            } else if (result.string("turnId") != expected) invalidReply()
-            inputs = inputs + CodexMessage(CodexRole.USER, text, images.size, urls)
-            if (urls.isNotEmpty()) trimPhotos()
-            render()
-        }
+            }
+            putJsonArray("input") {
+                for (url in urls) addJsonObject { put("type", "image"); put("url", url) }
+                if (text.isNotBlank()) addJsonObject { put("type", "text"); put("text", text) }
+            }
+        })
+        if (expected == null) {
+            val turn = result["turn"] as? JsonObject ?: invalidReply()
+            start(turn.string("id") ?: invalidReply(), turn.string("startedAt")?.toLongOrNull())
+            if (access != null) current.value = current.value.copy(sandbox = access, approvalPolicy = policy)
+            if (model != null) current.value = current.value.copy(model = model, effort = effort)
+        } else if (result.string("turnId") != expected) invalidReply()
+        inputs = inputs + CodexMessage(CodexRole.USER, text, urls.size, urls)
+        if (urls.isNotEmpty()) trimPhotos()
+        render()
     }
 
     suspend fun interrupt(turnId: String) = act {
         val view = current.value
         if (view.activeTurn != turnId) throw SyncFailure("The active turn changed.")
+        waiting.clear()
+        refreshQueue()
         call("turn/interrupt", buildJsonObject {
             put("threadId", view.threadId)
             put("turnId", turnId)
@@ -182,8 +238,9 @@ internal class CodexConversation(val projectId: String, thread: String?, val out
         approvals.clear()
         responses.clear()
         inputs = emptyList()
+        waiting.clear()
         current.value = current.value.copy(
-            connected = false, activeTurn = null, approvals = emptyList(), status = CodexChatState.UNKNOWN,
+            queued = emptyList(), connected = false, activeTurn = null, approvals = emptyList(), status = CodexChatState.UNKNOWN,
         )
     }
 
@@ -306,6 +363,14 @@ internal class CodexConversation(val projectId: String, thread: String?, val out
                             reply = if (answered) java.util.UUID.randomUUID().toString() else view.reply,
                             error = if (turn?.string("status") == "failed") "Codex could not complete this turn." else null)
                         emit(CodexChatEvent.TurnEnded)
+                        if (waiting.isNotEmpty()) {
+                            if (turn?.string("status") == "completed" && view.approvals.isEmpty()) {
+                                server.advanceQueue(validate)
+                            } else {
+                                waiting.clear()
+                                refreshQueue()
+                            }
+                        }
                     }
                 }
             }

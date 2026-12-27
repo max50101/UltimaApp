@@ -583,6 +583,24 @@ class TerminalsScreenTest {
         }
 
     @org.junit.Test(timeout = 30000)
+    fun detachedAppQualityIsSelectableEvenForViewOnlyWindows() =
+        runDesktopComposeUiTest(width = 820, height = 560) {
+            val screen = PaneScreen("remote:pc:app-1", "Telegram", 1024, 768, "Office", false)
+            setContent {
+                EmulatorWindowContent(screen,
+                    picture = { shown, modifier, _ -> Text("Mode ${shown.appQuality}", modifier) },
+                    top = false, onEvent = { fail("View only") }, onTop = {}, onAttach = {}, onStop = {})
+            }
+            onNodeWithText("Balanced ▾").performClick()
+            onNodeWithText("Performance").performClick()
+            onNodeWithText("Mode PERFORMANCE").assertExists()
+            onNodeWithText("Performance ▾").performClick()
+            onNodeWithText("Quality").performClick()
+            onNodeWithText("Mode QUALITY").assertExists()
+            onNodeWithText("View only").assertIsDisplayed()
+        }
+
+    @org.junit.Test(timeout = 30000)
     fun sharingAnApplicationIsSeparateFromEmulatorControls() =
         runDesktopComposeUiTest(width = 1400, height = 900) {
             val events = mutableListOf<TerminalsIntent>()
@@ -612,6 +630,9 @@ class TerminalsScreenTest {
                 pane = state.pane.copy(open = true, selected = remoteKey(app), watched = mapOf("app-2" to listOf("Mac"))),
             )
             onNodeWithText("Sharing Chrome · View only · Watching · Mac").assertExists()
+            onNodeWithText("Balanced ▾").performClick()
+            onNodeWithText("Quality").performClick()
+            onNodeWithText("Quality ▾").assertExists()
             onNodeWithText("Recents").assertDoesNotExist()
             onNodeWithTag("emulator-watched").assertDoesNotExist()
             onNodeWithText("Stop sharing Chrome").performClick()

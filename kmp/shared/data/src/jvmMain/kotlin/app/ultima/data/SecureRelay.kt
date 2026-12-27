@@ -49,7 +49,7 @@ internal class SecureRelay(private val account: LinkedAccount, private val ident
 
     private val enabled = mutableSetOf<Stream>()
     private val recipients = mutableMapOf<Stream, Set<String>>()
-    private val pendingHd = mutableSetOf<Link>()
+    private val pendingQuality = mutableMapOf<Link, String>()
     private val pending = mutableMapOf<Link, SecureHandshake>()
     private val pairs = mutableMapOf<Link, PairKeys>()
     private val groups = mutableMapOf<Stream, CipherState>()
@@ -115,10 +115,12 @@ internal class SecureRelay(private val account: LinkedAccount, private val ident
                     rotate(stream, reply)
                     // A relay may drop the optional proof (standard quality), but it cannot
                     // increase capture cost or replay a request from a previous attachment.
-                    val hd = stream.screen && frame.qualityProof.length == 24 &&
-                        frame.qualityProof.decoded()?.let { pair.proof.open(1, HD, it) }?.isEmpty() == true
+                    val proof = if (stream.screen && frame.qualityProof.length == 24) frame.qualityProof.decoded() else null
+                    val hd = proof != null && pair.proof.open(1, HD, proof)?.isEmpty() == true
+                    val performance = !hd && proof != null && stream.id.startsWith("app-") &&
+                        pair.proof.open(1, PERFORMANCE, proof)?.isEmpty() == true
                     val address = frame.viewerAddress?.takeIf { it.length in 2..45 && it.all { c -> c in "0123456789abcdefABCDEF:." } }
-                    return if (stream.screen) ScreenViewerAttached(stream.id, link.viewer, hd, address)
+                    return if (stream.screen) ScreenViewerAttached(stream.id, link.viewer, hd, address, performance)
                         else ViewerAttached(stream.id, link.viewer, address)
                 }
             }
@@ -126,12 +128,12 @@ internal class SecureRelay(private val account: LinkedAccount, private val ident
             when (frame.kind) {
                 "answer" -> {
                     val session = pending.remove(link) ?: return null
-                    val hd = pendingHd.remove(link)
+                    val quality = pendingQuality.remove(link)
                     if (!session.finish(bytes)) return null
                     val pair = PairKeys(session)
                     pairs[link] = pair
                     val ready = link.message("ready", pair.proof.seal("ready", byteArrayOf()))
-                    reply(if (hd) ready.copy(qualityProof = pair.proof.seal(HD, byteArrayOf()).base64()) else ready)
+                    reply(if (quality != null) ready.copy(qualityProof = pair.proof.seal(quality, byteArrayOf()).base64()) else ready)
                 }
                 "key" -> {
                     val pair = pairs[link] ?: return null
@@ -149,7 +151,7 @@ internal class SecureRelay(private val account: LinkedAccount, private val ident
 
     private fun leave(link: Link, reply: (TerminalFrame) -> Unit) {
         pending.remove(link)
-        pendingHd.remove(link)
+        pendingQuality.remove(link)
         if (pairs.remove(link) != null) {
             if (link.viewer == self) groups.remove(link.stream) else rotate(link.stream, reply)
         }
@@ -169,7 +171,10 @@ internal class SecureRelay(private val account: LinkedAccount, private val ident
         val session = handshake(link) ?: return emptyList()
         leave(link) {}
         pending[link] = session
-        if (frame is ScreenAttach && frame.hd) pendingHd.add(link)
+        if (frame is ScreenAttach) {
+            if (frame.hd) pendingQuality[link] = HD
+            else if (frame.performance && stream.id.startsWith("app-")) pendingQuality[link] = PERFORMANCE
+        }
         return listOf(frame, link.message("offer", session.offer()))
     }
 
@@ -356,6 +361,7 @@ internal class SecureRelay(private val account: LinkedAccount, private val ident
 
     private companion object {
         const val HD = "screen/1080"
+        const val PERFORMANCE = "screen/app/performance"
         fun ByteArray.base64(): String = Base64.getEncoder().encodeToString(this)
         fun String.raw(): ByteArray = Base64.getDecoder().decode(this)
         fun String.decoded(): ByteArray? = try {

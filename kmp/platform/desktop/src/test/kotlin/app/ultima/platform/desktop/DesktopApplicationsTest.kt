@@ -8,6 +8,20 @@ import kotlinx.coroutines.flow.*
 
 class DesktopApplicationsTest {
     @Test
+    fun requestedQualityStillRespondsToCongestionAndPerformanceStaysCapped() {
+        val commands = mutableListOf<String>()
+        val quality = WindowVideoQuality(commands::add)
+        quality.start(0, ScreenQuality.PERFORMANCE)
+        quality.frame(90_000)
+        quality.feedback(91_000, true)
+        assertEquals(listOf("quality low", "keyframe"), commands)
+        quality.start(100_000, ScreenQuality.QUALITY)
+        quality.feedback(101_000, true)
+        quality.frame(131_000)
+        assertEquals(listOf("quality high", "quality normal", "quality high"), commands.takeLast(3))
+    }
+
+    @Test
     fun qualityRespondsToSustainedLossAndRestoresOneStepAtATime() {
         val commands = mutableListOf<String>()
         val quality = WindowVideoQuality(commands::add)
@@ -28,6 +42,32 @@ class DesktopApplicationsTest {
         quality.start(80_000)
         quality.feedback(80_100, true)
         assertEquals("quality low", commands.last())
+    }
+
+    @Test
+    fun selectedProfileReachesTheWindowAndDetachingStopsCapture() = runBlocking {
+        withTimeout(8000) {
+            val windows = DesktopApplications {
+                ProcessBuilder("/bin/sh", "-c", """
+                    echo 'Chrome|800|600|0'
+                    read -r watch && [ "${'$'}watch" = watch ] || exit 1
+                    read -r mode && [ "${'$'}mode" = "quality low" ] || exit 1
+                    printf '\000\000\000\001\001A'
+                    read -r finish && [ "${'$'}finish" = idle ] || exit 1
+                """.trimIndent()).start()
+            }
+            val job = async { windows.open(DesktopApp.CHROME, false) }
+            try {
+                val io = windows.active.filterNotNull().first().io
+                val unit = io.videoAt(ScreenQuality.PERFORMANCE).first()
+                assertEquals("A", unit.bytes.decodeToString())
+                job.await()
+                assertNull(windows.active.value)
+            } finally {
+                windows.stop()
+                job.cancelAndJoin()
+            }
+        }
     }
 
     @Test
