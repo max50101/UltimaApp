@@ -21,6 +21,7 @@ import app.ultima.domain.*
 import app.ultima.presentation.*
 import app.ultima.ui.DeviceNavigation
 import app.ultima.ui.EmulatorScreen
+import app.ultima.ui.ProjectAndroidActions
 import app.ultima.ui.StopEmulatorDialog
 import java.util.Base64
 import kotlinx.coroutines.*
@@ -33,33 +34,45 @@ internal class AndroidClient(
 
 internal val LocalAndroidClient = staticCompositionLocalOf<AndroidClient?> { null }
 
+// A failed catalog read says nothing about the project type. Keep a manual entry
+// point for remote projects, but never request a build grant during detection.
 @Composable
-internal fun androidAvailable(device: String?, project: String): Boolean {
+internal fun androidAvailable(state: TerminalsState, device: String?, project: String): Boolean? {
     val client = LocalAndroidClient.current ?: return false
-    var available by remember(client, device, project) { mutableStateOf(false) }
-    LaunchedEffect(client, device, project) {
-        try {
-            available = client.exchange(device, "D:$project", "detect") == "yes"
-        } catch (e: CancellationException) { throw e }
-        catch (_: Exception) { /* Older hosts do not advertise Android projects. */ }
+    var available by remember(client, device, project) { mutableStateOf<Boolean?>(null) }
+    val remote = device != null
+    val online = !remote || !state.sharing.linked || state.sharing.relay == RelayState.ONLINE
+    val revision = if (remote) state.projectCatalogRevision else 0L
+    LaunchedEffect(client, device, project, online, revision) {
+        if (!online) return@LaunchedEffect
+        for (attempt in 0..1) {
+            try {
+                available = when (client.exchange(device, "D:$project", "detect")) {
+                    "yes" -> true
+                    "no" -> false
+                    else -> null
+                }
+                return@LaunchedEffect
+            } catch (e: CancellationException) { throw e }
+            catch (e: Exception) {
+                if (!remote || attempt != 0 || (e is SyncFailure && e.accessDenied)) break
+                delay(1200)
+            }
+        }
+        if (available != true) available = null
     }
     return available
 }
 
 @Composable
-internal fun AndroidLauncher(state: TerminalsState, device: String?, row: ProjectRow, send: (TerminalsIntent) -> Unit) {
-    if (!androidAvailable(device, row.id)) return
+internal fun rememberAndroidLauncher(
+    state: TerminalsState, device: String?, row: ProjectRow, send: (TerminalsIntent) -> Unit,
+): ProjectAndroidActions? {
+    val android = androidAvailable(state, device, row.id)
     var open by remember(device, row.id) { mutableStateOf(false) }
     if (open) AndroidDialog(state, device, row.id, send, null) { open = false }
-    val colors = MaterialTheme.colorScheme
-    Row(Modifier.fillMaxWidth().background(colors.surfaceVariant.copy(alpha = .55f), RoundedCornerShape(14.dp))
-        .padding(horizontal = 14.dp, vertical = 6.dp), verticalAlignment = Alignment.CenterVertically) {
-        Column(Modifier.weight(1f)) {
-            Text("Android", style = MaterialTheme.typography.titleSmall)
-            Text("Emulator · Build · Tests", style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant)
-        }
-        FilledTonalButton({ open = true }) { Text("Run & test") }
-    }
+    if (android == false || (android == null && device == null)) return null
+    return ProjectAndroidActions(confirmed = android == true) { open = true }
 }
 
 @Composable

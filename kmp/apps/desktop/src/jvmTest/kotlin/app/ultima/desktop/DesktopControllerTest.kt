@@ -83,6 +83,58 @@ class DesktopControllerTest {
 
     @OptIn(ExperimentalTestApi::class)
     @org.junit.Test(timeout = 30000)
+    fun remoteAndroidActionsSurviveFailedDetectionAndRefreshWithTheCatalog() =
+        runDesktopComposeUiTest(width = 1330, height = 850) {
+            val project = ProjectRow("photo", "AiPhoto", "Folder")
+            val state = mutableStateOf(TerminalsState(projectsOpen = true, projectSource = "pc",
+                projects = mapOf("pc" to ProjectPage(listOf(project))),
+                sharing = TerminalSharingStatus(linked = true, relay = app.ultima.domain.RelayState.ONLINE,
+                    starters = listOf(app.ultima.domain.RemoteStarter("pc", "PC", false)))))
+            var checks = 0
+            val client = AndroidClient({ host, scope, query ->
+                assertEquals("pc", host)
+                assertEquals("D:photo", scope)
+                assertEquals("detect", query)
+                when (++checks) {
+                    1 -> throw SyncFailure("Timeout")
+                    2 -> throw SyncFailure("Catalog expired", accessDenied = true)
+                    3 -> "yes"
+                    else -> "no"
+                }
+            }, { error("Detection must not start an emulator") })
+            val events = mutableListOf<TerminalsIntent>()
+            setContent {
+                WorkspaceTheme {
+                    androidx.compose.runtime.CompositionLocalProvider(
+                        LocalAndroidClient provides client,
+                        app.ultima.ui.LocalAndroidProject provides { current, device, row, send ->
+                            rememberAndroidLauncher(current, device, row, send)
+                        },
+                        app.ultima.ui.LocalCodex provides { _, _, _ -> },
+                    ) {
+                        DesktopWorkspaceScreen(TaskBoardState(loading = false),
+                            ActivityState(loading = false, destination = WorkspaceDestination.TERMINALS), {}, {},
+                            terminals = state.value, onTerminals = events::add)
+                    }
+                }
+            }
+            onNodeWithTag("project-photo").performClick()
+            mainClock.advanceTimeBy(4000)
+            runOnIdle { assertEquals(2, checks) }
+            onNodeWithContentDescription("Project actions").performClick()
+            onNodeWithText("Android Actions").assertIsDisplayed()
+            state.value = state.value.copy(projectCatalogRevision = 1)
+            onNodeWithText("Run & test").assertIsDisplayed()
+            state.value = state.value.copy(projectCatalogRevision = 2)
+            onNodeWithText("Run & test").assertDoesNotExist()
+            onNodeWithText("Android Actions").assertDoesNotExist()
+            assertTrue(events.filterIsInstance<TerminalsIntent.Project>().none {
+                it.request.op == app.ultima.domain.ProjectOp.ANDROID
+            })
+        }
+
+    @OptIn(ExperimentalTestApi::class)
+    @org.junit.Test(timeout = 30000)
     fun androidPanelTargetsOnlyThisComputerAndAttachesWithoutSending() =
         runDesktopComposeUiTest(width = 1380, height = 870) {
             val target = NativeChatTarget(null, "app", "C:test", "1")

@@ -43,7 +43,8 @@ private val live @Composable get() = if (dark) Color(0xFF70D3A6) else WorkspaceS
 val LocalProjectCount = staticCompositionLocalOf<(suspend (String) -> Int)?> { null }
 val LocalProjectGallery = staticCompositionLocalOf<(@Composable (String?, String, (Int?) -> Unit) -> Unit)?> { null }
 val LocalProjectDate = staticCompositionLocalOf<(String) -> Pair<String, String>?> { { null } }
-val LocalAndroidProject = staticCompositionLocalOf<(@Composable (TerminalsState, String?, ProjectRow, (TerminalsIntent) -> Unit) -> Unit)?> { null }
+class ProjectAndroidActions(val confirmed: Boolean, val open: () -> Unit)
+val LocalAndroidProject = staticCompositionLocalOf<(@Composable (TerminalsState, String?, ProjectRow, (TerminalsIntent) -> Unit) -> ProjectAndroidActions?)?> { null }
 val LocalCodex = staticCompositionLocalOf<(@Composable (TerminalsState, NativeChatTarget, (TerminalsIntent) -> Unit) -> Unit)?> { null }
 
 @Composable
@@ -484,6 +485,7 @@ private fun ProjectDetail(
         }
     }
     var actions by remember { mutableStateOf(false) }
+    val android = LocalAndroidProject.current?.invoke(state, device, project, send)
     val sections = buildList {
         add("Chats")
         add("Terminals")
@@ -511,6 +513,8 @@ private fun ProjectDetail(
                         ProjectSymbol(Symbol.MORE, colors.onSurfaceVariant)
                     }
                     DropdownMenu(actions, { actions = false }) {
+                        if (android != null) DropdownMenuItem({ Text("Android Actions") },
+                            { actions = false; android.open() }, enabled = enabled)
                         if (native) DropdownMenuItem({ Text("New in Terminal") },
                             { actions = false; request(ProjectOp.NEW, "") }, enabled = enabled)
                         DropdownMenuItem({ Text("Continue latest in Terminal") },
@@ -542,7 +546,7 @@ private fun ProjectDetail(
                     if (wide) launch()
                 }
                 if (!wide) launch()
-                LocalAndroidProject.current?.invoke(state, device, project, send)
+                if (android?.confirmed == true) AndroidProjectBar(android)
                 Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                     Row(Modifier.weight(1f).horizontalScroll(rememberScrollState()),
                         horizontalArrangement = Arrangement.spacedBy(if (wide) 19.dp else 8.dp)) {
@@ -745,5 +749,17 @@ internal fun ProjectSymbol(symbol: Symbol, tint: Color) {
                 }
             }
         }
+    }
+}
+
+@Composable
+private fun AndroidProjectBar(android: ProjectAndroidActions) {
+    Row(Modifier.fillMaxWidth().background(colors.surfaceVariant.copy(alpha = .55f), RoundedCornerShape(14.dp))
+        .padding(horizontal = 14.dp, vertical = 6.dp), verticalAlignment = Alignment.CenterVertically) {
+        Column(Modifier.weight(1f)) {
+            Text("Android", style = MaterialTheme.typography.titleSmall)
+            Text("Emulator · Build · Tests", style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant)
+        }
+        FilledTonalButton(android.open) { Text("Run & test") }
     }
 }

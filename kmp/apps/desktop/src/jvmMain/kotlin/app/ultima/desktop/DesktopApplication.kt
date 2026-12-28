@@ -313,7 +313,7 @@ internal fun DesktopApplication(controller: DesktopController, exit: () -> Unit)
                                     AndroidClient(session::results, session::emulatorSource)
                                 },
                                 app.ultima.ui.LocalAndroidProject provides { current, device, row, send ->
-                                    AndroidLauncher(current, device, row, send)
+                                    rememberAndroidLauncher(current, device, row, send)
                                 },
                                 app.ultima.ui.LocalCodex provides { state, target, send ->
                                     key(session) {

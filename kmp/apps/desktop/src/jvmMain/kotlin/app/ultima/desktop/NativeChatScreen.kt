@@ -156,7 +156,7 @@ private fun ChatWorkspace(
     var refreshAfterAction by chatDraft.refreshAfterAction
     var gallery by remember { mutableStateOf(false) }
     var inspector by remember { mutableStateOf(false) }
-    val android = androidAvailable(target.device, target.project)
+    val android = androidAvailable(state, target.device, target.project)
     var emulator by remember { mutableStateOf(false) }
     var screenshot by remember { mutableStateOf<ByteArray?>(null) }
     var ending by remember { mutableStateOf(false) }
@@ -433,7 +433,7 @@ private fun ChatWorkspace(
                         }
                     }
                     if (spacious) VerticalDivider(Modifier.padding(horizontal = 6.dp).height(24.dp))
-                    if (android) TextButton({
+                    if (android == true || emulator) TextButton({
                         inspector = false
                         emulator = !emulator
                     }) { Text(if (emulator) "Hide device" else "Android") }
@@ -452,6 +452,12 @@ private fun ChatWorkspace(
                         DropdownMenu(menu, { menu = false }) {
                             DropdownMenuItem({ Text(if (dark) "Light theme" else "Dark theme") }, { menu = false; toggleTheme() })
                             DropdownMenuItem({ Text("Changes") }, { menu = false; changes = true }, enabled = edits.isNotEmpty())
+                            if (android == true || (target.device != null && android == null))
+                                DropdownMenuItem({ Text("Android Actions") }, {
+                                    menu = false
+                                    inspector = false
+                                    emulator = true
+                                })
                             DropdownMenuItem({ Text("Project results") }, { menu = false; openResults() }, enabled = !state.busy)
                             DropdownMenuItem({ Text("End session", color = colors.error) },
                                 { menu = false; ending = true }, enabled = connected && !busy)
