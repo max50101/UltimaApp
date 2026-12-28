@@ -79,7 +79,9 @@ internal fun ProjectChats(
         active.none { it.detail == chat.id } &&
             (chat.name.contains(query, true) || chat.preview.orEmpty().contains(query, true))
     }
-    fun running(chat: ProjectRow) = native && (chat.detail.isEmpty() || live.any { it.thread == chat.id })
+    val current = device != null && state.projectSource == device &&
+        state.projectActivityStatus == ProjectActivityStatus.CURRENT
+    fun running(chat: ProjectRow) = native && ((!current && chat.detail.isEmpty()) || live.any { it.thread == chat.id })
     val groups = rows.groupBy { chat ->
         when {
             running(chat) -> "Active"

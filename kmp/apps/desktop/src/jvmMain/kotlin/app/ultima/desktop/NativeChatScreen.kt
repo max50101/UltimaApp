@@ -156,7 +156,8 @@ private fun ChatWorkspace(
     var refreshAfterAction by chatDraft.refreshAfterAction
     var gallery by remember { mutableStateOf(false) }
     var inspector by remember { mutableStateOf(false) }
-    val android = androidAvailable(state, target.device, target.project)
+    // Chat and Android reads share one request slot. Let the active chat go first.
+    val android = androidAvailable(state, target.device, target.project, deferRead = view == null && !paused)
     var emulator by remember { mutableStateOf(false) }
     var screenshot by remember { mutableStateOf<ByteArray?>(null) }
     var ending by remember { mutableStateOf(false) }
@@ -227,15 +228,23 @@ private fun ChatWorkspace(
     }
     fun back() {
         send(TerminalsIntent.CloseChat)
-        request(ProjectOp.CHATS)
+        if (target.device == null || target.device to target.project !in state.chats) request(ProjectOp.CHATS)
     }
     suspend fun refresh() {
-        val revision = view?.value("revision")
+        // A tab may display its transcript immediately, but actions stay disabled until
+        // this exact grant receives a fresh host response, even for an unchanged chat.
+        val previous = view ?: chatDraft.lastRead?.takeIf { it.first == target }?.second
+        val revision = previous?.value("revision")
         val response = fetch(if (revision == null) "state" else "state $revision")
-        if (response != "same") {
+        currentCoroutineContext().ensureActive()
+        if (response == "same") {
+            view = checkNotNull(previous)
+        } else {
             val fresh = Json.parseToJsonElement(response).jsonObject
             view = fresh
-            // Retain only the visible transcript, never a revision, cursor or actionable approval.
+            chatDraft.lastRead = if (target.device != null && fresh.value("connected") == "true" &&
+                fresh.rows("approvals").isEmpty()) target to fresh else null
+            // The read-only fallback never includes a cursor or actionable approval.
             chatDraft.transcript = buildJsonObject {
                 put("messages", fresh.getValue("messages"))
                 put("earlier", fresh.value("earlier") == "true")
@@ -294,6 +303,7 @@ private fun ChatWorkspace(
     LaunchedEffect(gallery, relayDown, waitingForHost, accessDenied, localPaused, refreshAfterAction) {
         if (gallery || waitingForHost || accessDenied || localPaused) return@LaunchedEffect
         if (relayDown) {
+            chatDraft.lastRead = null
             paused = true
             return@LaunchedEffect
         }
@@ -318,6 +328,7 @@ private fun ChatWorkspace(
                 retryingRead = false
                 paused = true
                 if (target.device == null || denied) {
+                    chatDraft.lastRead = null
                     accessDenied = denied
                     break
                 }
@@ -331,7 +342,15 @@ private fun ChatWorkspace(
     }
     LaunchedEffect(view != null, paused) {
         if (view == null || paused) return@LaunchedEffect
-        try { models = Json.parseToJsonElement(fetch("models")).jsonArray.map { it.jsonObject } }
+        val known = chatDraft.modelCatalog?.takeIf { it.first == target }
+        if (known != null) {
+            models = known.second
+            return@LaunchedEffect
+        }
+        try {
+            models = Json.parseToJsonElement(fetch("models")).jsonArray.map { it.jsonObject }
+            if (target.device != null) chatDraft.modelCatalog = target to models
+        }
         catch (e: CancellationException) { throw e }
         catch (_: Exception) { /* Default model remains available. */ }
     }
@@ -369,7 +388,11 @@ private fun ChatWorkspace(
         text = { Text("This stops Codex on $host for everyone viewing this chat. Saved history stays in Projects.") },
         confirmButton = { TextButton({
             ending = false
-            act(buildJsonObject { put("op", "close") }, ::back)
+            act(buildJsonObject { put("op", "close") }) {
+                chatDraft.lastRead = null
+                send(TerminalsIntent.CloseChat)
+                request(ProjectOp.CHATS)
+            }
         }) { Text("End session") } },
         dismissButton = { TextButton({ ending = false }) { Text("Cancel") } })
     if (gallery && resultsScope != null) key(resultsScope) {
@@ -892,6 +915,8 @@ internal class PendingDelivery(val id: String, val op: String?, val success: () 
 // Kept in memory only, scoped to the unlocked workspace and the current chat.
 internal class ChatDraft(val scope: CoroutineScope) {
     var transcript: JsonObject? by mutableStateOf(null)
+    var lastRead: Pair<NativeChatTarget, JsonObject>? = null
+    var modelCatalog: Pair<NativeChatTarget, List<JsonObject>>? = null
     var position: Pair<Int, Int>? = null
     val collapsed = mutableStateOf(false)
     val gate = Mutex()

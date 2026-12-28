@@ -173,10 +173,10 @@ internal fun ProjectsWorkspace(state: TerminalsState, send: (TerminalsIntent) ->
                             choose = { id ->
                                 overview = false
                                 previewResults = false
-                                // A chat in the previous snapshot may have yielded its slot to another project.
-                                val cached = state.chats[device to id]
-                                if (native != null && id != project?.id && ready && !state.busy &&
-                                    cached?.rows?.any { it.detail.isEmpty() } == true)
+                                // Remote liveness comes from the shared overview. Reloading history on
+                                // every selection would also throttle the next explicit chat open.
+                                if (native != null && device == null && id != project?.id && !state.busy &&
+                                    state.chats[device to id]?.rows?.any { it.detail.isEmpty() } == true)
                                     send(TerminalsIntent.Project(device, ProjectRequest(ProjectOp.CHATS, id)))
                                 recent = listOf(id) + (recent - id)
                                 selected = id

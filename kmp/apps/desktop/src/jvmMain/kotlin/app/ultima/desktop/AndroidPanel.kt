@@ -30,21 +30,44 @@ import kotlinx.serialization.json.*
 internal class AndroidClient(
     val exchange: suspend (String?, String, String) -> String,
     val source: (String) -> EmulatorSource,
-)
+) {
+    // UI-thread only, one unlocked workspace. Never cache a failed read or an execution grant.
+    private val detections = linkedMapOf<Pair<String, String>, Detection>()
+    private class Detection(val revision: Long, val android: Boolean) {
+        val checked = kotlin.time.TimeSource.Monotonic.markNow()
+    }
+
+    fun cached(device: String, project: String, revision: Long): Boolean? =
+        detections[device to project]?.takeIf { it.revision == revision && it.checked.elapsedNow().inWholeSeconds < 60 }?.android
+
+    fun record(device: String, project: String, revision: Long, android: Boolean) {
+        detections[device to project] = Detection(revision, android)
+        if (detections.size > 32) detections.remove(detections.keys.first())
+    }
+}
 
 internal val LocalAndroidClient = staticCompositionLocalOf<AndroidClient?> { null }
 
 // A failed catalog read says nothing about the project type. Keep a manual entry
 // point for remote projects, but never request a build grant during detection.
 @Composable
-internal fun androidAvailable(state: TerminalsState, device: String?, project: String): Boolean? {
+internal fun androidAvailable(
+    state: TerminalsState, device: String?, project: String, deferRead: Boolean = false,
+): Boolean? {
     val client = LocalAndroidClient.current ?: return false
     var available by remember(client, device, project) { mutableStateOf<Boolean?>(null) }
     val remote = device != null
     val online = !remote || !state.sharing.linked || state.sharing.relay == RelayState.ONLINE
     val revision = if (remote) state.projectCatalogRevision else 0L
-    LaunchedEffect(client, device, project, online, revision) {
+    LaunchedEffect(client, device, project, online, revision, deferRead) {
         if (!online) return@LaunchedEffect
+        if (device != null) {
+            client.cached(device, project, revision)?.let {
+                available = it
+                return@LaunchedEffect
+            }
+            if (deferRead) return@LaunchedEffect
+        }
         for (attempt in 0..1) {
             try {
                 available = when (client.exchange(device, "D:$project", "detect")) {
@@ -52,6 +75,7 @@ internal fun androidAvailable(state: TerminalsState, device: String?, project: S
                     "no" -> false
                     else -> null
                 }
+                if (device != null) available?.let { client.record(device, project, revision, it) }
                 return@LaunchedEffect
             } catch (e: CancellationException) { throw e }
             catch (e: Exception) {

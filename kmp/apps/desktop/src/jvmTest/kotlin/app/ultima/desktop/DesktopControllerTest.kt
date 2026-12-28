@@ -653,6 +653,61 @@ class DesktopControllerTest {
 
     @OptIn(ExperimentalTestApi::class)
     @org.junit.Test(timeout = 30000)
+    fun switchingRemoteTabsValidatesKnownRevisionBeforeAllowingInput() =
+        runDesktopComposeUiTest(width = 1250, height = 750) {
+            val a = NativeChatTarget("pc", "a", "C:a", "one")
+            val b = NativeChatTarget("pc", "b", "C:b", "two")
+            val selected = mutableStateOf(a)
+            val reads = mutableListOf<String>()
+            val events = mutableListOf<TerminalsIntent>()
+            val confirm = CompletableDeferred<Unit>()
+            val android = AndroidClient({ _, scope, op ->
+                reads += "$scope $op"
+                "yes"
+            }, { error("Unexpected emulator") })
+            setContent {
+                val chat = selected.value
+                val draft = rememberChatDraft(chat)
+                val page = ProjectPage(listOf(ProjectRow(chat.thread, "Conversation", "")))
+                val state = TerminalsState(nativeChat = chat, chats = mapOf((chat.device to chat.project) to page))
+                WorkspaceTheme {
+                    androidx.compose.runtime.CompositionLocalProvider(LocalAndroidClient provides android) {
+                        NativeChatScreen(state, chat, events::add, draft) { scope, query ->
+                            reads += "$scope $query"
+                            when (query) {
+                                "models" -> "[]"
+                                "state" -> """{"status":"IDLE","revision":"rev","connected":true,
+                                    "approvals":[],"messages":[{"role":"ASSISTANT","text":"Message $scope"}]}"""
+                                "state rev" -> { confirm.await(); "same" }
+                                else -> error("Unexpected request")
+                            }
+                        }
+                    }
+                }
+            }
+            onNodeWithText("Message C:a").assertIsDisplayed()
+            onNode(hasSetTextAction()).performTextInput("Keep this")
+            assertEquals("C:a state", reads.first())
+            selected.value = b
+            onNodeWithText("Message C:b").assertIsDisplayed()
+            val before = reads.size
+            selected.value = a
+            onNodeWithText("Message C:a").assertIsDisplayed()
+            onNodeWithText("Message C:b").assertDoesNotExist()
+            onNodeWithContentDescription("Send").assertIsNotEnabled()
+            confirm.complete(Unit)
+            waitForIdle()
+            onNodeWithContentDescription("Send").assertIsEnabled()
+            assertEquals(listOf("C:a state rev"), reads.drop(before))
+            onNodeWithText("Projects").performClick()
+            assertEquals(listOf<TerminalsIntent>(TerminalsIntent.CloseChat), events)
+            selected.value = a.copy(scope = "C:new")
+            onNodeWithText("Message C:new").assertIsDisplayed()
+            assertTrue("C:new state" in reads)
+        }
+
+    @OptIn(ExperimentalTestApi::class)
+    @org.junit.Test(timeout = 30000)
     fun remoteChatStopsAutomaticReadsWhenHostDeniesAccess() =
         runDesktopComposeUiTest(width = 1170, height = 750) {
             val chat = NativeChatTarget("pc", "app", "C:old", "thread")

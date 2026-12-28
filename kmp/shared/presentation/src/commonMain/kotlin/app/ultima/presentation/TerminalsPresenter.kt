@@ -376,10 +376,12 @@ class TerminalsPresenter(
                 Triple(snapshot.projectsOpen && ready && source in snapshot.projects, source, snapshot.projectCatalogRevision)
             }.distinctUntilChanged().collectLatest { (watch, source, revision) ->
                 if (!watch) {
+                    chatTargets.value = emptyMap()
                     mutable.update { it.copy(projectActivity = emptyList(), projectActivityStatus = ProjectActivityStatus.LOADING) }
                     return@collectLatest
                 }
                 while (isActive) {
+                    val started = kotlin.time.TimeSource.Monotonic.markNow()
                     var denied = false
                     val rows = try {
                         if (source == null) host.projectActivity()
@@ -398,6 +400,18 @@ class TerminalsPresenter(
                         null
                     }
                     ensureActive()
+                    if (denied) chatTargets.value = emptyMap()
+                    else if (source != null && rows != null) {
+                        // A read already in flight when a chat opens cannot report that chat closed.
+                        // A timeout is not evidence that any of the tabs were closed either.
+                        chatTargets.update { tabs ->
+                            tabs.filterValues { tab ->
+                                tab.attached >= started || rows.any {
+                                    it.project == tab.target.project && it.thread == tab.target.thread
+                                }
+                            }
+                        }
+                    }
                     mutable.update {
                         when {
                             it.projectSource != source || !it.projectsOpen || it.projectCatalogRevision != revision -> it
@@ -909,9 +923,13 @@ class TerminalsPresenter(
         return copy(remoteSessionProjects = remoteSessionProjects + sessions.associate { (device to it) to row })
     }
 
-    // Accessed only under gate. A tab can reuse a recent grant for a confirmed live
-    // thread. Reconnect, password prompts and new chats always go through the host.
-    private val chatTargets = mutableMapOf<Pair<String, String>, Pair<NativeChatTarget, kotlin.time.TimeMark>>()
+    // Only explicit host responses populate the cache. Overview polls can evict
+    // closed chats without waiting on the management channel's cooldown.
+    private class ChatTab(val target: NativeChatTarget) {
+        val attached = kotlin.time.TimeSource.Monotonic.markNow()
+    }
+
+    private val chatTargets = MutableStateFlow<Map<Pair<String, String>, ChatTab>>(emptyMap())
 
     private suspend fun project(intent: TerminalsIntent.Project) {
         val request = intent.request
@@ -925,16 +943,17 @@ class TerminalsPresenter(
                 (request.op == ProjectOp.CODEX && request.argument.isNotEmpty() && request.argument == chat.thread))
             if (mutable.value.nativeChat != chat) return
         }
-        if (request.op == ProjectOp.LIST) chatTargets.clear()
+        if (request.op == ProjectOp.LIST && (device != mutable.value.projectSource || intent.password.isNotEmpty()))
+            chatTargets.value = emptyMap()
         if (request.op == ProjectOp.CODEX && device != null && chat == null &&
             intent.password.isEmpty() && request.argument.isNotEmpty()) {
             val state = mutable.value
-            val saved = chatTargets[device to request.argument]
-            if (saved != null && saved.first.project == request.id && saved.second.elapsedNow().inWholeMinutes < 14 &&
-                state.projectSource == device && state.projectActivityStatus == ProjectActivityStatus.CURRENT &&
-                state.projectActivity.any { it.project == request.id && it.thread == request.argument } &&
-                sharing?.status?.value?.starters?.any { it.deviceId == device && !it.needsPassword } == true) {
-                mutable.update { it.copy(nativeChat = saved.first, chatResultsScope = null,
+            val saved = chatTargets.value[device to request.argument]
+            val status = sharing?.status?.value
+            if (saved != null && saved.target.project == request.id && saved.attached.elapsedNow().inWholeMinutes < 14 &&
+                state.projectSource == device && state.projectActivityStatus != ProjectActivityStatus.DENIED &&
+                status?.relay == RelayState.ONLINE && status.starters.any { it.deviceId == device && !it.needsPassword }) {
+                mutable.update { it.copy(nativeChat = saved.target, chatResultsScope = null,
                     projectResults = null, projectResultsFor = null) }
                 return
             }
@@ -990,9 +1009,12 @@ class TerminalsPresenter(
                 require(request.argument.isEmpty() || row.name == request.argument)
                 val target = NativeChatTarget(device, request.id, "C:" + row.id, row.name)
                 if (device != null) {
-                    chatTargets.remove(device to row.name)
-                    if (chatTargets.size >= TERMINAL_SESSION_LIMIT) chatTargets.remove(chatTargets.keys.first())
-                    chatTargets[device to row.name] = target to kotlin.time.TimeSource.Monotonic.markNow()
+                    val tab = ChatTab(target)
+                    chatTargets.update { tabs ->
+                        val id = device to row.name
+                        val updated = (tabs - id) + (id to tab)
+                        if (updated.size > TERMINAL_SESSION_LIMIT) updated - updated.keys.first() else updated
+                    }
                 }
                 mutable.update { state ->
                     if (chat != null && state.nativeChat != chat) return@update state
@@ -1389,7 +1411,7 @@ class TerminalsPresenter(
         }
         gate.withLock {
             if (staleChatRequest(intent)) return
-            if (!mutable.value.projectsOpen) chatTargets.clear()
+            if (!mutable.value.projectsOpen) chatTargets.value = emptyMap()
             mutable.update { it.copy(busy = true, error = null, unavailableProjectHost = null, projectsOpen = it.projectsOpen || intent is TerminalsIntent.Project) }
             try {
                 when (intent) {

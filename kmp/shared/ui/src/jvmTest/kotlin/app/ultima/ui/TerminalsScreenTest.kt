@@ -360,6 +360,35 @@ class TerminalsScreenTest {
         }
 
     @org.junit.Test(timeout = 30000)
+    fun remoteProjectSelectionUsesCachedHistoryAndLiveActivityUntilExplicitRefresh() =
+        runDesktopComposeUiTest(width = 1200, height = 800) {
+            val events = mutableListOf<TerminalsIntent>()
+            val projects = listOf(ProjectRow("a", "Music", "main"), ProjectRow("b", "Photo", "main"))
+            val state = TerminalsState(projectsOpen = true, projectSource = "pc",
+                sharing = TerminalSharingStatus(starters = listOf(RemoteStarter("pc", "PC", false))),
+                projects = mapOf("pc" to ProjectPage(projects)),
+                chats = projects.associate { ("pc" to it.id) to ProjectPage(listOf(ProjectRow(it.id, "Chat " + it.id, ""))) },
+                projectActivityStatus = ProjectActivityStatus.CURRENT,
+                projectActivity = listOf(ProjectChatActivity("a", "a", ChatPhase.WORKING, null)))
+            setContent {
+                CompositionLocalProvider(LocalCodex provides { _, _, _ -> }) {
+                    WorkspaceTheme { ProjectsWorkspace(state, events::add) }
+                }
+            }
+            onNodeWithTag("project-a").performClick()
+            onNodeWithText("Chat a").assertIsDisplayed()
+            onNodeWithText("Active").assertIsDisplayed()
+            onNodeWithTag("project-b").performClick()
+            onNodeWithText("Chat b").assertIsDisplayed()
+            onNodeWithText("Active").assertDoesNotExist()
+            onNodeWithTag("project-a").performClick()
+            onNodeWithText("Chat a").assertIsDisplayed()
+            assertTrue(events.isEmpty())
+            onNodeWithContentDescription("Refresh overview").performClick()
+            assertEquals(ProjectOp.OVERVIEW, assertIs<TerminalsIntent.Project>(events.single()).request.op)
+        }
+
+    @org.junit.Test(timeout = 30000)
     fun tabSwitcherOpensTheExactChatAndClosingTabsLeavesSessionsRunning() =
         runDesktopComposeUiTest(width = 1120, height = 750) {
             val a = ProjectRow("a", "AiMusic", "main")

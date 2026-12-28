@@ -555,6 +555,39 @@ class TerminalsPresenterTest {
     }
 
     @Test
+    fun remoteTabsSwitchWithoutAnOfferWhileOverviewIsSlow() = runBlocking {
+        val projects = (1..2).map { ProjectRow("10000000-0000-0000-0000-00000000000$it", "Project $it", "main") }
+        val opens = projects.mapIndexed { i, project ->
+            TerminalsIntent.Project("pc", ProjectRequest(ProjectOp.CODEX, project.id, "20000000-0000-0000-0000-00000000000$i"))
+        }
+        val base = Sharing(emptyList()).apply { starters = listOf(RemoteStarter("pc", "PC", password = false)) }
+        val calls = mutableListOf<String>()
+        val relay = object : TerminalSharing by base {
+            override suspend fun results(source: String, scope: String, query: String): String = kotlinx.coroutines.awaitCancellation()
+            override suspend fun projects(deviceId: String, password: String, request: ProjectRequest): ProjectPage {
+                if (request.op == ProjectOp.LIST) return ProjectPage(projects)
+                calls += request.id
+                return ProjectPage(listOf(ProjectRow(request.id, request.argument, "")))
+            }
+        }
+        val presenter = TerminalsPresenter(Host(), relay)
+        val running = launch { presenter.run() }
+        try {
+            presenter.handle(TerminalsIntent.Project("pc", ProjectRequest(ProjectOp.LIST)))
+            opens.forEach { presenter.handle(it) }
+            // The management channel is still in its 5.2-second cooldown.
+            withTimeout(1000) {
+                repeat(6) { i ->
+                    val open = opens[i % 2]
+                    presenter.handle(open)
+                    assertEquals(open.request.argument, presenter.state.value.nativeChat?.thread)
+                }
+            }
+            assertEquals(projects.map { it.id }, calls)
+        } finally { running.cancelAndJoin() }
+    }
+
+    @Test
     fun reconnectRotatesOnlyTheOpenChatGrantAndIgnoresLateReplies() = runBlocking {
         val project = "10000000-0000-0000-0000-000000000001"
         val thread = "10000000-0000-0000-0000-000000000002"
