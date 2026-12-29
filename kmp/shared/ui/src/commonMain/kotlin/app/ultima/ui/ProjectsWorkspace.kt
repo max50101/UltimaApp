@@ -128,7 +128,8 @@ internal fun ProjectsWorkspace(state: TerminalsState, send: (TerminalsIntent) ->
             val project = if (overview) null else rows.find { it.id == selected } ?: rows.firstOrNull().takeIf { split && device == null }
             val library = split || (project == null && !overview) || !ready
             fun request(op: ProjectOp, arg: String) {
-                if (project != null && ready && !state.busy)
+                val selectChat = op == ProjectOp.CODEX && arg.isNotEmpty()
+                if (project != null && ready && (!state.busy || (selectChat && state.readingProject)))
                     send(TerminalsIntent.Project(device, ProjectRequest(op, project.id, arg)))
             }
             // A failed request never retries itself. Wait for the catalog request to finish first.
@@ -340,14 +341,14 @@ private fun ProjectLibrary(
                 }
             } else {
                 items(pinned, key = { it.id }) { row ->
-                    ProjectFolder(row, current == row.id, true, !state.busy, state.indicator(device, row.id), choose, pin)
+                    ProjectFolder(row, current == row.id, true, state.canNavigateProjects, state.indicator(device, row.id), choose, pin)
                 }
                 if (pinned.isNotEmpty() && folders.isNotEmpty()) item {
                     Text(section, Modifier.padding(start = 9.dp, top = 14.dp, bottom = 8.dp),
                         style = type.titleSmall, color = colors.onSurfaceVariant)
                 }
                 items(folders, key = { it.id }) { row ->
-                    ProjectFolder(row, current == row.id, false, !state.busy, state.indicator(device, row.id), choose, pin)
+                    ProjectFolder(row, current == row.id, false, state.canNavigateProjects, state.indicator(device, row.id), choose, pin)
                 }
                 if (searchingMore) item {
                     Text("Loading more projects…", Modifier.padding(10.dp), style = type.bodyMedium, color = colors.onSurfaceVariant)

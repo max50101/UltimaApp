@@ -66,6 +66,8 @@ internal fun ProjectChats(
 ) {
     val page = state.chats[device to project]
     val native = LocalCodex.current != null
+    val canOpen = enabled || (native && state.readingProject &&
+        (device == null || state.sharing.starters.any { it.deviceId == device && !it.needsPassword }))
     val colors = MaterialTheme.colorScheme
     val type = MaterialTheme.typography
     val date = LocalProjectDate.current
@@ -109,7 +111,7 @@ internal fun ProjectChats(
             val preview = chat.preview?.takeUnless { it.isBlank() || it == chat.name }
             fun show() = request(if (native) ProjectOp.CODEX else ProjectOp.RESUME, chat.id)
             Row(Modifier.fillMaxWidth().clip(shape).then(if (opened) Modifier.border(1.dp, colors.outlineVariant, shape)
-                else Modifier).clickable(enabled = enabled) { show() }.padding(start = 12.dp, end = 3.dp, top = 10.dp, bottom = 10.dp),
+                else Modifier).clickable(enabled = canOpen) { show() }.padding(start = 12.dp, end = 3.dp, top = 10.dp, bottom = 10.dp),
                 horizontalArrangement = Arrangement.spacedBy(12.dp), verticalAlignment = Alignment.CenterVertically) {
                 Box(Modifier.size(37.dp).background(if (opened) tint.copy(alpha = .11f) else colors.surfaceVariant,
                     RoundedCornerShape(11.dp)), Alignment.Center) { ProjectSymbol(Symbol.CHAT, tint) }
@@ -127,7 +129,7 @@ internal fun ProjectChats(
                         ProjectSymbol(Symbol.MORE, colors.onSurfaceVariant)
                     }
                     DropdownMenu(menu, { menu = false }) {
-                        DropdownMenuItem({ Text("Open chat") }, { menu = false; show() }, enabled = enabled)
+                        DropdownMenuItem({ Text("Open chat") }, { menu = false; show() }, enabled = canOpen)
                         if (!opened) DropdownMenuItem({ Text("Resume in Terminal") },
                             { menu = false; request(ProjectOp.RESUME, chat.id) }, enabled = enabled)
                         if (chat in known) DropdownMenuItem({ Text(if (pinned) "Unpin chat" else "Pin chat") }, {
@@ -227,7 +229,7 @@ internal fun ProjectOverviewPanel(
                     val wide = maxWidth >= 540.dp
                     Row(Modifier.fillMaxWidth().padding(vertical = 9.dp), verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                        Column(Modifier.weight(1f).clickable(enabled = !state.busy) { open(ProjectOp.CODEX) }) {
+                        Column(Modifier.weight(1f).clickable(enabled = state.canNavigateProjects) { open(ProjectOp.CODEX) }) {
                             Text(label ?: "Codex · " + chat.thread.take(8), style = MaterialTheme.typography.titleSmall,
                                 maxLines = 2, overflow = TextOverflow.Ellipsis)
                             Text((if (wide) "" else project.name + " · ") + (status?.label ?: title),
@@ -243,7 +245,7 @@ internal fun ProjectOverviewPanel(
                         if (chat.phase == ChatPhase.OPEN && chat.reply != null)
                             TextButton({ open(ProjectOp.RESULTS) }, Modifier.width(80.dp), enabled = !state.busy) { Text("Results") }
                         else if (wide) Spacer(Modifier.width(80.dp))
-                        TextButton({ open(ProjectOp.CODEX) }, Modifier.width(98.dp), enabled = !state.busy) {
+                        TextButton({ open(ProjectOp.CODEX) }, Modifier.width(98.dp), enabled = state.canNavigateProjects) {
                             Text(when (chat.phase) {
                                 ChatPhase.APPROVAL -> "Review"
                                 ChatPhase.INPUT -> "Reply"

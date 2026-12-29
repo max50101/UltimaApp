@@ -153,7 +153,11 @@ fun remoteKey(screen: RemoteScreen) = "remote:${screen.sourceDeviceId}:${screen.
 
 class ComputerResult(val request: Long, val report: ComputerReport?)
 
-data class NativeChatTarget(val device: String?, val project: String, val scope: String, val thread: String)
+// A selected thread can display its local transcript before the host grants a scope.
+data class NativeChatTarget(
+    val device: String?, val project: String, val scope: String?, val thread: String,
+    val openError: String? = null,
+)
 
 private const val HOST_UNAVAILABLE = "Project access is unavailable. The computer may be offline. Refresh Projects to try again."
 
@@ -185,6 +189,7 @@ data class TerminalsState(
     val disconnectNotice: String? = null,
     val unavailableProjectHost: String? = null,
     val projectsOpen: Boolean = false,
+    val readingProject: Boolean = false,
     val projectSource: String? = null,
     val projectActivity: List<ProjectChatActivity> = emptyList(),
     val projectActivityStatus: ProjectActivityStatus = ProjectActivityStatus.LOADING,
@@ -210,6 +215,7 @@ data class TerminalsState(
     val remoteSessionProjects: Map<Pair<String, String>, ProjectRow> = emptyMap(),
     val computer: ComputerResult? = null,
 ) {
+    val canNavigateProjects get() = !busy || readingProject
     val canStart
         get() = sessions.size < TERMINAL_SESSION_LIMIT
 }
@@ -931,6 +937,39 @@ class TerminalsPresenter(
 
     private val chatTargets = MutableStateFlow<Map<Pair<String, String>, ChatTab>>(emptyMap())
 
+    // Navigation must not queue behind a previous attach or its relay cooldown. Only
+    // the host request takes the gate. Each selection owns its reply, including A → B → A.
+    private suspend fun selectChat(intent: TerminalsIntent.Project) {
+        val device = intent.device
+        val request = intent.request
+        val preview = NativeChatTarget(device, request.id, null, request.argument)
+        mutable.update { state ->
+            val saved = device?.let { chatTargets.value[it to request.argument] }
+            val status = sharing?.status?.value
+            val reuse = saved != null && saved.target.project == request.id &&
+                saved.attached.elapsedNow().inWholeMinutes < 14 && state.projectsOpen &&
+                state.projectSource == device && state.projectActivityStatus != ProjectActivityStatus.DENIED &&
+                status?.relay == RelayState.ONLINE && status.starters.any { it.deviceId == device && !it.needsPassword }
+            state.copy(projectsOpen = true, nativeChat = if (reuse) checkNotNull(saved).target else preview,
+                chatResultsScope = null, projectResults = null, projectResultsFor = null,
+                error = null, unavailableProjectHost = null)
+        }
+        if (mutable.value.nativeChat !== preview) return
+        gate.withLock {
+            if (mutable.value.nativeChat !== preview) return
+            try {
+                project(TerminalsIntent.Project(device, request, forChat = preview))
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                val message = (e as? SyncFailure)?.message ?: "Could not open this chat. Check Codex on the host."
+                mutable.update {
+                    if (it.nativeChat !== preview) it else it.copy(nativeChat = preview.copy(openError = message))
+                }
+            }
+        }
+    }
+
     private suspend fun project(intent: TerminalsIntent.Project) {
         val request = intent.request
         val device = intent.device
@@ -941,23 +980,10 @@ class TerminalsPresenter(
             require(device == chat.device && request.id == chat.project)
             require(request.op == ProjectOp.RESULTS ||
                 (request.op == ProjectOp.CODEX && request.argument.isNotEmpty() && request.argument == chat.thread))
-            if (mutable.value.nativeChat != chat) return
+            if (!chat.isCurrent(mutable.value)) return
         }
         if (request.op == ProjectOp.LIST && (device != mutable.value.projectSource || intent.password.isNotEmpty()))
             chatTargets.value = emptyMap()
-        if (request.op == ProjectOp.CODEX && device != null && chat == null &&
-            intent.password.isEmpty() && request.argument.isNotEmpty()) {
-            val state = mutable.value
-            val saved = chatTargets.value[device to request.argument]
-            val status = sharing?.status?.value
-            if (saved != null && saved.target.project == request.id && saved.attached.elapsedNow().inWholeMinutes < 14 &&
-                state.projectSource == device && state.projectActivityStatus != ProjectActivityStatus.DENIED &&
-                status?.relay == RelayState.ONLINE && status.starters.any { it.deviceId == device && !it.needsPassword }) {
-                mutable.update { it.copy(nativeChat = saved.target, chatResultsScope = null,
-                    projectResults = null, projectResultsFor = null) }
-                return
-            }
-        }
         if (request.op.git) mutable.update {
             val invalidate = request.op in setOf(ProjectOp.GIT_SYNC, ProjectOp.GIT_COMMIT, ProjectOp.GIT_SWITCH,
                 ProjectOp.GIT_CREATE, ProjectOp.GIT_PULL)
@@ -965,7 +991,7 @@ class TerminalsPresenter(
         }
         val relay = if (device != null) {
             awaitRemoteRequest()
-            if (chat != null && mutable.value.nativeChat != chat) return
+            if (chat != null && !chat.isCurrent(mutable.value)) return
             val connected = sharing ?: throw SyncFailure("Connect to the host computer.")
             val status = connected.status.value
             // A relay can be online before the first directory containing the remote starter.
@@ -1007,6 +1033,7 @@ class TerminalsPresenter(
                     else checkNotNull(relay).projects(device, intent.password, request)).rows.single()
                 require(ProjectRequest.uuid.matches(row.id) && ProjectRequest.uuid.matches(row.name))
                 require(request.argument.isEmpty() || row.name == request.argument)
+                if (chat != null && !chat.isCurrent(mutable.value)) return
                 val target = NativeChatTarget(device, request.id, "C:" + row.id, row.name)
                 if (device != null) {
                     val tab = ChatTab(target)
@@ -1017,7 +1044,7 @@ class TerminalsPresenter(
                     }
                 }
                 mutable.update { state ->
-                    if (chat != null && state.nativeChat != chat) return@update state
+                    if (chat != null && !chat.isCurrent(state)) return@update state
                     val saved = state.chats[key] ?: ProjectPage(emptyList())
                     val rows = if (saved.rows.any { it.id == row.name }) saved.rows else
                         listOf(app.ultima.domain.ProjectRow(row.name, "New chat", "")) + saved.rows
@@ -1110,12 +1137,19 @@ class TerminalsPresenter(
         }
     }
 
+    private fun NativeChatTarget.isCurrent(state: TerminalsState): Boolean =
+        if (scope == null) state.nativeChat === this else state.nativeChat == this
+
     private fun staleChatRequest(intent: TerminalsIntent): Boolean {
         val chat = (intent as? TerminalsIntent.Project)?.forChat ?: return false
-        return chat != mutable.value.nativeChat
+        return !chat.isCurrent(mutable.value)
     }
 
     suspend fun handle(intent: TerminalsIntent) {
+        val projectOp = (intent as? TerminalsIntent.Project)?.request?.op
+        if (intent is TerminalsIntent.Project && intent.request.op == ProjectOp.CODEX &&
+            intent.request.argument.isNotEmpty() && intent.request.valid() &&
+            intent.forChat == null && intent.password.isEmpty()) return selectChat(intent)
         when (intent) {
             is TerminalsIntent.PinChat -> {
                 preferencesGate.withLock {
@@ -1412,7 +1446,10 @@ class TerminalsPresenter(
         gate.withLock {
             if (staleChatRequest(intent)) return
             if (!mutable.value.projectsOpen) chatTargets.value = emptyMap()
-            mutable.update { it.copy(busy = true, error = null, unavailableProjectHost = null, projectsOpen = it.projectsOpen || intent is TerminalsIntent.Project) }
+            val previousChat = mutable.value.nativeChat
+            mutable.update { it.copy(busy = true, error = null, unavailableProjectHost = null,
+                readingProject = projectOp == ProjectOp.OVERVIEW || projectOp == ProjectOp.CHATS,
+                projectsOpen = it.projectsOpen || intent is TerminalsIntent.Project) }
             try {
                 when (intent) {
                     TerminalsIntent.CloseProjects -> mutable.update { it.copy(projectsOpen = false, androidScopes = emptyMap(), androidPanel = false, androidScreen = null, nativeChat = null, chatResultsScope = null, projectResults = null, projectResultsFor = null, chats = emptyMap(), gitReports = emptyMap(), projectSessions = emptyMap()) }
@@ -1473,6 +1510,8 @@ class TerminalsPresenter(
                 throw cancelled
             } catch (failure: Exception) {
                 mutable.update {
+                    // A background history failure does not belong to the newly selected chat.
+                    if (it.readingProject && it.nativeChat != null && it.nativeChat != previousChat) return@update it
                     it.copy(
                         unavailableProjectHost = (intent as? TerminalsIntent.Project)?.device
                             ?.takeIf { failure is SyncFailure && failure.message == HOST_UNAVAILABLE },
@@ -1487,7 +1526,7 @@ class TerminalsPresenter(
                 }
             } finally {
                 show(host.sessions.value, sharing?.status?.value ?: TerminalSharingStatus())
-                mutable.update { it.copy(busy = false) }
+                mutable.update { it.copy(busy = false, readingProject = false) }
             }
         }
     }

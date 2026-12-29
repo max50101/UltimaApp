@@ -118,13 +118,18 @@ internal fun NativeChatScreen(
         Surface(Modifier.fillMaxSize()) {
             // Only project gallery operations use the independent history grant. Inline images,
             // messages and chat actions always belong to the live chat.
-            val resultsScope = if (target.device == null) "P:" + target.project else state.chatResultsScope
+            val resultsScope = when {
+                target.scope == null -> null
+                target.device == null -> "P:" + target.project
+                else -> state.chatResultsScope
+            }
             // Reset the old snapshot, history cursors and polling jobs when the grant rotates.
             key(target) {
                 ChatWorkspace(state, target, send, resultsScope, { query ->
                     // Before a project grant is requested, a clicked link can only
                     // resolve against publications of this exact chat session.
-                    exchange(if (isGalleryQuery(query) && resultsScope != null) resultsScope else target.scope, query)
+                    val scope = target.scope ?: throw SyncFailure("Waiting for chat access.")
+                    exchange(if (isGalleryQuery(query) && resultsScope != null) resultsScope else scope, query)
                 }, dark, chatDraft) {
                     change?.invoke(appearance.copy(workspace = if (dark) ThemeMode.LIGHT else ThemeMode.DARK))
                 }
@@ -148,7 +153,8 @@ private fun ChatWorkspace(
     var failure by chatDraft.failure
     var pending by chatDraft.pending
     var busy by chatDraft.busy
-    var paused by remember { mutableStateOf(false) }
+    val preview = target.scope == null
+    var paused by remember { mutableStateOf(target.openError != null) }
     var accessDenied by remember { mutableStateOf(false) }
     val relayDown = target.device != null && state.sharing.linked && state.sharing.relay != RelayState.ONLINE
     var waitingForHost by remember { mutableStateOf(false) }
@@ -157,7 +163,7 @@ private fun ChatWorkspace(
     var gallery by remember { mutableStateOf(false) }
     var inspector by remember { mutableStateOf(false) }
     // Chat and Android reads share one request slot. Let the active chat go first.
-    val android = androidAvailable(state, target.device, target.project, deferRead = view == null && !paused)
+    val android = if (preview) false else androidAvailable(state, target.device, target.project, deferRead = view == null && !paused)
     var emulator by remember { mutableStateOf(false) }
     var screenshot by remember { mutableStateOf<ByteArray?>(null) }
     var ending by remember { mutableStateOf(false) }
@@ -172,9 +178,10 @@ private fun ChatWorkspace(
     val starter = state.sharing.starters.find { it.deviceId == target.device }
     val host = starter?.name
         ?: if (target.device == null) "This computer" else "Remote computer"
-    val title = chats.find { it.id == target.thread }?.name
-    val firstPrompt = view?.rows("messages")?.firstOrNull { it.value("role") == "USER" }?.value("text")
-    val heading = title?.takeUnless { it == "New chat" } ?: firstPrompt?.take(64) ?: "New chat"
+    val row = chats.find { it.id == target.thread }
+    val title = row?.name
+    val firstPrompt = (view ?: chatDraft.transcript)?.rows("messages")?.firstOrNull { it.value("role") == "USER" }?.value("text")
+    val heading = title?.takeUnless { it == "New chat" } ?: firstPrompt?.take(64) ?: title ?: project?.name ?: "Codex"
     val connected = !relayDown && !paused && !retryingRead && view?.value("connected") == "true"
     val ping = state.sharing.chatPing?.takeIf { connected && it.device == target.device }
     val quality = ping?.let {
@@ -192,7 +199,8 @@ private fun ChatWorkspace(
         else -> Color(0xFF159668)
     }
     fun request(op: ProjectOp, arg: String = "") {
-        if (!state.busy) send(TerminalsIntent.Project(target.device, ProjectRequest(op, target.project, arg)))
+        if (!state.busy || (state.readingProject && op == ProjectOp.CODEX && arg.isNotEmpty()))
+            send(TerminalsIntent.Project(target.device, ProjectRequest(op, target.project, arg)))
     }
     // Only an explicit reconnect may obtain a new grant. Never repeat a message or approval.
     fun reopen(password: String = "") {
@@ -216,7 +224,7 @@ private fun ChatWorkspace(
         }
     }
     fun openResults(sidePanel: Boolean = false) {
-        if (state.busy && resultsScope == null) return
+        if (preview || (state.busy && resultsScope == null)) return
         if (sidePanel) inspector = true else gallery = true
         // A remote chat alone grants no project history. Only an explicit open or retry
         // may request it, using the same password and cooldown as Projects → Results.
@@ -228,7 +236,7 @@ private fun ChatWorkspace(
     }
     fun back() {
         send(TerminalsIntent.CloseChat)
-        if (target.device == null || target.device to target.project !in state.chats) request(ProjectOp.CHATS)
+        if (!preview && (target.device == null || target.device to target.project !in state.chats)) request(ProjectOp.CHATS)
     }
     suspend fun refresh() {
         // A tab may display its transcript immediately, but actions stay disabled until
@@ -267,7 +275,7 @@ private fun ChatWorkspace(
         } else failure = unconfirmedAction(delivery.op)
     }
     fun act(action: JsonObject, success: () -> Unit = {}) {
-        if (busy || pending != null || paused || retryingRead || relayDown) return
+        if (preview || busy || pending != null || paused || retryingRead || relayDown) return
         busy = true
         failure = null
         val op = action.value("op")
@@ -301,7 +309,7 @@ private fun ChatWorkspace(
     // A failed read after a successful send must never be treated as a failed send.
     val localPaused = target.device == null && paused
     LaunchedEffect(gallery, relayDown, waitingForHost, accessDenied, localPaused, refreshAfterAction) {
-        if (gallery || waitingForHost || accessDenied || localPaused) return@LaunchedEffect
+        if (preview || gallery || waitingForHost || accessDenied || localPaused) return@LaunchedEffect
         if (relayDown) {
             chatDraft.lastRead = null
             paused = true
@@ -409,7 +417,7 @@ private fun ChatWorkspace(
             { screenshot = it; emulator = false }) { emulator = false }
         Row(Modifier.fillMaxSize()) {
             if (wide) {
-                ChatSidebar(state, target, heading, host, signal, busy || state.busy,
+                ChatSidebar(state, target, heading, host, signal, busy,
                     view?.rows("approvals").orEmpty().size, files?.size, edits.size, dark,
                     ::back, { collapsed = true }, toggleTheme, { changes = true }, { openResults() }, send, ::request)
                 VerticalDivider()
@@ -421,14 +429,18 @@ private fun ChatWorkspace(
                         Modifier.semantics { contentDescription = "Show sidebar" }) {
                         Glyph(ChatGlyph.PANEL, colors.onSurfaceVariant, 21)
                     }
-                    if (!spacious || (inline && !wide)) TextButton(::back, enabled = !busy && !state.busy) { Text("‹ Projects") }
+                    if (!spacious || (inline && !wide)) TextButton(::back, enabled = !busy && state.canNavigateProjects) { Text("‹ Projects") }
                     Column(Modifier.weight(1f)) {
                         Text(heading, fontSize = 17.sp, fontWeight = FontWeight.SemiBold,
                             maxLines = 1, overflow = TextOverflow.Ellipsis)
                         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                             Box(Modifier.size(8.dp).background(signal, CircleShape))
-                            Text(if (!connected) (if (retryingRead || (view == null && !paused)) "Connecting…" else "Disconnected")
-                                else listOfNotNull(project?.name, host, project?.detail?.takeIf { it.isNotBlank() }).joinToString(" · "),
+                            Text(when {
+                                connected -> listOfNotNull(project?.name, host, project?.detail?.takeIf { it.isNotBlank() }).joinToString(" · ")
+                                paused -> "Disconnected"
+                                view == null && chatDraft.transcript != null -> "Updating chat…"
+                                else -> "Connecting…"
+                            },
                                 Modifier.weight(1f, fill = false), fontSize = 12.sp, color = colors.onSurfaceVariant,
                                 maxLines = 1, overflow = TextOverflow.Ellipsis)
                             if (ping != null) {
@@ -448,7 +460,7 @@ private fun ChatWorkspace(
                                 Text("Chat", fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
                             }
                         }
-                        Row(Modifier.clickable(enabled = !busy && !state.busy) { request(ProjectOp.SHELL) }
+                        Row(Modifier.clickable(enabled = !preview && !busy && !state.busy) { request(ProjectOp.SHELL) }
                             .padding(horizontal = 12.dp, vertical = 7.dp), verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.spacedBy(7.dp)) {
                             Glyph(ChatGlyph.TERM, colors.onSurfaceVariant, 17)
@@ -461,7 +473,7 @@ private fun ChatWorkspace(
                         emulator = !emulator
                     }) { Text(if (emulator) "Hide device" else "Android") }
                     TextButton({ emulator = false; if (panel) inspector = false else openResults(sidePanel = canInspect) },
-                        enabled = !state.busy || panel,
+                        enabled = !preview && (!state.busy || panel),
                         colors = ButtonDefaults.textButtonColors(contentColor = if (panel) colors.primary else colors.onSurface)) {
                         Glyph(ChatGlyph.IMAGES)
                         Spacer(Modifier.width(7.dp))
@@ -481,7 +493,7 @@ private fun ChatWorkspace(
                                     inspector = false
                                     emulator = true
                                 })
-                            DropdownMenuItem({ Text("Project results") }, { menu = false; openResults() }, enabled = !state.busy)
+                            DropdownMenuItem({ Text("Project results") }, { menu = false; openResults() }, enabled = !preview && !state.busy)
                             DropdownMenuItem({ Text("End session", color = colors.error) },
                                 { menu = false; ending = true }, enabled = connected && !busy)
                             HorizontalDivider(Modifier.padding(horizontal = 12.dp), color = colors.outlineVariant)
@@ -503,6 +515,7 @@ private fun ChatWorkspace(
                     waitingForHost -> "Reconnecting to chat…"
                     state.busy -> "Reconnecting to chat…"
                     state.error != null -> state.error
+                    target.openError != null -> target.openError
                     accessDenied -> "Chat access expired or was revoked. Reconnect to request access."
                     target.device != null -> "Connection lost. Retrying automatically…"
                     else -> "Chat disconnected. Reconnect to continue this conversation."
@@ -516,7 +529,7 @@ private fun ChatWorkspace(
                         TextButton({
                             if (target.device == null) {
                                 // A local reattach may return the same scope when the process survived.
-                                paused = false
+                                if (!preview) paused = false
                                 reopen()
                             } else waitingForHost = true
                         }, enabled = !waitingForHost && !state.busy && !busy) { Text("Reconnect") }
@@ -524,7 +537,15 @@ private fun ChatWorkspace(
                 }
                 Box(Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) {
                     val current = view ?: chatDraft.transcript
-                    if (current == null && !paused) CircularProgressIndicator()
+                    if (current == null && !paused) Column(
+                        Modifier.widthIn(max = 600.dp).padding(24.dp), horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.spacedBy(14.dp),
+                    ) {
+                        CircularProgressIndicator(Modifier.size(24.dp), strokeWidth = 2.dp)
+                        row?.preview?.takeUnless { it.isBlank() || it == heading }?.let {
+                            Text(it, color = colors.onSurfaceVariant, maxLines = 4, overflow = TextOverflow.Ellipsis)
+                        }
+                    }
                     if (current != null) Conversation(current, chatDraft, enabled, connected, fetch, target.device == null, { openResults() },
                         { send(TerminalsIntent.SawReply(target, it)) }) { act(it) }
                 }

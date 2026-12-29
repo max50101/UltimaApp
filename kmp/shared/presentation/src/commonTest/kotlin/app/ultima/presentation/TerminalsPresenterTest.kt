@@ -2,6 +2,7 @@ package app.ultima.presentation
 
 import app.ultima.domain.*
 import kotlin.test.*
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -552,6 +553,77 @@ class TerminalsPresenterTest {
             presenter.handle(TerminalsIntent.Project("pc", open.request, forChat = first))
             assertEquals(2, opens)
         } finally { running.cancelAndJoin() }
+    }
+
+    @Test
+    fun selectingAnotherChatTakesEffectBeforeThePreviousHostReply() = runBlocking {
+        val project = "10000000-0000-0000-0000-000000000001"
+        val first = "20000000-0000-0000-0000-000000000001"
+        val second = "20000000-0000-0000-0000-000000000002"
+        val started = CompletableDeferred<Unit>()
+        val release = CompletableDeferred<Unit>()
+        val base = Sharing(emptyList()).apply { starters = listOf(RemoteStarter("pc", "PC", password = false)) }
+        val relay = object : TerminalSharing by base {
+            override suspend fun projects(deviceId: String, password: String, request: ProjectRequest): ProjectPage {
+                assertEquals(first, request.argument)
+                started.complete(Unit)
+                release.await()
+                return ProjectPage(listOf(ProjectRow(project, first, "")))
+            }
+        }
+        val presenter = TerminalsPresenter(Host(), relay)
+        fun select(thread: String) = launch {
+            presenter.handle(TerminalsIntent.Project("pc", ProjectRequest(ProjectOp.CODEX, project, thread)))
+        }
+        val opening = select(first)
+        withTimeout(2000) { started.await() }
+        val preview = assertNotNull(presenter.state.value.nativeChat)
+        assertEquals(first, preview.thread)
+        assertNull(preview.scope)
+        assertFalse(presenter.state.value.busy)
+        val next = select(second)
+        withTimeout(2000) { presenter.state.first { it.nativeChat?.thread == second } }
+        presenter.handle(TerminalsIntent.CloseChat)
+        release.complete(Unit)
+        withTimeout(2000) { opening.join(); next.join() }
+        assertNull(presenter.state.value.nativeChat)
+        assertNull(presenter.state.value.error)
+    }
+
+    @Test
+    fun chatSelectionSurvivesSlowHistoryAndCanRetryAnUnconfirmedOpen() = runBlocking {
+        val project = "10000000-0000-0000-0000-000000000001"
+        val thread = "20000000-0000-0000-0000-000000000002"
+        val started = CompletableDeferred<Unit>()
+        val release = CompletableDeferred<Unit>()
+        var attempts = 0
+        val host = object : TerminalHost by Host() {
+            override suspend fun projects(request: ProjectRequest, remote: Boolean, allowed: suspend () -> Boolean): ProjectPage {
+                if (request.op == ProjectOp.CHATS) {
+                    started.complete(Unit)
+                    release.await()
+                    throw SyncFailure("Old history unavailable")
+                }
+                if (++attempts == 1) throw SyncFailure("Chat unavailable")
+                return ProjectPage(listOf(ProjectRow(project, thread, "")))
+            }
+        }
+        val presenter = TerminalsPresenter(host)
+        val history = launch { presenter.handle(TerminalsIntent.Project(null, ProjectRequest(ProjectOp.CHATS, project))) }
+        withTimeout(2000) { started.await() }
+        assertTrue(presenter.state.value.canNavigateProjects)
+        val request = ProjectRequest(ProjectOp.CODEX, project, thread)
+        val open = launch { presenter.handle(TerminalsIntent.Project(null, request)) }
+        withTimeout(2000) { presenter.state.first { it.nativeChat?.thread == thread } }
+        release.complete(Unit)
+        history.join()
+        open.join()
+        assertNull(presenter.state.value.error)
+        val failed = assertNotNull(presenter.state.value.nativeChat)
+        assertEquals("Chat unavailable", failed.openError)
+        assertNull(failed.scope)
+        presenter.handle(TerminalsIntent.Project(null, request, forChat = failed))
+        assertEquals(NativeChatTarget(null, project, "C:$project", thread), presenter.state.value.nativeChat)
     }
 
     @Test

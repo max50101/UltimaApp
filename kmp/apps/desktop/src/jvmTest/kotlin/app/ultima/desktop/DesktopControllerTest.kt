@@ -691,6 +691,12 @@ class DesktopControllerTest {
             selected.value = b
             onNodeWithText("Message C:b").assertIsDisplayed()
             val before = reads.size
+            selected.value = a.copy(scope = null)
+            onNodeWithText("Message C:a").assertIsDisplayed()
+            onNodeWithText("Message C:b").assertDoesNotExist()
+            onNodeWithText("Updating chat…").assertIsDisplayed()
+            onNodeWithContentDescription("Send").assertIsNotEnabled()
+            assertEquals(before, reads.size)
             selected.value = a
             onNodeWithText("Message C:a").assertIsDisplayed()
             onNodeWithText("Message C:b").assertDoesNotExist()

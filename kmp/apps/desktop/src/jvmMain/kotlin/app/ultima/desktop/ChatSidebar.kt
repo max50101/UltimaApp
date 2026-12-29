@@ -102,6 +102,8 @@ internal fun ChatSidebar(
 ) {
     val colors = MaterialTheme.colorScheme
     val project = state.projects[target.device]?.rows?.find { it.id == target.project }
+    val actionsEnabled = !busy && !state.busy && target.scope != null
+    val canNavigate = !busy && state.canNavigateProjects
     val page = state.chats[target.device to target.project]
     val chats = page?.rows.orEmpty()
     val today = LocalDate.now()
@@ -118,7 +120,7 @@ internal fun ChatSidebar(
     }
     Column(Modifier.width(272.dp).fillMaxHeight().background(colors.surfaceVariant).padding(14.dp)) {
         Row(verticalAlignment = Alignment.CenterVertically) {
-            TextButton(back, enabled = !busy, contentPadding = PaddingValues(horizontal = 6.dp)) {
+            TextButton(back, enabled = canNavigate, contentPadding = PaddingValues(horizontal = 6.dp)) {
                 Glyph(ChatGlyph.BACK)
                 Text("Projects", fontSize = 14.sp)
             }
@@ -142,7 +144,7 @@ internal fun ChatSidebar(
                 }
             }
         }
-        Surface({ request(ProjectOp.CODEX, "") }, Modifier.fillMaxWidth(), enabled = !busy,
+        Surface({ request(ProjectOp.CODEX, "") }, Modifier.fillMaxWidth(), enabled = actionsEnabled,
             shape = RoundedCornerShape(10.dp), border = BorderStroke(1.dp, colors.outlineVariant), shadowElevation = 1.dp) {
             Row(Modifier.padding(12.dp), horizontalArrangement = Arrangement.spacedBy(8.dp),
                 verticalAlignment = Alignment.CenterVertically) {
@@ -165,7 +167,7 @@ internal fun ChatSidebar(
                     val name = if (selected) heading else chat.name
                     Row(Modifier.fillMaxWidth().height(44.dp).clip(RoundedCornerShape(10.dp))
                         .background(if (selected) colors.primary.copy(alpha = .11f) else Color.Transparent)
-                        .clickable(!selected && !busy) { request(ProjectOp.CODEX, chat.id) }.padding(start = 11.dp),
+                        .clickable(!selected && canNavigate) { request(ProjectOp.CODEX, chat.id) }.padding(start = 11.dp),
                         horizontalArrangement = Arrangement.spacedBy(9.dp), verticalAlignment = Alignment.CenterVertically) {
                         Glyph(if (selected && pending > 0) ChatGlyph.SHIELD else ChatGlyph.CHAT, tint)
                         Text(name, Modifier.weight(1f), fontSize = 14.sp, maxLines = 1, overflow = TextOverflow.Ellipsis,
@@ -181,13 +183,13 @@ internal fun ChatSidebar(
                 }
             }
             if (page?.more == true) item {
-                TextButton({ request(ProjectOp.CHATS, chats.size.toString()) }, enabled = !busy) { Text("Show older chats") }
+                TextButton({ request(ProjectOp.CHATS, chats.size.toString()) }, enabled = actionsEnabled) { Text("Show older chats") }
             }
         }
         HorizontalDivider(Modifier.padding(6.dp))
-        SidebarAction(ChatGlyph.IMAGES, "Results", resultCount, !busy, showResults)
+        SidebarAction(ChatGlyph.IMAGES, "Results", resultCount, actionsEnabled, showResults)
         SidebarAction(ChatGlyph.GIT, "Changes", changeCount, changeCount > 0, showChanges)
-        SidebarAction(ChatGlyph.TERM, "Terminal", enabled = !busy) { request(ProjectOp.SHELL, "") }
+        SidebarAction(ChatGlyph.TERM, "Terminal", enabled = actionsEnabled) { request(ProjectOp.SHELL, "") }
         Spacer(Modifier.height(18.dp))
         SidebarAction(if (dark) ChatGlyph.SUN else ChatGlyph.MOON, if (dark) "Light theme" else "Dark theme", click = toggleTheme)
     }

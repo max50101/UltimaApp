@@ -72,7 +72,7 @@ internal fun ProjectNavigation(
     val list = rememberLazyListState()
     var searching by remember(device) { mutableStateOf(false) }
     val active = tabs.indexOfFirst { it.project.id == current }
-    val enabled = !state.busy
+    val enabled = state.canNavigateProjects
     // Keep only navigation metadata here. Closing a tab never ends a host process.
     LaunchedEffect(current, chat?.thread, projects) {
         val project = projects.find { it.id == current } ?: return@LaunchedEffect
